@@ -977,7 +977,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     /// keyboard). One implementation means both transports end in exactly the
     /// same coordinator cleanup as region / window / full-screen captures.
     ///
-    /// * Return copies, Space saves and O recognises text, including during sampling.
+    /// * Space copies, Return saves and O recognises text, including during sampling.
     /// * Esc cancels while running; on a finished result it discards — nothing
     ///   has been copied or written yet at that point.
     @discardableResult
@@ -991,8 +991,8 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         }
         switch keyCode {
         case 53: handleScrollEscape()
-        case 36, 76: onScrollConfirm?()
-        case 49: onScrollAction?(.save)
+        case 49: onScrollConfirm?()
+        case 36, 76: onScrollAction?(.save)
         case 31: onScrollAction?(.ocr)
         default: return false
         }
@@ -1466,7 +1466,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
             let rect = selectionBorder.selectionRect
             if rect.contains(point) {
                 if isScrollActive {
-                    _ = handleScrollKey(36)
+                    onScrollConfirm?()
                 } else {
                     onConfirm?(rect, annotationsForExport, recordingMode ? .record : .copyClosing)
                 }
@@ -2290,19 +2290,19 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     ///
     /// The settings store is optional so the offscreen harness can build an
     /// overlay without touching the user's defaults; in that case the shipped
-    /// defaults are the fallback. Only a usable combination (⌘ / ⌥ / ⌃) can
-    /// match, so ordinary typing never changes tools.
+    /// defaults are the fallback. Bare digits keep their aspect-lock role until
+    /// the user finishes selecting a region.
     private func handleAnnotationToolShortcut(_ event: NSEvent) -> Bool {
         guard !windowConfirmationOnly, !recordingMode, (!isScrollActive || scrollPhase == .finished), textInputField == nil else {
             return false
         }
         let carbon = KeyCodeFormatter.carbonModifiers(from: event.modifierFlags)
-        guard KeyCodeFormatter.isUsableGlobalHotKey(carbon) else { return false }
         let pressed = HotKeyConfiguration(
             keyCode: UInt32(event.keyCode),
             modifiers: carbon
         )
-        guard pressed.isBound else { return false }
+        guard pressed.isAnnotationShortcut else { return false }
+        if pressed.isBareDigit, !selectionBorder.hasSelection || selectionBorder.isCreatingSelection { return false }
 
         let tool: AnnotationTool?
         if let settings {
@@ -2639,8 +2639,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
 
         // 设置 → 快捷键 → 标注工具. These are overlay-local: the overlay
         // matches the stored combination itself, so they never become global
-        // Carbon hotkeys. The shipped defaults are ⌘1…⌘9 / ⌘0 / ⌘- / ⌘=, which
-        // leaves the bare digits below free for the aspect-ratio lock.
+        // Carbon hotkeys. During selection the aspect-ratio keys receive the digits.
         if handleAnnotationToolShortcut(event) {
             return
         }
@@ -2651,20 +2650,23 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
             switch event.keyCode {
             case 1 where onStartScroll != nil: toolbarAction(.scroll); return
             case 31: toolbarAction(.ocr); return
-            case 49: toolbarAction(.save); return
+            case 17: toolbarAction(.pin); return
+            case 49: confirmCopy(); return
+            case 36, 76: toolbarAction(.save); return
             default: break
             }
         }
 
-        // iShot: number keys lock width:height (0=Free, 1=1:1 … 9=4:3).
+        // Digits constrain a new selection. Once it is committed, an unbound
+        // tool digit must leave the crop alone; 0 can still release the lock.
         if !windowConfirmationOnly, !isEditingLongImage,
            textInputField == nil,
-           !event.modifierFlags.contains(.command),
-           !event.modifierFlags.contains(.control),
+           event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
            let chars = event.charactersIgnoringModifiers,
            chars.count == 1,
            let digit = Int(chars),
-           (0...9).contains(digit) {
+           (0...9).contains(digit),
+           !selectionBorder.hasSelection || selectionBorder.isCreatingSelection || digit == 0 {
             if digit == 0 {
                 lockedAspect = nil
             } else if let ratio = AspectLock.ratio(for: digit) {
@@ -2683,6 +2685,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         if event.keyCode == 3, !windowConfirmationOnly, !isEditingLongImage, textInputField == nil,
            !event.modifierFlags.contains(.command),
            !event.modifierFlags.contains(.control) {
+            guard !selectionBorder.hasSelection else { return }
             windowSelection.clear()
             updateWindowHighlights()
             selectionBorder.setSelection(bounds)

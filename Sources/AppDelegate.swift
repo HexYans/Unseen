@@ -662,6 +662,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func applyHotKeys() {
         let settings = model.settings
 
+        let registeredActions: [HotKeyAction] = [
+            .openPanel, .pinLastImage, .screenshot, .ocr, .scroll, .record,
+            .colorPicker, .beautify, .instantWindow, .instantFullScreen,
+            .windowCapture, .fullScreenCapture, .keyDisplay,
+            .capturePreset, .delayCapture, .multiWindowCapture,
+            .cameraOverlay, .openSettings, .pinClipboard, .togglePins, .openPins
+        ]
+        // Release the previous profile first: a key can move from one action
+        // to another in the same reset. Keep temporary scroll controls active.
+        for action in registeredActions { GlobalHotKeyCenter.shared.unregister(action) }
+
         // An unbound slot (the grey 「快捷键」 placeholder) must not reach
         // RegisterEventHotKey: key code 0 with a zero mask is the plain A key.
         func registration(
@@ -671,17 +682,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             AppSettings.registeredConfiguration(enabled: enabled, configuration)
         }
 
+        var errors: [HotKeyConfiguration: String] = [:]
         func register(
             _ action: HotKeyAction,
             _ enabled: Bool,
             _ configuration: HotKeyConfiguration,
             _ handler: @escaping () -> Void
         ) {
-            GlobalHotKeyCenter.shared.set(
+            let center = GlobalHotKeyCenter.shared
+            if !center.set(
                 action,
                 configuration: registration(enabled, configuration),
                 handler: handler
-            )
+            ) {
+                errors[configuration] = center.lastErrors[action]
+            }
         }
 
         register(.openPanel, settings.hotKeyEnabled, settings.hotKeyConfiguration) { [weak self] in
@@ -733,8 +748,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.startInstant(.fullScreen)
         }
 
-        // The two new capture-mode slots and 按键显示 start unbound, so these
-        // registrations are no-ops until the user records a combination.
         register(.windowCapture, settings.windowHotKeyEnabled, settings.windowHotKeyConfiguration) { [weak self] in
             self?.startCapture(.window)
         }
@@ -747,9 +760,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.toggleKeyDisplayFromMenu()
         }
 
-        // The four menu-only actions now have bindable slots too. They ship
-        // with the app-menu combinations for the three capture modes and
-        // unbound for 摄像头 / 打开设置.
         register(.capturePreset, true, settings.capturePresetHotKeyConfiguration) { [weak self] in
             self?.startPreset()
         }
@@ -770,18 +780,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.showSettingsPage()
         }
 
-        // First registration failure wins; the array keeps the long `??` chain
-        // from defeating the type checker as the action list grows.
-        let registeredActions: [HotKeyAction] = [
-            .openPanel, .pinLastImage, .screenshot, .ocr, .scroll, .record,
-            .colorPicker, .beautify, .instantWindow, .instantFullScreen,
-            .windowCapture, .fullScreenCapture, .keyDisplay,
-            .capturePreset, .delayCapture, .multiWindowCapture,
-            .cameraOverlay, .openSettings
-        ]
-        model.hotKeyError = registeredActions.lazy
-            .compactMap { GlobalHotKeyCenter.shared.lastErrors[$0] }
-            .first
+        register(.pinClipboard, true, settings.pinClipboardHotKeyConfiguration) { [weak self] in
+            guard let self else { return }
+            guard let image = NSImage(pasteboard: .general), model.pinboard.pinImage(image) else {
+                NSSound.beep()
+                return
+            }
+        }
+        register(.togglePins, true, settings.togglePinsHotKeyConfiguration) { [weak self] in
+            self?.model.pinboard.toggleAllVisibility()
+        }
+        register(.openPins, true, settings.openPinsHotKeyConfiguration) { [weak self] in
+            self?.showPinboardPage()
+        }
+
+        model.hotKeyRegistrationErrors = errors
 
         // The status menu prints each row's shortcut, so a re-bind or a
         // switched-off feature has to rebuild it — the menu is a snapshot.
@@ -930,7 +943,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func probeHotKey() {
-        DebugLog.log("hotkeyError: \(model.hotKeyError ?? "none")")
+        DebugLog.log("hotkeyErrors: \(model.hotKeyRegistrationErrors.values.sorted())")
         DebugLog.log("sending synthetic hot key event…")
         GlobalHotKeyCenter.postSyntheticHotKeyForDebugging()
     }

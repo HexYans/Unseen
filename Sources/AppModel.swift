@@ -34,7 +34,7 @@ final class AppModel {
     }
     private(set) var filteredItems: [ClipItem] = []
     private(set) var selectedIndex: Int = 0
-    var hotKeyError: String?
+    var hotKeyRegistrationErrors: [HotKeyConfiguration: String] = [:]
 
     /// Mirrors `AXIsProcessTrusted()`. Re-read on demand — the system does not
     /// push a notification when the user grants Accessibility access.
@@ -50,7 +50,7 @@ final class AppModel {
     /// Start one of the four capture modes. Wired by `AppDelegate` to the
     /// `CaptureCoordinator`, so SwiftUI pages never own a screenshot session.
     @ObservationIgnored var onRequestCapture: ((CaptureMode) -> Void)?
-    /// 固定大小截图's start: the preset region (⌃⌥⌘E), which has no
+    /// 固定大小截图's start: the preset region, which has no
     /// `CaptureMode` of its own. Also wired by `AppDelegate`.
     @ObservationIgnored var onRequestPresetCapture: (() -> Void)?
     /// Re-apply the camera picture-in-picture switch / position / size.

@@ -112,11 +112,7 @@ enum MenuBarEntry: String, CaseIterable, Identifiable, Sendable {
 }
 
 extension MenuBarEntry {
-    /// The bindable global shortcut this status row stands for.
-    ///
-    /// Five rows have none by design: 固定大小截图 (only the app menu's ⌃⌥⌘E),
-    /// 摄像头, 关于 and the pinned 设置 / 退出. They fall back to the app-menu
-    /// combination in `AppMenuBuilder.shortcut(for:settings:)`, or to nothing.
+    /// The bindable global shortcut for this status row, if it has one.
     var hotKeyID: HotKeyBindingID? {
         switch self {
         case .openClipboard: .openPanel
@@ -165,7 +161,7 @@ enum AppMenuBuilder {
     /// key is the one that actually invokes the row: its bindable global hotkey
     /// (only while the feature's switch is on and the slot is bound), or — for
     /// the rows that have no bindable slot — the app-menu equivalent they share
-    /// (固定大小截图 ⌃⌥⌘E, 设置 ⌘, 退出 ⌘Q). A row with neither draws nothing:
+    /// (设置 ⌘, 退出 ⌘Q). A row with neither draws nothing:
     /// an empty right column is the honest answer, not a placeholder.
     ///
     /// The key equivalent is *not* a second registration. `RegisterEventHotKey`
@@ -202,7 +198,7 @@ enum AppMenuBuilder {
     /// The shortcut column of one status row.
     ///
     /// `nil` means "draw nothing": either the action's switch is off, its slot
-    /// is unbound, or the row simply has no shortcut (摄像头 / 关于). No
+    /// is unbound, or the row simply has no shortcut (关于). No
     /// placeholder is written in that case — a greyed-out stand-in would claim
     /// a key that does not exist.
     private static func shortcut(
@@ -222,7 +218,6 @@ enum AppMenuBuilder {
         // menu gives them. Keeping the same combination in both places means
         // the menu never shows two different keys for one action.
         switch entry {
-        case .capturePreset: return ("e", [.control, .option, .command])
         case .settings: return (",", [.command])
         case .quit: return ("q", [.command])
         default: return nil
@@ -279,7 +274,6 @@ enum AppMenuBuilder {
             )
 
         case .capturePreset:
-            // 固定大小截图 reuses the 预设区域尺寸截图 action (⌃⌥⌘E).
             return add(
                 to: menu,
                 title,
@@ -440,7 +434,7 @@ enum AppMenuBuilder {
         add(to: menu, "进入全屏幕", #selector(NSWindow.toggleFullScreen(_:)), "f")
         menu.items.last?.keyEquivalentModifierMask = [.control, .command]
         menu.addItem(.separator())
-        add(to: menu, "打开历史面板", #selector(AppDelegate.openPanelFromMenu), "p", target: delegate)
+        add(to: menu, "打开历史面板", #selector(AppDelegate.openPanelFromMenu), "", target: delegate)
 
         item.submenu = menu
         return item
@@ -452,14 +446,9 @@ enum AppMenuBuilder {
         let item = NSMenuItem()
         let menu = NSMenu(title: "截图")
 
-        // Region and OCR are owned by the Carbon global hotkeys; the other
-        // entries only have app-local equivalents so the two paths cannot
-        // double-fire. The instant entries below are global too, so their menu
-        // items deliberately carry no local key equivalent.
+        // Configurable shortcuts are handled by the global hotkey registry.
+        // Fixed local equivalents would keep firing after a shortcut is cleared.
         add(to: menu, "截图", #selector(AppDelegate.captureRegionFromMenu), "", target: delegate)
-        // `CaptureMode.window`: same instant shot as ⌃⌥⌘W, listed so the three
-        // modes are discoverable. No local key equivalent — the Carbon global
-        // hotkey already owns the shortcut, and a second one would double-fire.
         add(
             to: menu,
             "截图光标下的窗口",
@@ -482,31 +471,20 @@ enum AppMenuBuilder {
             target: delegate
         )
         menu.addItem(.separator())
-        // OCR and scrolling capture are owned by their Carbon global hotkeys
-        // (⌃⌥⌘O / ⌃⌥⌘S); their menu items have no local key equivalent so the
-        // two paths cannot double-fire.
         add(to: menu, "识别文字（OCR）", #selector(AppDelegate.captureOCRFromMenu), "", target: delegate)
         add(to: menu, "长截图", #selector(AppDelegate.captureScrollFromMenu), "", target: delegate)
         menu.addItem(.separator())
-        add(to: menu, "延时截图", #selector(AppDelegate.captureDelayFromMenu), "d", target: delegate)
-        add(to: menu, "多窗口截图", #selector(AppDelegate.captureMultiWindowFromMenu), "m", target: delegate)
-        add(to: menu, "预设区域尺寸截图", #selector(AppDelegate.capturePresetFromMenu), "e", target: delegate)
+        add(to: menu, "延时截图", #selector(AppDelegate.captureDelayFromMenu), "", target: delegate)
+        add(to: menu, "多窗口截图", #selector(AppDelegate.captureMultiWindowFromMenu), "", target: delegate)
+        add(to: menu, "预设区域尺寸截图", #selector(AppDelegate.capturePresetFromMenu), "", target: delegate)
         menu.addItem(.separator())
-        // Recording and the colour picker are owned by their Carbon global
-        // hotkeys (⌃⌥⌘R / ⌃⌥⌘C); no local key equivalents so the two paths
-        // cannot double-fire.
         // One entry: the key opens the region overlay; selecting the whole
         // screen there is the full-screen recording.
         add(to: menu, "开始 / 停止录屏", #selector(AppDelegate.toggleRecordingFromMenu), "", target: delegate)
         add(to: menu, "取色", #selector(AppDelegate.colorPickerFromMenu), "", target: delegate)
         menu.addItem(.separator())
-        // 套壳 uses its Carbon hotkey (⌃⌥⌘B); the camera has no global key.
         add(to: menu, "带壳截图", #selector(AppDelegate.beautifyFromMenu), "", target: delegate)
         add(to: menu, "摄像头画中画", #selector(AppDelegate.toggleCameraFromMenu), "", target: delegate)
-
-        for menuItem in menu.items where !menuItem.keyEquivalent.isEmpty {
-            menuItem.keyEquivalentModifierMask = [.control, .option, .command]
-        }
 
         item.submenu = menu
         return item

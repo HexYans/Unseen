@@ -501,6 +501,13 @@ final class Pinboard {
         updateRecord(id: id) { $0.isVisible = visible }
     }
 
+    func toggleAllVisibility() {
+        let show = !pins.contains(where: \.isVisible)
+        for pin in pins where pin.isVisible != show {
+            setVisible(pin.id, show)
+        }
+    }
+
     /// One opacity value, clamped to the same 20 %–100 % range the toolbar's
     /// 不透明度 menu offers. The panel's alpha and the chip's `%` are written
     /// together so the number on screen is always the number being shown.

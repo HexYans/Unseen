@@ -28,8 +28,7 @@ import SwiftUI
 struct HotKeyRecorderView: View {
     @Binding var keyCode: Int
     @Binding var modifiers: Int
-    /// What "恢复默认" resets to. `.unbound` for the shortcuts that ship with
-    /// no default (OCR / 取色 / 按键显示 / 套壳).
+    /// What the “默认” button restores for this action.
     var defaultConfiguration: HotKeyConfiguration = .default
     /// e.g. "与「钉图」重复"; non-nil paints the slot as a conflict.
     var conflictLabel: String? = nil
@@ -38,6 +37,7 @@ struct HotKeyRecorderView: View {
     /// The 快捷键 page keeps 默认 in a cell of its own, so its rows carry only
     /// the slot. Every other surface keeps the paired button.
     var showsDefaultButton: Bool = true
+    var allowsBareDigits: Bool = false
     var onChange: () -> Void = {}
 
     @State private var isRecording = false
@@ -59,7 +59,7 @@ struct HotKeyRecorderView: View {
         HotKeyConfiguration(keyCode: UInt32(keyCode), modifiers: UInt32(modifiers))
     }
 
-    private var isBound: Bool { configuration.isBound }
+    private var isBound: Bool { allowsBareDigits ? configuration.isAnnotationShortcut : configuration.isBound }
     private var isConflicting: Bool { conflictLabel != nil && !isRecording }
 
     private var labelText: String {
@@ -191,7 +191,7 @@ struct HotKeyRecorderView: View {
 
     private var buttonHelp: String {
         if isRecording { return "按下组合键；Esc 取消，Delete 清除" }
-        if let conflictLabel { return "\(conflictLabel)，先改掉其中一个" }
+        if let conflictLabel { return conflictLabel }
         return isBound ? "点击重新录制；右键可清除" : "点击录制快捷键"
     }
 
@@ -217,8 +217,9 @@ struct HotKeyRecorderView: View {
             }
 
             let mask = KeyCodeFormatter.carbonModifiers(from: event.modifierFlags)
-            guard KeyCodeFormatter.isUsableGlobalHotKey(mask) else {
-                NSSound.beep()  // need at least one of ⌘ / ⌥ / ⌃
+            let pressed = HotKeyConfiguration(keyCode: UInt32(event.keyCode), modifiers: mask)
+            guard allowsBareDigits ? pressed.isAnnotationShortcut : KeyCodeFormatter.isUsableGlobalHotKey(mask) else {
+                NSSound.beep()
                 return nil
             }
 

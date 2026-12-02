@@ -184,7 +184,7 @@ final class CaptureToolbarView: NSView {
     func setToolShortcuts(settings: AppSettings?) {
         for (tool, button) in toolButtons {
             let key = settings?.annotationToolConfiguration(tool) ?? .annotationTool(tool)
-            let hint = key.isBound ? "  " + key.displayString : ""
+            let hint = key.isAnnotationShortcut ? "  " + key.displayString : ""
             button.toolTip = tool.title + hint + (tool.supportsStyle ? " · 右键调整样式" : "")
         }
     }
@@ -384,7 +384,7 @@ final class CaptureToolbarView: NSView {
         content.alignment = .leading
         content.spacing = 5
         content.edgeInsets = NSEdgeInsets(top: 10, left: 12, bottom: 10, right: 12)
-        for (key, command) in [("↓", "向下滚动采集"), ("↩", "拷贝长截图"), ("空格", "保存图片"), ("O", "识别文字"), ("Esc", "取消")] {
+        for (key, command) in [("↓", "向下滚动采集"), ("空格", "拷贝长截图"), ("↩", "保存图片"), ("O", "识别文字"), ("Esc", "取消")] {
             let row = NSStackView()
             row.spacing = 8
             let keyLabel = NSTextField(labelWithString: key)
@@ -591,7 +591,9 @@ final class CaptureToolbarButton: CaptureToolbarIconButton {
     init(action: CaptureToolbarAction) {
         toolbarAction = action
         super.init(symbol: action == .ocr ? "OCR" : (action == .pin ? "pin.fill" : action.symbol), label: action.label)
-        if action == .copyClosing { toolTip = "完成并拷贝  ↩" }
+        if action == .copyClosing { toolTip = "完成并拷贝  空格" }
+        if action == .save { toolTip = "保存  ↩" }
+        if action == .pin { toolTip = "贴图  T" }
         if action == .scroll { toolTip = "长截图  S" }
     }
     @available(*, unavailable)

@@ -670,7 +670,7 @@ final class CaptureOverlayController {
         recordingEntry = nil
         recordingIsLive = false
         // A cancel can arrive while the session is still click-through (Esc,
-        // the ⌥Z hotkey, a failed sample); never leave bare Esc owned by us or
+        // the scroll hotkey, a failed sample); never leave bare Esc owned by us or
         // a transparent panel behind. The pointer poller that keeps the toolbar
         // clickable goes with it, or it would tick forever on a dead session.
         scrollPassthroughRequested = false

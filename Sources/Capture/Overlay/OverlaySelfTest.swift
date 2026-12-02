@@ -94,6 +94,9 @@ enum OverlaySelfTest {
         }
         if focused == "capture-offscreen" {
             runClipboardPanelFocusTests()
+            runShortcutProfileTests()
+            runAnnotationToolShortcutTests(into: outputDirectory)
+            runStatusMenuShortcutTests(into: outputDirectory)
             runSmallSelectionTests()
             runPresetSizeTests()
             runWindowCropOffscreenTests()
@@ -185,6 +188,8 @@ enum OverlaySelfTest {
     }
 
     private static func runCaptureChecks(into outputDirectory: URL) async {
+        runClipboardPanelFocusTests()
+        runShortcutProfileTests()
         renderScenarios(into: outputDirectory)
         runHandleTests()
         runAnnotationInteractionTests()
@@ -956,16 +961,84 @@ enum OverlaySelfTest {
 
     // MARK: - C2. Annotation tool shortcuts (overlay-local, settings-driven)
 
-    /// The twelve 设置 → 快捷键 → 标注工具 rows are matched by the overlay's
-    /// own `keyDown`, never by Carbon. These checks drive the real view with
-    /// synthetic events and prove both halves of the contract:
-    ///
-    /// * the shipped ⌘2 selects 箭头;
-    /// * a bare `1` still reaches the aspect-ratio lock (the tool layer does
-    ///   not steal the digits);
-    /// * rebinding 铅笔 to ⌥P makes ⌥P select it;
-    /// * clearing the slot removes the shortcut while leaving the current tool
-    ///   alone.
+    private static func runShortcutProfileTests() {
+        let name = "UnseenShortcutProfile-\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: name) else {
+            check("shortcut-profile: isolated defaults are available", false)
+            return
+        }
+        defer { defaults.removePersistentDomain(forName: name) }
+
+        let settings = AppSettings(defaults: defaults)
+        let expected: [HotKeyBindingID: String] = [
+            .region: "⌥A", .instantWindow: "⌥S", .capturePreset: "⌥D", .delayCapture: "⌥F",
+            .record: "⌥Q", .ocr: "⌥O", .fullScreen: "⌥W", .pinClipboard: "⌥Z",
+            .togglePins: "⌥C", .openPins: "⌥X", .openPanel: "⌘P", .pin: "⇧⌘P", .multiWindow: "⌃⌥⌘M"
+        ]
+        func activeBindings(_ settings: AppSettings) -> [HotKeyBindingID: String] {
+            var result: [HotKeyBindingID: String] = [:]
+            for id in HotKeyBindingID.allCases where id.isGlobal {
+                let state = settings.hotKeyState(id)
+                if let binding = AppSettings.registeredConfiguration(enabled: state.enabled, state.configuration) {
+                    result[id] = binding.displayString
+                }
+            }
+            return result
+        }
+        check("shortcut-profile: factory globals match the configured profile and Unseen-only actions",
+              activeBindings(settings) == expected, "registered=\(activeBindings(settings))")
+        let digit = HotKeyConfiguration.annotationTool(.rectangle)
+        check("shortcut-profile: bare annotation numbers cannot register as global shortcuts",
+              digit.isAnnotationShortcut && AppSettings.registeredConfiguration(enabled: true, digit) == nil
+                  && !HotKeyConfiguration.unbound.isAnnotationShortcut)
+        settings.ocrHotKeyKeyCode = Int(kVK_ANSI_9)
+        settings.ocrHotKeyModifiers = Int(controlKey | cmdKey)
+        settings.pinClipboardHotKeyKeyCode = Int(HotKeyConfiguration.unbound.keyCode)
+        settings.pinClipboardHotKeyModifiers = 0
+        settings.recordHotKeyEnabled = false
+        settings.setAnnotationToolConfiguration(.unbound, for: .rectangle)
+        let reopened = AppSettings(defaults: defaults)
+        check("shortcut-profile: reopening preserves a custom binding, explicit clears and a disabled shortcut",
+              reopened.ocrHotKeyConfiguration == HotKeyConfiguration(keyCode: UInt32(kVK_ANSI_9), modifiers: UInt32(controlKey | cmdKey))
+                  && reopened.pinClipboardHotKeyConfiguration == .unbound && !reopened.recordHotKeyEnabled
+                  && reopened.annotationToolConfiguration(.rectangle) == .unbound)
+        reopened.restoreDefaultHotKey(.pinClipboard)
+        check("shortcut-profile: restoring one shortcut preserves custom keys on unrelated actions",
+              reopened.pinClipboardHotKeyConfiguration == .pinClipboard
+                  && reopened.ocrHotKeyConfiguration != .ocr && reopened.annotationToolConfiguration(.rectangle) == .unbound)
+        reopened.restoreDefaultHotKeys()
+        var expectedAfterReset = expected
+        expectedAfterReset.removeValue(forKey: .record)
+        check("shortcut-profile: one reset restores both global and editor keys while keeping the enable switches",
+              activeBindings(reopened) == expectedAfterReset && reopened.recordHotKeyConfiguration == .record
+                  && AnnotationTool.allCases.allSatisfy { reopened.annotationToolConfiguration($0) == .annotationTool($0) })
+
+        func binding(_ id: HotKeyBindingID, _ config: HotKeyConfiguration, enabled: Bool = true) -> HotKeyBinding {
+            HotKeyBinding(id: id.rawValue, title: id.title, configuration: config, isEnabled: enabled)
+        }
+        let local = HotKeyConfiguration.annotationTool(.arrow)
+        let rows = [binding(.region, .screenshot), binding(.ocr, .ocr), binding(.toolArrow, local),
+                    binding(.camera, .unbound), binding(.record, .record, enabled: false)]
+        let errors: [HotKeyConfiguration: String] = [
+            .screenshot: "区域快捷键注册失败", .ocr: "识别快捷键注册失败", .record: "录屏快捷键注册失败",
+            local: "局部快捷键注册错误", .unbound: "空白快捷键注册错误"
+        ]
+        func warning(_ id: HotKeyBindingID) -> String? {
+            HotKeyConflicts.warning(for: id, among: rows, registrationErrors: errors)
+        }
+        check("shortcut-profile: simultaneous registration failures are reported on the corresponding rows",
+              warning(.region) == errors[.screenshot] && warning(.ocr) == errors[.ocr])
+        check("shortcut-profile: a local, cleared or disabled shortcut has no global registration warning",
+              warning(.toolArrow) == nil && warning(.camera) == nil && warning(.record) == nil)
+        let duplicate = rows + [binding(.window, .screenshot)]
+        check("shortcut-profile: duplicates take precedence over system registration warnings",
+              HotKeyConflicts.warning(for: .region, among: duplicate, registrationErrors: errors)
+                  == HotKeyConflicts.duplicateLabel(for: HotKeyBindingID.region.rawValue, among: duplicate))
+        check("shortcut-profile: successful registration clears the row warning",
+              HotKeyConflicts.warning(for: .region, among: rows, registrationErrors: [:]) == nil)
+    }
+
+    /// Exercise the same stored bindings and keyDown routing used by the capture editor.
     private static func runAnnotationToolShortcutTests(into directory: URL) {
         let suiteName = "UnseenToolHotKey-\(UUID().uuidString)"
         guard let defaults = UserDefaults(suiteName: suiteName) else {
@@ -976,81 +1049,39 @@ enum OverlaySelfTest {
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let overlay = makeOverlay(settings: settings)
+        overlay.keyDown(with: digitEvent(1))
+        check("tool hotkey: before selecting a region, 1 locks the aspect ratio",
+              overlay.lockedAspectForTesting == 1)
+        overlay.keyDown(with: digitEvent(0))
         overlay.applySelectionForTesting(CGRect(x: 200, y: 200, width: 400, height: 300))
 
-        overlay.keyDown(with: keyEvent(
-            keyCode: UInt16(kVK_ANSI_2),
-            modifiers: .command,
-            characters: "2"
-        ))
-        check(
-            "tool hotkey: the shipped ⌘2 selects 箭头",
-            overlay.currentToolForTesting == .arrow,
-            "tool=\(overlay.currentToolForTesting.rawValue)"
-        )
+        let tools: [AnnotationTool] = [.rectangle, .ellipse, .line, .arrow, .pencil, .mosaic, .text, .note, .highlighter]
+        for (index, tool) in tools.enumerated() {
+            overlay.keyDown(with: digitEvent(index + 1))
+            check("tool hotkey: selected region maps \(index + 1) to \(tool.title)",
+                  overlay.currentToolForTesting == tool && overlay.lockedAspectForTesting == nil)
+        }
 
-        // The tool layer must not consume the bare digit: it is the aspect lock.
-        overlay.keyDown(with: digitEvent(1))
-        check(
-            "tool hotkey: bare 1 still locks 1:1 (the tools use ⌘1…⌘=)",
-            overlay.lockedAspectForTesting == 1
-                && overlay.currentToolForTesting == .arrow,
-            "ratio=\(String(describing: overlay.lockedAspectForTesting)) "
-                + "tool=\(overlay.currentToolForTesting.rawValue)"
-        )
-
-        // Rebind 铅笔 to ⌥P and drive that combination.
         settings.setAnnotationToolConfiguration(
-            HotKeyConfiguration(keyCode: UInt32(kVK_ANSI_P), modifiers: UInt32(optionKey)),
-            for: .pencil
+            HotKeyConfiguration(keyCode: UInt32(kVK_ANSI_P), modifiers: UInt32(optionKey)), for: .pencil
         )
         overlay.keyDown(with: keyEvent(keyCode: UInt16(kVK_ANSI_P), modifiers: .option))
-        check(
-            "tool hotkey: a rebound ⌥P selects 铅笔",
-            overlay.currentToolForTesting == .pencil,
-            "tool=\(overlay.currentToolForTesting.rawValue)"
-        )
-
-        // Clearing the slot removes the shortcut; the current tool stays put.
+        check("tool hotkey: rebinding the pencil changes the live editor", overlay.currentToolForTesting == .pencil)
         settings.setAnnotationToolConfiguration(.unbound, for: .pencil)
-        overlay.keyDown(with: keyEvent(
-            keyCode: UInt16(kVK_ANSI_2),
-            modifiers: .command,
-            characters: "2"
-        ))
+        overlay.keyDown(with: digitEvent(4))
+        let crop = overlay.selectionRectForTesting
         overlay.keyDown(with: keyEvent(keyCode: UInt16(kVK_ANSI_P), modifiers: .option))
-        check(
-            "tool hotkey: a cleared slot no longer switches tools",
-            overlay.currentToolForTesting == .arrow,
-            "tool=\(overlay.currentToolForTesting.rawValue)"
-        )
-
-        // Re-adding the shipped default through the 默认 path reads back.
+        overlay.keyDown(with: digitEvent(5))
+        check("tool hotkey: clearing the pencil leaves the current tool and crop intact",
+              overlay.currentToolForTesting == .arrow && overlay.selectionRectForTesting == crop
+                  && overlay.lockedAspectForTesting == nil)
         settings.resetAnnotationToolHotKeys()
-        overlay.keyDown(with: keyEvent(
-            keyCode: UInt16(kVK_ANSI_6),
-            modifiers: .command,
-            characters: "6"
-        ))
-        check(
-            "tool hotkey: 默认 restores ⌘6 for 铅笔",
-            overlay.currentToolForTesting == .pencil
-                && settings.annotationToolConfiguration(.pencil)
-                    == HotKeyConfiguration.annotationTool(.pencil),
-            "tool=\(overlay.currentToolForTesting.rawValue) "
-                + "config=\(settings.annotationToolConfiguration(.pencil).displayString)"
-        )
+        overlay.keyDown(with: digitEvent(5))
+        check("tool hotkey: resetting restores bare 5 for the pencil", overlay.currentToolForTesting == .pencil)
 
-        // Visual proof: a real overlay whose tool row has 箭头 selected after
-        // the synthetic ⌘2 above. The toolbar's selection chip is the state the
-        // user sees, not just the private `currentTool`.
         let shot = makeOverlay(settings: settings)
         shot.applySelectionForTesting(CGRect(x: 360, y: 240, width: 720, height: 440))
-        shot.keyDown(with: keyEvent(
-            keyCode: UInt16(kVK_ANSI_2),
-            modifiers: .command,
-            characters: "2"
-        ))
+        shot.keyDown(with: digitEvent(4))
         let canvas = TestCanvasView(frame: CGRect(origin: .zero, size: canvasSize))
         canvas.addSubview(shot)
         shot.layoutSubtreeIfNeeded()
@@ -1124,6 +1155,22 @@ enum OverlaySelfTest {
         check("tiny-region: clicking without dragging still selects the window",
               picker.selectionRectForTesting == canvas)
 
+        let shortcuts = surface(scale: 2)
+        let rect = CGRect(x: 26, y: 20, width: 60, height: 40)
+        drag(shortcuts, from: rect.origin, to: CGPoint(x: rect.maxX, y: rect.maxY))
+        var actions: [CaptureToolbarAction] = []
+        shortcuts.onConfirm = { _, _, action in actions.append(action) }
+        for key: UInt16 in [49, 36, 76, 17] {
+            shortcuts.keyDown(with: keyEvent(keyCode: key, modifiers: []))
+        }
+        check("capture-shortcuts: Space copies, Return and keypad Enter save, T pins the selection",
+              actions == [.copyClosing, .save, .save, .pin])
+        let beforeF = shortcuts.committedRect
+        shortcuts.keyDown(with: keyEvent(keyCode: 3, modifiers: []))
+        check("capture-shortcuts: F preserves a finished selection",
+              beforeF?.isEmpty == false && beforeF != canvas && shortcuts.committedRect == beforeF,
+              "\(String(describing: beforeF)) → \(String(describing: shortcuts.committedRect))")
+
         for scale: CGFloat in [1, 2] {
             let side = 1 / scale
             let start = CGPoint(x: 20, y: 20)
@@ -1146,9 +1193,9 @@ enum OverlaySelfTest {
                 var delivered: CGRect?
                 overlay.onConfirm = { rect, _, action in if action == .copyClosing { delivered = rect } }
                 drag(overlay, from: from, to: to)
-                overlay.keyDown(with: keyEvent(keyCode: 36, modifiers: []))
+                overlay.keyDown(with: keyEvent(keyCode: 49, modifiers: []))
                 let label = "tiny-region: " + name + " at " + String(Int(scale)) + "×"
-                check(label + " goes from mouse drag to Return", delivered == expected)
+                check(label + " goes from mouse drag to Space", delivered == expected)
                 guard let delivered,
                       let image = CaptureOverlayController.crop(CapturedScreenshot(image: source, scale: scale),
                                                                 localRect: delivered, screenSize: canvas.size) else {
@@ -1254,9 +1301,9 @@ enum OverlaySelfTest {
         stroke(view, points: [CGPoint(x: moved.minX + 45, y: moved.minY + 42),
                               CGPoint(x: moved.minX + 210, y: moved.minY + 130)])
         view.keyDown(with: keyEvent(keyCode: 36, modifiers: []))
-        check("window-crop: Return exports the edited geometry and its annotation",
+        check("window-crop: Return saves the edited geometry and its annotation",
               exported.count == 1 && exported[0].0 == resized && exported[0].1.count == 1 &&
-                exported[0].1[0].tool == .rectangle && exported[0].2 == .copyClosing && windows.isEmpty)
+                exported[0].1[0].tool == .rectangle && exported[0].2 == .save && windows.isEmpty)
         view.keyDown(with: keyEvent(keyCode: 1, modifiers: [], characters: "s"))
         check("window-crop: S starts one long capture on the adjusted selection",
               scrollRegions == [resized] && view.isScrollActiveForTesting && exported.count == 1)
@@ -3333,24 +3380,8 @@ enum OverlaySelfTest {
         multiBarcode.close()
 
         // Persisted OCR hotkey: same shape as the screenshot hotkey.
-        check(
-            "ocr hotkey: ships unbound like the preference file has it",
-            !HotKeyConfiguration.ocr.isBound
-                && HotKeyConfiguration.ocr == .unbound
-                && HotKeyConfiguration.ocr.displayString == KeyCodeFormatter.keySymbol(0),
-            "display=\(HotKeyConfiguration.ocr.displayString) bound=\(HotKeyConfiguration.ocr.isBound)"
-        )
-        check(
-            "ocr hotkey: the unbound quartet is OCR / 取色 / 按键显示 / 套壳",
-            HotKeyConfiguration.ocr == .colorPicker
-                && HotKeyConfiguration.ocr == .beautify
-                && HotKeyConfiguration.ocr == .unbound
-                && HotKeyConfiguration.screenshot.isBound
-                && HotKeyConfiguration.scroll.isBound
-                && HotKeyConfiguration.record.isBound,
-            "screenshot=\(HotKeyConfiguration.screenshot.displayString) "
-                + "scroll=\(HotKeyConfiguration.scroll.displayString)"
-        )
+        check("ocr hotkey: the configured profile uses Option-O",
+              HotKeyConfiguration.ocr.displayString == "⌥O")
         check(
             "ocr hotkey: action raw value is 4",
             HotKeyAction.ocr.rawValue == 4
@@ -5623,12 +5654,12 @@ enum OverlaySelfTest {
         var stops = 0
         var confirms = 0
         returner.onScrollStop = { stops += 1 }
-        returner.onScrollConfirm = { confirms += 1 }
+        returner.onScrollAction = { if $0 == .save { confirms += 1 } }
         let handledReturn = returner.handleScrollKey(36)
         returner.updateScrollPreview(preview: nil, phase: .finished, autoScrolling: false)
         let handledFinishedReturn = returner.handleScrollKey(76)
         check(
-            "scroll-esc: Return and keypad Enter deliver directly while capturing or reviewing",
+            "scroll-esc: Return and keypad Enter save directly while capturing or reviewing",
             handledReturn && stops == 0 && handledFinishedReturn && confirms == 2,
             "stops=\(stops) confirms=\(confirms)"
         )
@@ -7451,9 +7482,9 @@ enum OverlaySelfTest {
         returnOverlay.onWindowPicked = { id, _ in returnPicks.append(id) }
         returnOverlay.mouseDown(with: event(.leftMouseDown, at: tapPoint))
         returnOverlay.mouseUp(with: event(.leftMouseUp, at: tapPoint))
-        returnOverlay.keyDown(with: keyEvent(keyCode: 36, modifiers: []))
+        returnOverlay.keyDown(with: keyEvent(keyCode: 49, modifiers: []))
         check(
-            "window-crop: Return confirms the window rectangle as copy-and-close",
+            "window-crop: Space confirms the window rectangle as copy-and-close",
             returnConfirms.count == 1
                 && returnConfirms.first?.rect == front.bounds
                 && returnConfirms.first?.action == .copyClosing,
@@ -8083,13 +8114,16 @@ enum OverlaySelfTest {
             fullOverlay.isToolbarVisibleForTesting
         )
 
-        // Number keys lock width:height (0 = free).
+        // Number keys set the aspect ratio while choosing a region.
         let aspectOverlay = makeOverlay()
-        aspectOverlay.applySelectionForTesting(CGRect(x: 100, y: 100, width: 200, height: 150))
         aspectOverlay.keyDown(with: digitEvent(1))
+        aspectOverlay.mouseDown(with: event(.leftMouseDown, at: CGPoint(x: 100, y: 100)))
+        aspectOverlay.mouseDragged(with: event(.leftMouseDragged, at: CGPoint(x: 300, y: 250)))
+        aspectOverlay.mouseUp(with: event(.leftMouseUp, at: CGPoint(x: 300, y: 250)))
         check(
-            "ishot ratio: 1 locks 1:1 and resizes the selection",
+            "ishot ratio: 1 locks a new selection to 1:1",
             aspectOverlay.lockedAspectForTesting == 1
+                && aspectOverlay.selectionRectForTesting.width > 0
                 && abs(aspectOverlay.selectionRectForTesting.width
                     - aspectOverlay.selectionRectForTesting.height) < 0.5,
             "selection=\(format(aspectOverlay.selectionRectForTesting))"
@@ -8237,7 +8271,7 @@ enum OverlaySelfTest {
 
         // Routing is pure, so this never starts a ScreenCaptureKit capture.
         // Two window entries share one picker but not one surface: `窗口截图`
-        // opens the confirmation overlay, `⌃⌥⌘W` stays zero-UI.
+        // opens the confirmation overlay, `⌥S` captures immediately.
         check(
             "mode: .window routes to the window confirmation overlay",
             CaptureCoordinator.entry(for: .window) == .windowOverlay,
@@ -8248,7 +8282,7 @@ enum OverlaySelfTest {
             CaptureCoordinator.entry(for: .window) != .regionOverlay
         )
         check(
-            "instant: ⌃⌥⌘W stays on the zero-UI window capture",
+            "instant: ⌥S uses immediate window capture",
             CaptureCoordinator.entry(for: .region) == .regionOverlay
                 && InstantCaptureKind.window.title == "即时窗口"
         )
@@ -8316,7 +8350,7 @@ enum OverlaySelfTest {
         // Offscreen proof of the confirmation surface itself: the hovered window
         // is punched out of the veil, outlined, and captioned with its size —
         // never with the window's title or owner name. This is what `窗口截图`
-        // now opens (and what `⌃⌥⌘W` skips).
+        // now opens (and what `⌥S` skips).
         let confirmCanvas = TestCanvasView(frame: canvas)
         let confirmRender = CaptureOverlayView(
             frame: confirmCanvas.bounds,
@@ -8652,7 +8686,7 @@ enum OverlaySelfTest {
                     view.selectionRectForTesting == fixture.bounds,
                     "armed=\(view.armedWindowIDForTesting.map(String.init) ?? "-")"
                 )
-                view.keyDown(with: keyEvent(keyCode: 36, modifiers: []))
+                view.keyDown(with: keyEvent(keyCode: 49, modifiers: []))
             } else {
                 check("armed-e2e: the controller exposes its overlay view", false)
             }
@@ -9911,84 +9945,13 @@ enum OverlaySelfTest {
         // enabled rows sharing a combination are detectable before Carbon
         // registration even runs.
         print("[settings] --- unified hotkey slots ---")
-        check(
-            "hotkeys: all thirty bindable actions are enumerated",
-            HotKeyBindingID.allCases.count == 30,
-            "count=\(HotKeyBindingID.allCases.count)"
-        )
-        check(
-            "hotkeys: the overview titles match the requested rows",
-            HotKeyBindingID.allCases.map(\.title) == [
-                "移动", "箭头", "矩形", "椭圆", "直线", "铅笔",
-                "荧光笔", "马赛克", "文字", "便签", "序号", "贴纸",
-                "区域截图", "窗口截图", "固定大小截图", "全屏截图",
-                "即时窗口", "即时全屏", "长截图", "套壳·美化",
-                "OCR", "取色", "按键显示", "录屏",
-                "打开面板", "钉图", "延时截图", "多窗口截图",
-                "摄像头画中画", "打开设置"
-            ],
-            "titles=\(HotKeyBindingID.allCases.map(\.title))"
-        )
-        check(
-            "hotkeys: every slot id is stable and unique",
-            Set(HotKeyBindingID.allCases.map(\.rawValue)).count == 30,
-            "ids=\(HotKeyBindingID.allCases.map(\.rawValue))"
-        )
-        check(
-            "hotkeys: an empty modifier mask is still the unbound placeholder",
-            !HotKeyConfiguration.unbound.isBound
-                && HotKeyConfiguration.ocr == .unbound
-                && HotKeyConfiguration.unbound == HotKeyConfiguration(keyCode: 0, modifiers: 0),
-            "unbound=\(HotKeyConfiguration.unbound)"
-        )
-        // 2026-10-23: the shipped defaults are the owner's exported preference
-        // file (`Unseen-Preferences.plist`), so a fresh preference
-        // domain opens with nine bound slots and the same four unbound ones.
-        // Reading them back through the isolated `AppSettings` proves the
-        // registration defaults, not just the named constants.
-        let shippedSlots: [(String, Bool, HotKeyConfiguration, HotKeyConfiguration)] =
-            HotKeyBindingID.allCases.map { id in
-                let state = settings.hotKeyState(id)
-                let expected: HotKeyConfiguration
-                if let tool = id.annotationTool {
-                    expected = .annotationTool(tool)
-                } else {
-                    switch id {
-                    case .openPanel: expected = .default
-                    case .pin: expected = .pinLastImage
-                    case .region: expected = .screenshot
-                    case .window: expected = .windowCapture
-                    case .capturePreset: expected = .capturePreset
-                    case .fullScreen: expected = .fullScreenCapture
-                    case .instantWindow: expected = .instantWindow
-                    case .instantFullScreen: expected = .instantFullScreen
-                    case .scroll: expected = .scroll
-                    case .beautify: expected = .beautify
-                    case .ocr: expected = .ocr
-                    case .colorPicker: expected = .colorPicker
-                    case .keyDisplay: expected = .unbound
-                    case .record: expected = .record
-                    case .delayCapture: expected = .delayCapture
-                    case .multiWindow: expected = .multiWindowCapture
-                    case .camera: expected = .cameraOverlay
-                    case .openSettings: expected = .openSettings
-                    case .toolMove, .toolArrow, .toolRectangle, .toolEllipse,
-                         .toolLine, .toolPencil, .toolHighlighter, .toolMosaic,
-                         .toolText, .toolNote, .toolCounter, .toolSticker:
-                        preconditionFailure("annotation tools handled above")
-                    }
-                }
-                return (id.title, state.enabled, state.configuration, expected)
-            }
-        check(
-            "hotkeys: a fresh preference domain ships nine globals plus twelve tool keys",
-            shippedSlots.allSatisfy { $0.1 && $0.2 == $0.3 }
-                && shippedSlots.filter { $0.2.isBound }.count == 24
-                && shippedSlots.filter { !$0.2.isBound }.count == 6,
-            "slots=\(shippedSlots.map { "\($0.0)=\($0.2.isBound ? $0.2.displayString : "-")" })"
-        )
-        let shippedBindings = shippedSlots.map {
-            HotKeyBinding(id: $0.0, title: $0.0, configuration: $0.2, isEnabled: $0.1)
+        check("hotkeys: global and annotation rows each have a unique ID",
+              Set(HotKeyBindingID.allCases.map(\.id)).count == HotKeyBindingID.allCases.count)
+        check("hotkeys: each binding appears exactly once in the settings groups",
+              HotKeyGroup.allCases.flatMap(\.members) == HotKeyBindingID.allCases)
+        let shippedBindings = HotKeyBindingID.allCases.map { id in
+            let state = settings.hotKeyState(id)
+            return HotKeyBinding(id: id.rawValue, title: id.title, configuration: state.configuration, isEnabled: state.enabled)
         }
         check(
             "hotkeys: the shipped bindings never collide with each other",
@@ -10060,6 +10023,9 @@ enum OverlaySelfTest {
                 && hotKeyExport[AppSettings.Key.capturePresetHotKeyKeyCode] != nil
                 && hotKeyExport[AppSettings.Key.delayCaptureHotKeyKeyCode] != nil
                 && hotKeyExport[AppSettings.Key.multiWindowHotKeyKeyCode] != nil
+                && hotKeyExport[AppSettings.Key.pinClipboardHotKeyKeyCode] != nil
+                && hotKeyExport[AppSettings.Key.togglePinsHotKeyModifiers] != nil
+                && hotKeyExport[AppSettings.Key.openPinsHotKeyKeyCode] != nil
                 && hotKeyExport[AppSettings.Key.cameraHotKeyModifiers] != nil
                 && hotKeyExport[AppSettings.Key.openSettingsHotKeyKeyCode] != nil,
             "keys=\(hotKeyExport.keys.sorted())"
@@ -10135,7 +10101,7 @@ enum OverlaySelfTest {
         )
         let allAnchors = hotKeyAnchors(for: nil)
         check(
-            "hotkeys: with no selection the page still draws all thirty rows",
+            "hotkeys: with no selection the page still draws all configured rows",
             allAnchors == HotKeyBindingID.allCases.count * 2,
             "anchors=\(allAnchors) expected=\(HotKeyBindingID.allCases.count * 2)"
         )
@@ -14888,10 +14854,10 @@ enum OverlaySelfTest {
             "value=\(settings.presetCaptureWidth)×\(settings.presetCaptureHeight)"
         )
         check(
-            "wiring: scroll hotkey ships bound (⌥Z) with the switch on",
+            "wiring: scroll has no global binding; S is available inside a region",
             settings.scrollHotKeyEnabled
                 && settings.scrollHotKeyConfiguration == .scroll
-                && settings.scrollHotKeyConfiguration.isBound,
+                && !settings.scrollHotKeyConfiguration.isBound,
             "display=\(settings.scrollHotKeyConfiguration.displayString) "
                 + "bound=\(settings.scrollHotKeyConfiguration.isBound)"
         )
@@ -14919,7 +14885,7 @@ enum OverlaySelfTest {
         )
 
         check(
-            "wiring: record hotkey ships bound (⌥X) with the switch on",
+            "wiring: record hotkey ships bound (⌥Q) with the switch on",
             settings.recordHotKeyEnabled
                 && settings.recordHotKeyConfiguration == .record
                 && settings.recordHotKeyConfiguration.isBound,
@@ -15152,18 +15118,17 @@ enum OverlaySelfTest {
         let expected: [(entry: MenuBarEntry, key: String, mask: NSEvent.ModifierFlags, text: String)] = [
             // Global shortcut rows: the bindable combination, in the key and
             // the mask AppKit needs to draw and match it.
-            // The shipped binding is ⌘P (key code 35), not the README's ⌥⌘V.
             (.openClipboard, "p", [.command], "⌘P"),
             (.captureRegion, "a", [.option], "⌥A"),
-            (.captureWindow, "q", [.option], "⌥Q"),
+            (.captureWindow, "", [], ""),
             (.captureFullScreen, "w", [.option], "⌥W"),
-            (.ocr, "", [], ""),
-            (.scroll, "z", [.option], "⌥Z"),
-            (.recording, "x", [.option], "⌥X"),
+            (.ocr, "o", [.option], "⌥O"),
+            (.scroll, "", [], ""),
+            (.recording, "q", [.option], "⌥Q"),
             (.colorPicker, "", [], ""),
             (.keyDisplay, "", [], ""),
-            // Rows with no bindable slot fall back to the app menu's key.
-            (.capturePreset, "e", [.control, .option, .command], "⌃⌥⌘E"),
+            (.capturePreset, "d", [.option], "⌥D"),
+            // Rows with no active global binding fall back to the app menu's key.
             (.settings, ",", [.command], "⌘,"),
             (.quit, "q", [.command], "⌘Q"),
             // No shortcut anywhere: no key, and therefore no glyph.
@@ -15195,9 +15160,9 @@ enum OverlaySelfTest {
 
         check(
             "status menu: an unbound row reserves no key and draws no placeholder",
-            [MenuBarEntry.ocr, .colorPicker, .keyDisplay, .camera, .about]
+            [MenuBarEntry.scroll, .captureWindow, .colorPicker, .keyDisplay, .camera, .about]
                 .allSatisfy { text(find($0, in: status)).isEmpty },
-            "empty=" + [MenuBarEntry.ocr, .colorPicker, .keyDisplay, .camera, .about]
+            "empty=" + [MenuBarEntry.scroll, .captureWindow, .colorPicker, .keyDisplay, .camera, .about]
                 .map { "\($0.rawValue):\(text(find($0, in: status)))" }
                 .joined(separator: " ")
         )
@@ -15217,7 +15182,7 @@ enum OverlaySelfTest {
         }
         check(
             "status menu: a global row reads the same as the 快捷键 page",
-            drifting.isEmpty && boundRows == 7,
+            drifting.isEmpty && boundRows == expected.filter { $0.entry.hotKeyID != nil && !$0.key.isEmpty }.count,
             drifting.isEmpty ? "bound=\(boundRows)" : drifting.joined(separator: " ")
         )
 
@@ -15237,41 +15202,39 @@ enum OverlaySelfTest {
         // A switched-off feature must not advertise its key: Carbon does not
         // register it, so the right-hand column would be a promise the app
         // cannot keep.
-        settings.scrollHotKeyEnabled = false
-        let scrollOff = menu()
+        settings.recordHotKeyEnabled = false
+        let recordOff = menu()
         check(
             "status menu: switching a shortcut off clears its row",
-            text(find(.scroll, in: scrollOff)).isEmpty
-                && text(find(.captureRegion, in: scrollOff)) == "⌥A",
-            "scroll=\(text(find(.scroll, in: scrollOff))) "
-                + "region=\(text(find(.captureRegion, in: scrollOff)))"
+            text(find(.recording, in: recordOff)).isEmpty
+                && text(find(.captureRegion, in: recordOff)) == "⌥A",
+            "record=\(text(find(.recording, in: recordOff))) "
+                + "region=\(text(find(.captureRegion, in: recordOff)))"
         )
-        settings.scrollHotKeyEnabled = true
+        settings.recordHotKeyEnabled = true
 
         // Clearing a slot (the recorder's ×) does the same, independently of
         // the switch.
-        let savedKeyCode = settings.scrollHotKeyKeyCode
-        let savedModifiers = settings.scrollHotKeyModifiers
-        settings.scrollHotKeyKeyCode = Int(HotKeyConfiguration.unbound.keyCode)
-        settings.scrollHotKeyModifiers = Int(HotKeyConfiguration.unbound.modifiers)
+        let savedKeyCode = settings.recordHotKeyKeyCode
+        let savedModifiers = settings.recordHotKeyModifiers
+        settings.recordHotKeyKeyCode = Int(HotKeyConfiguration.unbound.keyCode)
+        settings.recordHotKeyModifiers = Int(HotKeyConfiguration.unbound.modifiers)
         let cleared = menu()
         check(
             "status menu: clearing a slot clears its row, the switch stays on",
-            settings.scrollHotKeyEnabled
-                && text(find(.scroll, in: cleared)).isEmpty,
-            "scroll=\(text(find(.scroll, in: cleared)))"
+            settings.recordHotKeyEnabled
+                && text(find(.recording, in: cleared)).isEmpty,
+            "record=\(text(find(.recording, in: cleared)))"
         )
-        settings.scrollHotKeyKeyCode = savedKeyCode
-        settings.scrollHotKeyModifiers = savedModifiers
+        settings.recordHotKeyKeyCode = savedKeyCode
+        settings.recordHotKeyModifiers = savedModifiers
 
         // ⇧⌘P lives on 钉图, which has no status row; the status menu must not
         // borrow it for 退出 or anything else.
         check(
             "status menu: only the rows with a real slot print a key",
-            MenuBarEntry.allCases.filter { !text(find($0, in: status)).isEmpty }
-                .map(\.rawValue)
-                == ["openClipboard", "captureRegion", "captureWindow", "capturePreset",
-                    "captureFullScreen", "scroll", "recording", "settings", "quit"],
+            Set(MenuBarEntry.allCases.filter { !text(find($0, in: status)).isEmpty })
+                == Set(expected.filter { !$0.key.isEmpty }.map(\.entry)),
             "rows=" + MenuBarEntry.allCases
                 .filter { !text(find($0, in: status)).isEmpty }
                 .map(\.rawValue).joined(separator: ",")
@@ -15300,7 +15263,7 @@ enum OverlaySelfTest {
         check("status menu: the shortcut column is dumped for review", !dump.isEmpty)
     }
 
-    /// The 快捷键 page as cards: four `GroupSlab`s, thirty rows, one aligned
+    /// The 快捷键 page as cards: four `GroupSlab`s, all configured rows, one aligned
     /// shortcut column, the `GroupRow` rhythm, and no caption strip.
     ///
     /// The real page is laid out in an `NSHostingView`; the columns are read
@@ -15316,7 +15279,7 @@ enum OverlaySelfTest {
     /// 538 pt pane. A caption row, a stacked fallback and a zebra stripe are
     /// gone with the table, so there is nothing left to assert about them.
     private static func runHotKeyListTests(into directory: URL) {
-        print("[hotkey-list] --- four cards, thirty rows, one shortcut column ---")
+        print("[hotkey-list] --- four cards, all configured rows, one shortcut column ---")
         let tempHome = URL(fileURLWithPath: NSTemporaryDirectory())
             .appendingPathComponent("unseen-hotkey-list-\(UUID().uuidString)", isDirectory: true)
         try? FileManager.default.createDirectory(at: tempHome, withIntermediateDirectories: true)
@@ -15434,14 +15397,14 @@ enum OverlaySelfTest {
         let totalRows = HotKeyBindingID.allCases.count
 
         check(
-            "hotkey-list: with no selection the page draws all thirty actions",
+            "hotkey-list: with no selection the page draws all configured actions",
             slots.count == totalRows && defaultAnchors.count == totalRows,
             "slots=\(slots.count) defaults=\(defaultAnchors.count) expected=\(totalRows)"
         )
 
         let slabs = countSubviews(of: GroupSlabMarkerView.self, in: page.hosting)
         check(
-            "hotkey-list: the thirty rows live in four GroupSlab cards",
+            "hotkey-list: the shortcut rows live in four GroupSlab cards",
             slabs == HotKeyGroup.allCases.count
                 && HotKeyGroup.allCases.reduce(0) { $0 + $1.members.count } == totalRows,
             "slabs=\(slabs) blocks=\(HotKeyGroup.allCases.count) rows=\(totalRows)"
@@ -15490,7 +15453,7 @@ enum OverlaySelfTest {
         }
         let expectedGap = HotKeyListMetrics.shortcutColumn + HotKeyListMetrics.controlGap
         check(
-            "hotkey-list: one shortcut column at 136 + 8 pt on all thirty rows",
+            "hotkey-list: one shortcut column at 136 + 8 pt on all configured rows",
             drift.isEmpty && abs((defaultX - slotX) - expectedGap) < 0.5,
             drift.isEmpty
                 ? "slot=\(number(slotX)) default=\(number(defaultX)) "
@@ -15501,8 +15464,8 @@ enum OverlaySelfTest {
         // The recorder the cards embed carries only its slot (the 默认 capsule
         // lives in the row), and the slot is exactly the declared width.
         let slotOnly = HotKeyRecorderView(
-            keyCode: .constant(Int(HotKeyConfiguration.scroll.keyCode)),
-            modifiers: .constant(Int(HotKeyConfiguration.scroll.modifiers)),
+            keyCode: .constant(Int(HotKeyConfiguration.record.keyCode)),
+            modifiers: .constant(Int(HotKeyConfiguration.record.modifiers)),
             showsDefaultButton: false
         )
         let slotHosting = NSHostingView(rootView: slotOnly)
@@ -15543,14 +15506,14 @@ enum OverlaySelfTest {
                 + "needs=\(number(textWidth(longest)))"
         )
 
-        // The four blocks cover the thirty actions in the order they ship.
+        // The four blocks cover the shortcut actions in the order they ship.
         check(
-            "hotkey-list: the four blocks cover all thirty actions",
+            "hotkey-list: the four blocks cover all configured actions",
             HotKeyGroup.allCases.flatMap(\.members) == HotKeyBindingID.allCases
                 && HotKeyGroup.annotationTools.members.count == 12
                 && HotKeyGroup.capture.members.count == 8
                 && HotKeyGroup.tools.members.count == 4
-                && HotKeyGroup.application.members.count == 6,
+                && HotKeyGroup.application.members.count == 9,
             "blocks=" + HotKeyGroup.allCases
                 .map { "\($0.rawValue):\($0.members.count)" }.joined(separator: " ")
         )
@@ -15877,8 +15840,8 @@ enum OverlaySelfTest {
     private static func runHotKeyClearEntryTests(into directory: URL) async {
         let unboundView = HotKeyRecorderView(keyCode: .constant(0), modifiers: .constant(0))
         let boundView = HotKeyRecorderView(
-            keyCode: .constant(Int(HotKeyConfiguration.scroll.keyCode)),
-            modifiers: .constant(Int(HotKeyConfiguration.scroll.modifiers))
+            keyCode: .constant(Int(HotKeyConfiguration.record.keyCode)),
+            modifiers: .constant(Int(HotKeyConfiguration.record.modifiers))
         )
         let unboundHosting = NSHostingView(rootView: unboundView)
         let boundHosting = NSHostingView(rootView: boundView)
@@ -15901,8 +15864,8 @@ enum OverlaySelfTest {
         )
 
         // The slot is one button now, so a click anywhere on it arms recording.
-        var keyCode = Int(HotKeyConfiguration.scroll.keyCode)
-        var modifiers = Int(HotKeyConfiguration.scroll.modifiers)
+        var keyCode = Int(HotKeyConfiguration.record.keyCode)
+        var modifiers = Int(HotKeyConfiguration.record.modifiers)
         let interactive = HotKeyRecorderView(
             keyCode: Binding(get: { keyCode }, set: { keyCode = $0 }),
             modifiers: Binding(get: { modifiers }, set: { modifiers = $0 })
@@ -15977,7 +15940,7 @@ enum OverlaySelfTest {
         await settle()
         check(
             "hotkey slot: an armed slot captures the posted ⌥A through the monitor",
-            keyCode != Int(HotKeyConfiguration.scroll.keyCode) && shown() == "⌥A",
+            keyCode != Int(HotKeyConfiguration.record.keyCode) && shown() == "⌥A",
             "keyCode=\(keyCode) modifiers=\(modifiers) shown=\(shown())"
         )
 
@@ -16697,7 +16660,7 @@ enum OverlaySelfTest {
             print("[own-window] SKIP own-window pixels: no screen-recording permission")
         }
 
-        // 4. The history panel (⌥⌘V): a real `ClipboardPanel`, the class and
+        // 4. The history panel (⌘P): a real `ClipboardPanel`, the class and
         //    level the production panel uses.
         let clipboardPanel = ClipboardPanel(
             contentRect: NSRect(x: 640, y: 300, width: 420, height: 560),
@@ -16773,7 +16736,7 @@ enum OverlaySelfTest {
                 + "rows=\(rowSummary(pinOutcome))"
         )
 
-        // 6. The region overlay (⌃⌥⌘A): the production controller's real
+        // 6. The region overlay (⌥A): the production controller's real
         //    full-screen panels, above everything. The picker at the main
         //    window's centre must walk past them and never select one.
         //
@@ -16870,10 +16833,10 @@ enum OverlaySelfTest {
                 + "bound=\(settings.instantWindowHotKeyConfiguration.isBound)"
         )
         check(
-            "wiring: instant full-screen hotkey ships bound (⌥D) with the switch on",
+            "wiring: instant full-screen can be configured and ships without a global binding",
             settings.instantFullScreenHotKeyEnabled
                 && settings.instantFullScreenHotKeyConfiguration == .instantFullScreen
-                && settings.instantFullScreenHotKeyConfiguration.isBound,
+                && !settings.instantFullScreenHotKeyConfiguration.isBound,
             "display=\(settings.instantFullScreenHotKeyConfiguration.displayString) "
                 + "bound=\(settings.instantFullScreenHotKeyConfiguration.isBound)"
         )
@@ -16944,14 +16907,18 @@ enum OverlaySelfTest {
         let center = GlobalHotKeyCenter.shared
         let windowRegistered = center.set(
             .instantWindow,
-            configuration: .instantWindow
+            configuration: AppSettings.registeredConfiguration(
+                enabled: settings.instantWindowHotKeyEnabled, settings.instantWindowHotKeyConfiguration
+            )
         ) {}
         let fullRegistered = center.set(
             .instantFullScreen,
-            configuration: .instantFullScreen
+            configuration: AppSettings.registeredConfiguration(
+                enabled: settings.instantFullScreenHotKeyEnabled, settings.instantFullScreenHotKeyConfiguration
+            )
         ) {}
         check(
-            "wiring: the two instant hotkeys register with Carbon",
+            "wiring: the configured instant shortcut registers and the unbound entry stays clear",
             windowRegistered && fullRegistered
                 && center.lastErrors[.instantWindow] == nil
                 && center.lastErrors[.instantFullScreen] == nil,
@@ -19592,7 +19559,7 @@ enum OverlaySelfTest {
         view.onScrollAction = { commands.append($0) }
         for key in [UInt16(36), 49, 31] { _ = view.handleScrollKey(key) }
         check("workspace: Return, Space and O deliver the long image in a single step",
-              commands == [.copyClosing, .save, .ocr])
+              commands == [.save, .copyClosing, .ocr])
         desktopView.image = NSImage(cgImage: scrolled, size: bounds.size)
         let preview = ScrollPreviewFrame.make(from: document, size: view.scrollBandSize)
         view.updateScrollPreview(preview: preview, phase: .capturing, autoScrolling: true)
@@ -19611,7 +19578,7 @@ enum OverlaySelfTest {
         click(view, at: CGPoint(x: selected.midX, y: selected.midY))
         view.setTextInputValueForTesting("示例文字")
         _ = view.handleScrollKey(36)
-        check("workspace: editing text consumes Return before the copy command",
+        check("workspace: editing text consumes Return before the save command",
               view.annotationsForExport.last?.text == "示例文字" && commands.count == 3)
         check("workspace: the main screenshot page keeps its four original settings routes",
               CaptureToolMode.allCases == [.region, .window, .fixedSize, .fullScreen]
@@ -20614,8 +20581,8 @@ private struct CaptureModesPreview: View {
                 Image(systemName: "command")
                     .font(.system(size: 9))
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("区域 ⌃⌥⌘A")
-                    Text("窗口 ⌃⌥⌘W")
+                    Text("区域 ⌥A")
+                    Text("即时窗口 ⌥S")
                 }
                 .font(.system(size: 10))
                 Spacer(minLength: 0)

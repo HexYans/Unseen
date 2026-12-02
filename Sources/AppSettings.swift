@@ -82,10 +82,6 @@ final class AppSettings {
         static let instantFullScreenHotKeyEnabled = "instantFullScreenHotKeyEnabled"
         static let instantFullScreenHotKeyKeyCode = "instantFullScreenHotKeyKeyCode"
         static let instantFullScreenHotKeyModifiers = "instantFullScreenHotKeyModifiers"
-        // 窗口截图 (the confirmation overlay) and 全屏截图 (the mode entry) had
-        // no bindable shortcut before; 按键显示 gains one too. Their shipped
-        // values come from the owner's preference file: ⌥Q / ⌥W bound,
-        // 按键显示 unbound.
         static let windowHotKeyEnabled = "windowHotKeyEnabled"
         static let windowHotKeyKeyCode = "windowHotKeyKeyCode"
         static let windowHotKeyModifiers = "windowHotKeyModifiers"
@@ -95,10 +91,6 @@ final class AppSettings {
         static let keyDisplayHotKeyEnabled = "keyDisplayHotKeyEnabled"
         static let keyDisplayHotKeyKeyCode = "keyDisplayHotKeyKeyCode"
         static let keyDisplayHotKeyModifiers = "keyDisplayHotKeyModifiers"
-        // 固定大小 / 延时 / 多窗口 / 摄像头 / 打开设置. These actions existed
-        // only as menu items; they are ordinary bindable slots now. The three
-        // capture modes ship with the app-menu combinations (⌃⌥⌘E / D / M),
-        // 摄像头 and 打开设置 ship unbound.
         static let capturePresetHotKeyKeyCode = "capturePresetHotKeyKeyCode"
         static let capturePresetHotKeyModifiers = "capturePresetHotKeyModifiers"
         static let delayCaptureHotKeyKeyCode = "delayCaptureHotKeyKeyCode"
@@ -109,6 +101,12 @@ final class AppSettings {
         static let cameraHotKeyModifiers = "cameraHotKeyModifiers"
         static let openSettingsHotKeyKeyCode = "openSettingsHotKeyKeyCode"
         static let openSettingsHotKeyModifiers = "openSettingsHotKeyModifiers"
+        static let pinClipboardHotKeyKeyCode = "pinClipboardHotKeyKeyCode"
+        static let pinClipboardHotKeyModifiers = "pinClipboardHotKeyModifiers"
+        static let togglePinsHotKeyKeyCode = "togglePinsHotKeyKeyCode"
+        static let togglePinsHotKeyModifiers = "togglePinsHotKeyModifiers"
+        static let openPinsHotKeyKeyCode = "openPinsHotKeyKeyCode"
+        static let openPinsHotKeyModifiers = "openPinsHotKeyModifiers"
         static let instantCaptureSound = "instantCaptureSound"
         static let instantCaptureVisualCue = "instantCaptureVisualCue"
         static let instantCaptureAlsoSave = "instantCaptureAlsoSave"
@@ -563,6 +561,36 @@ final class AppSettings {
         enabled && configuration.isBound ? configuration : nil
     }
 
+    var pinClipboardHotKeyKeyCode: Int {
+        didSet { defaults.set(pinClipboardHotKeyKeyCode, forKey: Key.pinClipboardHotKeyKeyCode) }
+    }
+    var pinClipboardHotKeyModifiers: Int {
+        didSet { defaults.set(pinClipboardHotKeyModifiers, forKey: Key.pinClipboardHotKeyModifiers) }
+    }
+    var pinClipboardHotKeyConfiguration: HotKeyConfiguration {
+        HotKeyConfiguration(keyCode: UInt32(pinClipboardHotKeyKeyCode), modifiers: UInt32(pinClipboardHotKeyModifiers))
+    }
+
+    var togglePinsHotKeyKeyCode: Int {
+        didSet { defaults.set(togglePinsHotKeyKeyCode, forKey: Key.togglePinsHotKeyKeyCode) }
+    }
+    var togglePinsHotKeyModifiers: Int {
+        didSet { defaults.set(togglePinsHotKeyModifiers, forKey: Key.togglePinsHotKeyModifiers) }
+    }
+    var togglePinsHotKeyConfiguration: HotKeyConfiguration {
+        HotKeyConfiguration(keyCode: UInt32(togglePinsHotKeyKeyCode), modifiers: UInt32(togglePinsHotKeyModifiers))
+    }
+
+    var openPinsHotKeyKeyCode: Int {
+        didSet { defaults.set(openPinsHotKeyKeyCode, forKey: Key.openPinsHotKeyKeyCode) }
+    }
+    var openPinsHotKeyModifiers: Int {
+        didSet { defaults.set(openPinsHotKeyModifiers, forKey: Key.openPinsHotKeyModifiers) }
+    }
+    var openPinsHotKeyConfiguration: HotKeyConfiguration {
+        HotKeyConfiguration(keyCode: UInt32(openPinsHotKeyKeyCode), modifiers: UInt32(openPinsHotKeyModifiers))
+    }
+
     /// The switch and the stored combination behind one bindable action.
     ///
     /// This is the read-only projection the status menu needs: it must show
@@ -573,6 +601,9 @@ final class AppSettings {
         switch id {
         case .openPanel: (hotKeyEnabled, hotKeyConfiguration)
         case .pin: (pinHotKeyEnabled, pinHotKeyConfiguration)
+        case .pinClipboard: (true, pinClipboardHotKeyConfiguration)
+        case .togglePins: (true, togglePinsHotKeyConfiguration)
+        case .openPins: (true, openPinsHotKeyConfiguration)
         case .region: (screenshotHotKeyEnabled, screenshotHotKeyConfiguration)
         case .window: (windowHotKeyEnabled, windowHotKeyConfiguration)
         case .fullScreen: (fullScreenHotKeyEnabled, fullScreenHotKeyConfiguration)
@@ -596,18 +627,112 @@ final class AppSettings {
         }
     }
 
-    // MARK: - 标注工具快捷键（overlay-local）
+    /// Use the same key paths for per-row editing and restoring the complete shortcut profile.
+    struct GlobalShortcutFields {
+        let keyCode: ReferenceWritableKeyPath<AppSettings, Int>
+        let modifiers: ReferenceWritableKeyPath<AppSettings, Int>
+        let factory: HotKeyConfiguration
+        let storedKeys: (String, String)
 
-    /// Shipped overlay shortcuts: one ⌘-numeral per tool.
-    static let defaultAnnotationToolHotKeys: [String: [String: Int]] = Dictionary(
-        uniqueKeysWithValues: AnnotationTool.allCases.map { tool in
-            let configuration = HotKeyConfiguration.annotationTool(tool)
-            return (
-                tool.rawValue,
-                ["keyCode": Int(configuration.keyCode), "modifiers": Int(configuration.modifiers)]
-            )
+        init(_ keyCode: ReferenceWritableKeyPath<AppSettings, Int>,
+             _ modifiers: ReferenceWritableKeyPath<AppSettings, Int>,
+             _ factory: HotKeyConfiguration, _ storedKeys: (String, String)) {
+            self.keyCode = keyCode
+            self.modifiers = modifiers
+            self.factory = factory
+            self.storedKeys = storedKeys
         }
-    )
+    }
+
+    static func globalShortcutFields(for id: HotKeyBindingID) -> GlobalShortcutFields? {
+        switch id {
+        case .openPanel:
+            GlobalShortcutFields(\.hotKeyKeyCode, \.hotKeyModifiers, .default,
+                                 (Key.hotKeyKeyCode, Key.hotKeyModifiers))
+        case .pin:
+            GlobalShortcutFields(\.pinHotKeyKeyCode, \.pinHotKeyModifiers, .pinLastImage,
+                                 (Key.pinHotKeyKeyCode, Key.pinHotKeyModifiers))
+        case .region:
+            GlobalShortcutFields(\.screenshotHotKeyKeyCode, \.screenshotHotKeyModifiers, .screenshot,
+                                 (Key.screenshotHotKeyKeyCode, Key.screenshotHotKeyModifiers))
+        case .window:
+            GlobalShortcutFields(\.windowHotKeyKeyCode, \.windowHotKeyModifiers, .windowCapture,
+                                 (Key.windowHotKeyKeyCode, Key.windowHotKeyModifiers))
+        case .fullScreen:
+            GlobalShortcutFields(\.fullScreenHotKeyKeyCode, \.fullScreenHotKeyModifiers, .fullScreenCapture,
+                                 (Key.fullScreenHotKeyKeyCode, Key.fullScreenHotKeyModifiers))
+        case .instantWindow:
+            GlobalShortcutFields(\.instantWindowHotKeyKeyCode, \.instantWindowHotKeyModifiers, .instantWindow,
+                                 (Key.instantWindowHotKeyKeyCode, Key.instantWindowHotKeyModifiers))
+        case .instantFullScreen:
+            GlobalShortcutFields(\.instantFullScreenHotKeyKeyCode, \.instantFullScreenHotKeyModifiers, .instantFullScreen,
+                                 (Key.instantFullScreenHotKeyKeyCode, Key.instantFullScreenHotKeyModifiers))
+        case .scroll:
+            GlobalShortcutFields(\.scrollHotKeyKeyCode, \.scrollHotKeyModifiers, .scroll,
+                                 (Key.scrollHotKeyKeyCode, Key.scrollHotKeyModifiers))
+        case .record:
+            GlobalShortcutFields(\.recordHotKeyKeyCode, \.recordHotKeyModifiers, .record,
+                                 (Key.recordHotKeyKeyCode, Key.recordHotKeyModifiers))
+        case .ocr:
+            GlobalShortcutFields(\.ocrHotKeyKeyCode, \.ocrHotKeyModifiers, .ocr,
+                                 (Key.ocrHotKeyKeyCode, Key.ocrHotKeyModifiers))
+        case .colorPicker:
+            GlobalShortcutFields(\.colorPickerHotKeyKeyCode, \.colorPickerHotKeyModifiers, .colorPicker,
+                                 (Key.colorPickerHotKeyKeyCode, Key.colorPickerHotKeyModifiers))
+        case .keyDisplay:
+            GlobalShortcutFields(\.keyDisplayHotKeyKeyCode, \.keyDisplayHotKeyModifiers, .unbound,
+                                 (Key.keyDisplayHotKeyKeyCode, Key.keyDisplayHotKeyModifiers))
+        case .beautify:
+            GlobalShortcutFields(\.beautifyHotKeyKeyCode, \.beautifyHotKeyModifiers, .beautify,
+                                 (Key.beautifyHotKeyKeyCode, Key.beautifyHotKeyModifiers))
+        case .pinClipboard:
+            GlobalShortcutFields(\.pinClipboardHotKeyKeyCode, \.pinClipboardHotKeyModifiers, .pinClipboard,
+                                 (Key.pinClipboardHotKeyKeyCode, Key.pinClipboardHotKeyModifiers))
+        case .togglePins:
+            GlobalShortcutFields(\.togglePinsHotKeyKeyCode, \.togglePinsHotKeyModifiers, .togglePins,
+                                 (Key.togglePinsHotKeyKeyCode, Key.togglePinsHotKeyModifiers))
+        case .openPins:
+            GlobalShortcutFields(\.openPinsHotKeyKeyCode, \.openPinsHotKeyModifiers, .openPins,
+                                 (Key.openPinsHotKeyKeyCode, Key.openPinsHotKeyModifiers))
+        case .capturePreset:
+            GlobalShortcutFields(\.capturePresetHotKeyKeyCode, \.capturePresetHotKeyModifiers, .capturePreset,
+                                 (Key.capturePresetHotKeyKeyCode, Key.capturePresetHotKeyModifiers))
+        case .delayCapture:
+            GlobalShortcutFields(\.delayCaptureHotKeyKeyCode, \.delayCaptureHotKeyModifiers, .delayCapture,
+                                 (Key.delayCaptureHotKeyKeyCode, Key.delayCaptureHotKeyModifiers))
+        case .multiWindow:
+            GlobalShortcutFields(\.multiWindowHotKeyKeyCode, \.multiWindowHotKeyModifiers, .multiWindowCapture,
+                                 (Key.multiWindowHotKeyKeyCode, Key.multiWindowHotKeyModifiers))
+        case .camera:
+            GlobalShortcutFields(\.cameraHotKeyKeyCode, \.cameraHotKeyModifiers, .cameraOverlay,
+                                 (Key.cameraHotKeyKeyCode, Key.cameraHotKeyModifiers))
+        case .openSettings:
+            GlobalShortcutFields(\.openSettingsHotKeyKeyCode, \.openSettingsHotKeyModifiers, .openSettings,
+                                 (Key.openSettingsHotKeyKeyCode, Key.openSettingsHotKeyModifiers))
+        case .toolMove, .toolArrow, .toolRectangle, .toolEllipse, .toolLine, .toolPencil,
+             .toolHighlighter, .toolMosaic, .toolText, .toolNote, .toolCounter, .toolSticker:
+            nil
+        }
+    }
+
+    /// Removing the override also lets this action pick up later factory defaults.
+    func restoreDefaultHotKey(_ id: HotKeyBindingID) {
+        if let tool = id.annotationTool {
+            annotationToolHotKeys.removeValue(forKey: tool.rawValue)
+        } else if let fields = Self.globalShortcutFields(for: id) {
+            self[keyPath: fields.keyCode] = Int(fields.factory.keyCode)
+            self[keyPath: fields.modifiers] = Int(fields.factory.modifiers)
+            defaults.removeObject(forKey: fields.storedKeys.0)
+            defaults.removeObject(forKey: fields.storedKeys.1)
+        }
+    }
+
+    func restoreDefaultHotKeys() {
+        for id in HotKeyBindingID.allCases where id.isGlobal { restoreDefaultHotKey(id) }
+        resetAnnotationToolHotKeys()
+    }
+
+    // MARK: - 标注工具快捷键（overlay-local）
 
     /// The stored shortcut for one annotation tool, with the shipped default
     /// when the preference has no entry.
@@ -639,14 +764,15 @@ final class AppSettings {
     /// the capture overlay's own `keyDown`; the first match wins when two tools
     /// were deliberately bound together (the settings table flags that).
     func annotationTool(matching configuration: HotKeyConfiguration) -> AnnotationTool? {
-        guard configuration.isBound else { return nil }
+        guard configuration.isAnnotationShortcut else { return nil }
         return AnnotationTool.allCases.first {
             annotationToolConfiguration($0) == configuration
         }
     }
 
     func resetAnnotationToolHotKeys() {
-        annotationToolHotKeys = Self.defaultAnnotationToolHotKeys
+        annotationToolHotKeys = [:]
+        defaults.removeObject(forKey: Key.annotationToolHotKeys)
     }
 
     /// Plist import sanitising: keep only known tools and the two integer
@@ -1319,13 +1445,6 @@ final class AppSettings {
         //
         // The appearance pair ships as 液态玻璃.
         //
-        // Every key below is the owner's exported preference file
-        // (`Unseen-Preferences.plist`, 2026-10-23) turned into a
-        // registration default, including the twelve bound hot keys. The one
-        // deliberate exception is `menuBarCustomTitles`: the owner asked that
-        // the status-menu renames not be baked in, so it stays empty and the
-        // status menu keeps drawing each row's canonical title.
-        //
         // `register(defaults:)` lands in the *registration* domain, never in
         // the persistent one, so nothing is written to disk and an existing
         // user's stored value always wins.
@@ -1388,6 +1507,12 @@ final class AppSettings {
             Key.cameraHotKeyModifiers: Int(HotKeyConfiguration.cameraOverlay.modifiers),
             Key.openSettingsHotKeyKeyCode: Int(HotKeyConfiguration.openSettings.keyCode),
             Key.openSettingsHotKeyModifiers: Int(HotKeyConfiguration.openSettings.modifiers),
+            Key.pinClipboardHotKeyKeyCode: Int(HotKeyConfiguration.pinClipboard.keyCode),
+            Key.pinClipboardHotKeyModifiers: Int(HotKeyConfiguration.pinClipboard.modifiers),
+            Key.togglePinsHotKeyKeyCode: Int(HotKeyConfiguration.togglePins.keyCode),
+            Key.togglePinsHotKeyModifiers: Int(HotKeyConfiguration.togglePins.modifiers),
+            Key.openPinsHotKeyKeyCode: Int(HotKeyConfiguration.openPins.keyCode),
+            Key.openPinsHotKeyModifiers: Int(HotKeyConfiguration.openPins.modifiers),
             Key.instantCaptureSound: true,
             Key.instantCaptureVisualCue: true,
             Key.instantCaptureAlsoSave: false,
@@ -1443,7 +1568,7 @@ final class AppSettings {
             Key.annotationFontSize: 20.0,
             Key.annotationHiddenTools: [String](),
             Key.annotationToolOrder: AppSettings.defaultAnnotationToolOrder,
-            Key.annotationToolHotKeys: AppSettings.defaultAnnotationToolHotKeys,
+            Key.annotationToolHotKeys: [String: [String: Int]](),
             Key.scrollCaptureInterval: ScrollCaptureController.defaultInterval,
             Key.scrollCaptureMaxFrames: 200,
             Key.scrollCaptureShowsHUD: true,
@@ -1514,6 +1639,12 @@ final class AppSettings {
         cameraHotKeyModifiers = defaults.integer(forKey: Key.cameraHotKeyModifiers)
         openSettingsHotKeyKeyCode = defaults.integer(forKey: Key.openSettingsHotKeyKeyCode)
         openSettingsHotKeyModifiers = defaults.integer(forKey: Key.openSettingsHotKeyModifiers)
+        pinClipboardHotKeyKeyCode = defaults.integer(forKey: Key.pinClipboardHotKeyKeyCode)
+        pinClipboardHotKeyModifiers = defaults.integer(forKey: Key.pinClipboardHotKeyModifiers)
+        togglePinsHotKeyKeyCode = defaults.integer(forKey: Key.togglePinsHotKeyKeyCode)
+        togglePinsHotKeyModifiers = defaults.integer(forKey: Key.togglePinsHotKeyModifiers)
+        openPinsHotKeyKeyCode = defaults.integer(forKey: Key.openPinsHotKeyKeyCode)
+        openPinsHotKeyModifiers = defaults.integer(forKey: Key.openPinsHotKeyModifiers)
         instantCaptureSound = defaults.bool(forKey: Key.instantCaptureSound)
         instantCaptureVisualCue = defaults.bool(forKey: Key.instantCaptureVisualCue)
         instantCaptureAlsoSave = defaults.bool(forKey: Key.instantCaptureAlsoSave)
@@ -1650,6 +1781,7 @@ final class AppSettings {
             defaults.removeObject(forKey: key)
         }
         reloadFromDefaults()
+        restoreDefaultHotKeys()
     }
 
     static let exportedKeys: Set<String> = [
@@ -1677,6 +1809,9 @@ final class AppSettings {
         Key.multiWindowHotKeyKeyCode, Key.multiWindowHotKeyModifiers,
         Key.cameraHotKeyKeyCode, Key.cameraHotKeyModifiers,
         Key.openSettingsHotKeyKeyCode, Key.openSettingsHotKeyModifiers,
+        Key.pinClipboardHotKeyKeyCode, Key.pinClipboardHotKeyModifiers,
+        Key.togglePinsHotKeyKeyCode, Key.togglePinsHotKeyModifiers,
+        Key.openPinsHotKeyKeyCode, Key.openPinsHotKeyModifiers,
         Key.instantCaptureSound, Key.instantCaptureVisualCue, Key.instantCaptureAlsoSave,
         Key.recordingFormat, Key.recordingFrameRate, Key.recordingBitrate, Key.recordingMicrophone,
         Key.colorPickerFormat, Key.keyDisplayEnabled, Key.keyDisplayPosition, Key.keyDisplayDuration,
@@ -1764,6 +1899,12 @@ final class AppSettings {
         cameraHotKeyModifiers = defaults.integer(forKey: Key.cameraHotKeyModifiers)
         openSettingsHotKeyKeyCode = defaults.integer(forKey: Key.openSettingsHotKeyKeyCode)
         openSettingsHotKeyModifiers = defaults.integer(forKey: Key.openSettingsHotKeyModifiers)
+        pinClipboardHotKeyKeyCode = defaults.integer(forKey: Key.pinClipboardHotKeyKeyCode)
+        pinClipboardHotKeyModifiers = defaults.integer(forKey: Key.pinClipboardHotKeyModifiers)
+        togglePinsHotKeyKeyCode = defaults.integer(forKey: Key.togglePinsHotKeyKeyCode)
+        togglePinsHotKeyModifiers = defaults.integer(forKey: Key.togglePinsHotKeyModifiers)
+        openPinsHotKeyKeyCode = defaults.integer(forKey: Key.openPinsHotKeyKeyCode)
+        openPinsHotKeyModifiers = defaults.integer(forKey: Key.openPinsHotKeyModifiers)
         instantCaptureSound = defaults.bool(forKey: Key.instantCaptureSound)
         instantCaptureVisualCue = defaults.bool(forKey: Key.instantCaptureVisualCue)
         instantCaptureAlsoSave = defaults.bool(forKey: Key.instantCaptureAlsoSave)

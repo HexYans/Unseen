@@ -34,7 +34,7 @@ enum CaptureMode: String, CaseIterable, Identifiable, Sendable {
     var detail: String {
         switch self {
         case .region:
-            "拖拽框选区域，方向键逐个像素微调；回车拷贝，Esc 或右键退出。"
+            "拖拽框选区域，方向键逐个像素微调。空格拷贝，回车保存，Esc 或右键退出。"
         case .window:
             "悬停高亮光标下的窗口，单击即截图，Esc 或右键退出。"
         case .fullScreen:
@@ -906,7 +906,7 @@ final class CaptureCoordinator {
         let size = CapturedScreenshot(image: image, scale: scale).pointSize
         let dimensions = "\(Int(size.width.rounded())) × \(Int(size.height.rounded()))"
         lastErrorMessage = nil
-        lastMessage = "长图 \(dimensions) · 回车拷贝，空格保存"
+        lastMessage = "长图 \(dimensions) · 空格拷贝，回车保存"
         DebugLog.log(
             "scroll: awaiting confirmation frames=\(frames) size=\(dimensions) "
                 + "resumable=\(resumable)"

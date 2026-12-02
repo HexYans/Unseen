@@ -252,162 +252,20 @@ struct SettingsView: View {
             )
         }
 
-        switch id {
-        case .openPanel:
-            return HotKeySlot(
-                id: id,
-                keyCode: binding(\.hotKeyKeyCode),
-                modifiers: binding(\.hotKeyModifiers),
-                defaultConfiguration: .default,
-                isEnabled: settings.hotKeyEnabled
-            )
-        case .pin:
-            return HotKeySlot(
-                id: id,
-                keyCode: binding(\.pinHotKeyKeyCode),
-                modifiers: binding(\.pinHotKeyModifiers),
-                defaultConfiguration: .pinLastImage,
-                isEnabled: settings.pinHotKeyEnabled
-            )
-        case .region:
-            return HotKeySlot(
-                id: id,
-                keyCode: binding(\.screenshotHotKeyKeyCode),
-                modifiers: binding(\.screenshotHotKeyModifiers),
-                defaultConfiguration: .screenshot,
-                isEnabled: settings.screenshotHotKeyEnabled
-            )
-        case .window:
-            return HotKeySlot(
-                id: id,
-                keyCode: binding(\.windowHotKeyKeyCode),
-                modifiers: binding(\.windowHotKeyModifiers),
-                defaultConfiguration: .windowCapture,
-                isEnabled: settings.windowHotKeyEnabled
-            )
-        case .fullScreen:
-            return HotKeySlot(
-                id: id,
-                keyCode: binding(\.fullScreenHotKeyKeyCode),
-                modifiers: binding(\.fullScreenHotKeyModifiers),
-                defaultConfiguration: .fullScreenCapture,
-                isEnabled: settings.fullScreenHotKeyEnabled
-            )
-        case .instantWindow:
-            return HotKeySlot(
-                id: id,
-                keyCode: binding(\.instantWindowHotKeyKeyCode),
-                modifiers: binding(\.instantWindowHotKeyModifiers),
-                defaultConfiguration: .instantWindow,
-                isEnabled: settings.instantWindowHotKeyEnabled
-            )
-        case .instantFullScreen:
-            return HotKeySlot(
-                id: id,
-                keyCode: binding(\.instantFullScreenHotKeyKeyCode),
-                modifiers: binding(\.instantFullScreenHotKeyModifiers),
-                defaultConfiguration: .instantFullScreen,
-                isEnabled: settings.instantFullScreenHotKeyEnabled
-            )
-        case .scroll:
-            return HotKeySlot(
-                id: id,
-                keyCode: binding(\.scrollHotKeyKeyCode),
-                modifiers: binding(\.scrollHotKeyModifiers),
-                defaultConfiguration: .scroll,
-                isEnabled: settings.scrollHotKeyEnabled
-            )
-        case .record:
-            return HotKeySlot(
-                id: id,
-                keyCode: binding(\.recordHotKeyKeyCode),
-                modifiers: binding(\.recordHotKeyModifiers),
-                defaultConfiguration: .record,
-                isEnabled: settings.recordHotKeyEnabled
-            )
-        case .ocr:
-            return HotKeySlot(
-                id: id,
-                keyCode: binding(\.ocrHotKeyKeyCode),
-                modifiers: binding(\.ocrHotKeyModifiers),
-                defaultConfiguration: .ocr,
-                isEnabled: settings.ocrHotKeyEnabled
-            )
-        case .colorPicker:
-            return HotKeySlot(
-                id: id,
-                keyCode: binding(\.colorPickerHotKeyKeyCode),
-                modifiers: binding(\.colorPickerHotKeyModifiers),
-                defaultConfiguration: .colorPicker,
-                isEnabled: settings.colorPickerHotKeyEnabled
-            )
-        case .keyDisplay:
-            return HotKeySlot(
-                id: id,
-                keyCode: binding(\.keyDisplayHotKeyKeyCode),
-                modifiers: binding(\.keyDisplayHotKeyModifiers),
-                defaultConfiguration: .unbound,
-                isEnabled: settings.keyDisplayHotKeyEnabled
-            )
-        case .beautify:
-            return HotKeySlot(
-                id: id,
-                keyCode: binding(\.beautifyHotKeyKeyCode),
-                modifiers: binding(\.beautifyHotKeyModifiers),
-                defaultConfiguration: .beautify,
-                isEnabled: settings.beautifyHotKeyEnabled
-            )
-        case .capturePreset:
-            return HotKeySlot(
-                id: id,
-                keyCode: binding(\.capturePresetHotKeyKeyCode),
-                modifiers: binding(\.capturePresetHotKeyModifiers),
-                defaultConfiguration: .capturePreset,
-                isEnabled: true
-            )
-        case .delayCapture:
-            return HotKeySlot(
-                id: id,
-                keyCode: binding(\.delayCaptureHotKeyKeyCode),
-                modifiers: binding(\.delayCaptureHotKeyModifiers),
-                defaultConfiguration: .delayCapture,
-                isEnabled: true
-            )
-        case .multiWindow:
-            return HotKeySlot(
-                id: id,
-                keyCode: binding(\.multiWindowHotKeyKeyCode),
-                modifiers: binding(\.multiWindowHotKeyModifiers),
-                defaultConfiguration: .multiWindowCapture,
-                isEnabled: true
-            )
-        case .camera:
-            return HotKeySlot(
-                id: id,
-                keyCode: binding(\.cameraHotKeyKeyCode),
-                modifiers: binding(\.cameraHotKeyModifiers),
-                defaultConfiguration: .cameraOverlay,
-                isEnabled: true
-            )
-        case .openSettings:
-            return HotKeySlot(
-                id: id,
-                keyCode: binding(\.openSettingsHotKeyKeyCode),
-                modifiers: binding(\.openSettingsHotKeyModifiers),
-                defaultConfiguration: .openSettings,
-                isEnabled: true
-            )
-        case .toolMove, .toolArrow, .toolRectangle, .toolEllipse,
-             .toolLine, .toolPencil, .toolHighlighter, .toolMosaic,
-             .toolText, .toolNote, .toolCounter, .toolSticker:
-            // Handled by the `annotationTool` branch above; this keeps the
-            // switch exhaustive without duplicating the mapping.
-            fatalError("annotation tool row handled before the switch")
+        guard let fields = AppSettings.globalShortcutFields(for: id) else {
+            preconditionFailure("Expected global shortcut fields for \(id)")
         }
+        return HotKeySlot(
+            id: id,
+            keyCode: binding(fields.keyCode),
+            modifiers: binding(fields.modifiers),
+            defaultConfiguration: fields.factory,
+            isEnabled: settings.hotKeyState(id).enabled
+        )
     }
 
     private func conflictLabel(for id: HotKeyBindingID) -> String? {
-        HotKeyConflicts.duplicateLabel(for: id.rawValue, among: hotKeySlots.map(\.binding))
+        HotKeyConflicts.warning(for: id, among: hotKeySlots.map(\.binding), registrationErrors: model.hotKeyRegistrationErrors)
     }
 
     // MARK: - Page scaffolding
@@ -563,7 +421,7 @@ struct SettingsView: View {
                 symbol: "camera.viewfinder",
                 color: .green,
                 title: "区域截图",
-                subtitle: "框选任意区域，回车拷贝"
+                subtitle: "框选任意区域，空格拷贝，回车保存"
             ) {
                 HotKeyRecorderView(
                     keyCode: binding(\.screenshotHotKeyKeyCode),
@@ -573,10 +431,6 @@ struct SettingsView: View {
                 ) { model.hotKeySettingsDidChange() }
             }
 
-            if let error = model.hotKeyError {
-                GroupDivider()
-                GroupRow(symbol: "exclamationmark.triangle.fill", color: .orange, title: error)
-            }
         }
     }
 
@@ -2177,7 +2031,17 @@ struct SettingsView: View {
             ForEach(visibleHotKeyGroups) { block in
                 hotKeyGroupCard(block)
             }
-            hotKeyClearingHint
+            HStack {
+                hotKeyClearingHint
+                Spacer()
+                NeutralCapsuleButton(
+                    title: "恢复默认快捷键",
+                    help: "恢复所有动作的快捷键，保留功能开关和其他设置"
+                ) {
+                    settings.restoreDefaultHotKeys()
+                    model.hotKeySettingsDidChange()
+                }
+            }
         }
     }
 
@@ -2217,13 +2081,11 @@ struct SettingsView: View {
         }
     }
 
-    /// The one line each card adds under itself. 标注工具 is the block whose
-    /// default keys need explaining: the tools ship on ⌘1–⌘9, while the bare
-    /// digits still lock the aspect ratio.
+    /// Explain the context in which these shortcuts take effect.
     private func hotKeyFooter(_ block: HotKeyGroup) -> String {
         switch block {
         case .annotationTools:
-            "只在截图覆盖层里生效；默认 ⌘1–⌘9，裸数字 1–9 仍是宽高比锁定。"
+            "框选前按数字锁定宽高比；框选后按 1–9 切换标注工具。"
         case .capture:
             "全局键位，走系统 Hot Key API，不需要辅助功能权限。"
         case .tools, .application:
@@ -2262,7 +2124,8 @@ struct SettingsView: View {
                     defaultConfiguration: slot.defaultConfiguration,
                     conflictLabel: conflictLabel(for: slot.id),
                     isEnabled: slot.isEnabled,
-                    showsDefaultButton: false
+                    showsDefaultButton: false,
+                    allowsBareDigits: slot.id.annotationTool != nil
                 ) { model.hotKeySettingsDidChange() }
                 .frame(width: HotKeyListMetrics.shortcutColumn, alignment: .leading)
                 .overlay(alignment: .leading) {
@@ -2273,11 +2136,12 @@ struct SettingsView: View {
                     title: "默认",
                     height: NeutralControlMetrics.compactHeight,
                     width: HotKeyListMetrics.defaultColumn,
-                    help: slot.defaultConfiguration.isBound
+                    help: (slot.id.isGlobal ? slot.defaultConfiguration.isBound : slot.defaultConfiguration.isAnnotationShortcut)
                         ? "恢复默认快捷键（\(slot.defaultConfiguration.displayString)）"
                         : "清除快捷键（这一项没有默认键位）"
                 ) {
-                    restoreDefault(of: slot)
+                    settings.restoreDefaultHotKey(slot.id)
+                    model.hotKeySettingsDidChange()
                 }
                 .overlay(alignment: .leading) {
                     HotKeyListColumnMarker.anchor(.defaultValue)
@@ -2285,13 +2149,6 @@ struct SettingsView: View {
             }
         }
         .help(slot.id.detail)
-    }
-
-    /// The 默认 cell: the same reset the recorder's paired button does.
-    private func restoreDefault(of slot: HotKeySlot) {
-        slot.keyCode.wrappedValue = Int(slot.defaultConfiguration.keyCode)
-        slot.modifiers.wrappedValue = Int(slot.defaultConfiguration.modifiers)
-        model.hotKeySettingsDidChange()
     }
 
     private var generalBehaviorGroup: some View {

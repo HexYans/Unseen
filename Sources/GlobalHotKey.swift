@@ -3,86 +3,71 @@ import Carbon.HIToolbox
 import Foundation
 
 /// A global shortcut: Carbon virtual key code + Carbon modifier mask.
-struct HotKeyConfiguration: Equatable, Sendable {
+struct HotKeyConfiguration: Hashable, Sendable {
     var keyCode: UInt32
     var modifiers: UInt32
 
-    /// The shipped default for each action, taken from the owner's exported
-    /// preference file (`Unseen-Preferences.plist`): a fresh install
-    /// opens with the combinations they actually use, not thirteen empty
-    /// slots. OCR / 取色 / 按键显示 / 套壳 stay unbound because that file has
-    /// them unbound.
-    ///
-    /// These are **registration defaults** only: `AppSettings.register(defaults:)`
-    /// mirrors the same numbers for a fresh preference domain, and a stored
-    /// value always wins, so an existing user's bindings never move.
-    ///
-    /// The named constants exist because the settings rows, the recorder's
-    /// 默认 button and the self test refer to them by action.
-    static let `default` = HotKeyConfiguration(keyCode: 35, modifiers: UInt32(cmdKey))
-    static let pinLastImage = HotKeyConfiguration(
-        keyCode: 35,
-        modifiers: UInt32(cmdKey | shiftKey)
-    )
-    static let screenshot = HotKeyConfiguration(keyCode: 0, modifiers: UInt32(optionKey))
-    static let ocr = HotKeyConfiguration.unbound
-    static let scroll = HotKeyConfiguration(keyCode: 6, modifiers: UInt32(optionKey))
-    static let record = HotKeyConfiguration(keyCode: 7, modifiers: UInt32(optionKey))
+    /// Matching actions follow the configured iShot profile. Unseen-only shortcuts
+    /// keep their own combinations when those keys are available.
+    static let `default` = HotKeyConfiguration(keyCode: UInt32(kVK_ANSI_P), modifiers: UInt32(cmdKey))
+    static let pinLastImage = HotKeyConfiguration(keyCode: UInt32(kVK_ANSI_P), modifiers: UInt32(cmdKey | shiftKey))
+    static let screenshot = option(kVK_ANSI_A)
+    static let instantWindow = option(kVK_ANSI_S)
+    static let capturePreset = option(kVK_ANSI_D)
+    static let delayCapture = option(kVK_ANSI_F)
+    static let record = option(kVK_ANSI_Q)
+    static let ocr = option(kVK_ANSI_O)
+    static let pinClipboard = option(kVK_ANSI_Z)
+    static let togglePins = option(kVK_ANSI_C)
+    static let openPins = option(kVK_ANSI_X)
+
+    static let scroll = HotKeyConfiguration.unbound
+    static let windowCapture = HotKeyConfiguration.unbound
+    static let fullScreenCapture = option(kVK_ANSI_W)
+    static let instantFullScreen = HotKeyConfiguration.unbound
     static let colorPicker = HotKeyConfiguration.unbound
     static let beautify = HotKeyConfiguration.unbound
-    static let instantWindow = HotKeyConfiguration(keyCode: 1, modifiers: UInt32(optionKey))
-    static let instantFullScreen = HotKeyConfiguration(keyCode: 2, modifiers: UInt32(optionKey))
-    static let windowCapture = HotKeyConfiguration(keyCode: 12, modifiers: UInt32(optionKey))
-    static let fullScreenCapture = HotKeyConfiguration(keyCode: 13, modifiers: UInt32(optionKey))
-    /// 固定大小 / 延时 / 多窗口 were menu-only. They now have their own
-    /// configurable slots, seeded with the app-menu combinations they have
-    /// always used (⌃⌥⌘E / ⌃⌥⌘D / ⌃⌥⌘M) so the two surfaces never disagree.
-    static let capturePreset = HotKeyConfiguration(
-        keyCode: UInt32(kVK_ANSI_E),
-        modifiers: UInt32(controlKey | optionKey | cmdKey)
-    )
-    static let delayCapture = HotKeyConfiguration(
-        keyCode: UInt32(kVK_ANSI_D),
-        modifiers: UInt32(controlKey | optionKey | cmdKey)
-    )
-    static let multiWindowCapture = HotKeyConfiguration(
-        keyCode: UInt32(kVK_ANSI_M),
-        modifiers: UInt32(controlKey | optionKey | cmdKey)
-    )
     static let cameraOverlay = HotKeyConfiguration.unbound
     static let openSettings = HotKeyConfiguration.unbound
+    static let multiWindowCapture = HotKeyConfiguration(
+        keyCode: UInt32(kVK_ANSI_M), modifiers: UInt32(controlKey | optionKey | cmdKey)
+    )
 
-    /// The overlay-local default for one annotation tool.
-    ///
-    /// The tools deliberately ship on **⌘1 … ⌘9, ⌘0, ⌘-, ⌘=**: the bare
-    /// digits are already the overlay's aspect-ratio lock (0 = free, 1 = 1:1
-    /// …), and moving those would change a gesture the owner uses on every
-    /// capture. ⌘1 and friends keep the numeral mnemonic without taking the
-    /// bare digits away. None of these is registered as a system-wide hotkey —
-    /// the overlay matches them inside its own `keyDown`.
-    static func annotationTool(_ tool: AnnotationTool) -> HotKeyConfiguration {
-        HotKeyConfiguration(
-            keyCode: annotationToolKeyCode(tool),
-            modifiers: UInt32(cmdKey)
-        )
+    private static func option(_ code: Int) -> Self {
+        Self(keyCode: UInt32(code), modifiers: UInt32(optionKey))
     }
 
-    private static func annotationToolKeyCode(_ tool: AnnotationTool) -> UInt32 {
-        switch tool {
-        case .move: UInt32(kVK_ANSI_1)
-        case .arrow: UInt32(kVK_ANSI_2)
-        case .rectangle: UInt32(kVK_ANSI_3)
-        case .ellipse: UInt32(kVK_ANSI_4)
-        case .line: UInt32(kVK_ANSI_5)
-        case .pencil: UInt32(kVK_ANSI_6)
-        case .highlighter: UInt32(kVK_ANSI_7)
-        case .mosaic: UInt32(kVK_ANSI_8)
-        case .text: UInt32(kVK_ANSI_9)
-        case .note: UInt32(kVK_ANSI_0)
-        case .counter: UInt32(kVK_ANSI_Minus)
-        case .sticker: UInt32(kVK_ANSI_Equal)
+    static func annotationTool(_ tool: AnnotationTool) -> Self {
+        func key(_ code: Int, _ modifiers: Int = 0) -> Self {
+            Self(keyCode: UInt32(code), modifiers: UInt32(modifiers))
+        }
+        return switch tool {
+        case .rectangle: key(kVK_ANSI_1)
+        case .ellipse: key(kVK_ANSI_2)
+        case .line: key(kVK_ANSI_3)
+        case .arrow: key(kVK_ANSI_4)
+        case .pencil: key(kVK_ANSI_5)
+        case .mosaic: key(kVK_ANSI_6)
+        case .text: key(kVK_ANSI_7)
+        case .note: key(kVK_ANSI_8)
+        case .highlighter: key(kVK_ANSI_9)
+        case .move: key(kVK_ANSI_1, cmdKey)
+        case .counter: key(kVK_ANSI_Minus, cmdKey)
+        case .sticker: key(kVK_ANSI_Equal, cmdKey)
         }
     }
+
+    /// Bare number keys are valid only in the annotation editor.
+    var isBareDigit: Bool {
+        guard modifiers == 0 else { return false }
+        switch Int(keyCode) {
+        case kVK_ANSI_0, kVK_ANSI_1, kVK_ANSI_2, kVK_ANSI_3, kVK_ANSI_4,
+             kVK_ANSI_5, kVK_ANSI_6, kVK_ANSI_7, kVK_ANSI_8, kVK_ANSI_9: return true
+        default: return false
+        }
+    }
+
+    var isAnnotationShortcut: Bool { isBareDigit || KeyCodeFormatter.isUsableGlobalHotKey(modifiers) }
 
     /// No shortcut. `modifiers == 0` is the wire form: every usable global
     /// hotkey needs at least one of ⌘ / ⌥ / ⌃, so a zero mask can never be a
@@ -124,9 +109,12 @@ enum HotKeyAction: UInt32, CaseIterable {
     /// has handed the keyboard to the page, so the finished long image can be
     /// confirmed without reaching for the viewfinder's 完成 button.
     case scrollReturn = 20
-    case scrollSave = 21
+    case scrollSpace = 21
     case scrollOCR = 22
     case scrollEnter = 23
+    case pinClipboard = 24
+    case togglePins = 25
+    case openPins = 26
 }
 
 /// Every row that owns a configurable shortcut, in the order the
@@ -170,6 +158,9 @@ enum HotKeyBindingID: String, CaseIterable, Identifiable, Sendable {
     // 应用
     case openPanel
     case pin
+    case pinClipboard
+    case togglePins
+    case openPins
     case delayCapture
     case multiWindow
     case camera
@@ -207,10 +198,10 @@ enum HotKeyBindingID: String, CaseIterable, Identifiable, Sendable {
         case .toolEllipse: "椭圆"
         case .toolLine: "直线"
         case .toolPencil: "铅笔"
-        case .toolHighlighter: "荧光笔"
+        case .toolHighlighter: "高亮"
         case .toolMosaic: "马赛克"
         case .toolText: "文字"
-        case .toolNote: "便签"
+        case .toolNote: "步骤标注"
         case .toolCounter: "序号"
         case .toolSticker: "贴纸"
         case .region: "区域截图"
@@ -226,6 +217,9 @@ enum HotKeyBindingID: String, CaseIterable, Identifiable, Sendable {
         case .record: "录屏"
         case .openPanel: "打开面板"
         case .pin: "钉图"
+        case .pinClipboard: "贴剪贴板图片"
+        case .togglePins: "显示或隐藏所有钉图"
+        case .openPins: "打开钉图库"
         case .capturePreset: "固定大小截图"
         case .delayCapture: "延时截图"
         case .multiWindow: "多窗口截图"
@@ -261,6 +255,9 @@ enum HotKeyBindingID: String, CaseIterable, Identifiable, Sendable {
         case .record: "record.circle"
         case .openPanel: "doc.on.clipboard"
         case .pin: "pin.fill"
+        case .pinClipboard: "clipboard"
+        case .togglePins: "eye"
+        case .openPins: "photo.stack"
         case .capturePreset: "aspectratio"
         case .delayCapture: "timer"
         case .multiWindow: "rectangle.on.rectangle"
@@ -280,7 +277,7 @@ enum HotKeyBindingID: String, CaseIterable, Identifiable, Sendable {
         case .toolHighlighter: "荧光笔高亮"
         case .toolMosaic: "马赛克遮挡"
         case .toolText: "点击输入文字"
-        case .toolNote: "点击添加便签"
+        case .toolNote: "点击添加步骤标注"
         case .toolCounter: "点击放置序号"
         case .toolSticker: "选择表情贴纸"
         case .region: "拖拽框选区域"
@@ -296,6 +293,9 @@ enum HotKeyBindingID: String, CaseIterable, Identifiable, Sendable {
         case .record: "开始 / 停止整屏录制"
         case .openPanel: "打开剪贴板历史面板"
         case .pin: "不用打开面板，直接钉住最近一张图片"
+        case .pinClipboard: "将当前剪贴板中的图片钉到屏幕上"
+        case .togglePins: "切换所有钉图的可见状态"
+        case .openPins: "查看已保存的钉图"
         case .capturePreset: "按预设的宽 × 高截取"
         case .delayCapture: "倒计时后截取鼠标所在屏幕"
         case .multiWindow: "连续点选多个窗口，合成一张图"
@@ -350,7 +350,7 @@ enum HotKeyGroup: String, CaseIterable, Identifiable, Sendable {
             ]
         case .tools: [.ocr, .colorPicker, .keyDisplay, .record]
         case .application:
-            [.openPanel, .pin, .delayCapture, .multiWindow, .camera, .openSettings]
+            [.openPanel, .pin, .pinClipboard, .togglePins, .openPins, .delayCapture, .multiWindow, .camera, .openSettings]
         }
     }
 
@@ -369,13 +369,25 @@ struct HotKeyBinding: Identifiable, Equatable {
 
     /// Only an enabled, actually-bound row can collide: an unbound row has no
     /// key to press, and a disabled feature is never registered.
-    var isActive: Bool { isEnabled && configuration.isBound }
+    var isActive: Bool {
+        guard isEnabled else { return false }
+        return HotKeyBindingID(rawValue: id)?.annotationTool == nil ? configuration.isBound : configuration.isAnnotationShortcut
+    }
 }
 
-/// Duplicate detection across the app's own shortcuts. The system cannot tell
-/// us about another app's registration here, but two of ours sharing a combo
-/// is exactly the case the settings page can prevent.
+/// Resolves the message shown by an individual shortcut recorder.
 enum HotKeyConflicts {
+    static func warning(
+        for id: HotKeyBindingID,
+        among bindings: [HotKeyBinding],
+        registrationErrors: [HotKeyConfiguration: String]
+    ) -> String? {
+        if let duplicate = duplicateLabel(for: id.rawValue, among: bindings) { return duplicate }
+        guard id.isGlobal, let binding = bindings.first(where: { $0.id == id.rawValue }),
+              binding.isActive else { return nil }
+        return registrationErrors[binding.configuration]
+    }
+
     /// The label of the first *other* active row that uses the same combo.
     static func duplicateLabel(for id: String, among bindings: [HotKeyBinding]) -> String? {
         guard let binding = bindings.first(where: { $0.id == id }), binding.isActive else {
@@ -476,15 +488,13 @@ final class GlobalHotKeyCenter {
     /// deliberately unavailable to users (`HotKeyConfiguration.isBound`), so
     /// this can only ever be the internal escape hatch for that session.
     ///
-    /// Returns `false` when the key cannot be registered; ⌥Z still stops the
-    /// session, so the capture is never trapped.
     /// Register the same unmodified keys as the in-app editor while the page
     /// owns keyboard focus. End the lease as soon as a panel takes focus.
     func registerScrollCommands(_ handler: @escaping (UInt16) -> Void) -> Set<HotKeyAction> {
         installEventHandlerIfNeeded()
         let bindings: [(HotKeyAction, Int)] = [
             (.scrollEscape, kVK_Escape), (.scrollReturn, kVK_Return),
-            (.scrollEnter, kVK_ANSI_KeypadEnter), (.scrollSave, kVK_Space), (.scrollOCR, kVK_ANSI_O)
+            (.scrollEnter, kVK_ANSI_KeypadEnter), (.scrollSpace, kVK_Space), (.scrollOCR, kVK_ANSI_O)
         ]
         var registered = Set<HotKeyAction>()
         for (action, key) in bindings {
