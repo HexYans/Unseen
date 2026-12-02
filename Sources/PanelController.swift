@@ -4,7 +4,28 @@ import SwiftUI
 
 /// Borderless panel that can still become key, so the search field accepts
 /// typing without pulling the whole app to the front.
-final class ClipboardPanel: NSPanel {
+class ClipboardPanel: NSPanel {
+    convenience init(contentRect: NSRect) {
+        self.init(contentRect: contentRect, styleMask: [.borderless, .nonactivatingPanel],
+                  backing: .buffered, defer: false)
+        becomesKeyOnlyIfNeeded = false
+        canHide = false
+    }
+
+    /// The history panel borrows keyboard focus independently of app activation.
+    func setPresented(_ presented: Bool) {
+        if presented {
+            orderFrontRegardless()
+            makeKey()
+        } else {
+            orderOut(nil)
+        }
+    }
+
+    func acceptsShortcut(from window: NSWindow?) -> Bool {
+        isKeyWindow && (window == nil || window === self)
+    }
+
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
 }
@@ -94,19 +115,13 @@ final class PanelController: NSObject {
     init(model: AppModel, quickLook: QuickLookController) {
         self.model = model
         self.quickLook = quickLook
-        self.panel = ClipboardPanel(
-            contentRect: NSRect(origin: .zero, size: Self.size),
-            styleMask: [.borderless],
-            backing: .buffered,
-            defer: false
-        )
+        self.panel = ClipboardPanel(contentRect: NSRect(origin: .zero, size: Self.size))
         self.dragView = PanelDragView(frame: .zero)
         super.init()
 
         panel.isFloatingPanel = true
         panel.level = .floating
         panel.hidesOnDeactivate = false
-        panel.becomesKeyOnlyIfNeeded = false
         // NB: do *not* add `.transient` here — it hides the window whenever the
         // app is deactivated, which fights the show/hide cycle.
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
@@ -260,37 +275,26 @@ final class PanelController: NSObject {
 
     func toggle() {
         if panel.isVisible {
-            hide(restoreFocus: true)
+            hide()
         } else {
             show()
         }
     }
 
     func show() {
-        model.prepareForPresentation()
+        model.prepareForPresentation(from: NSWorkspace.shared.frontmostApplication)
         positionAtPointer()
-        // Taking focus is what makes the search field and ↑/↓ reliable; a
-        // never-activating panel gets its key status revoked by the system.
-        NSApp.activate()
-        panel.makeKeyAndOrderFront(nil)
+        panel.setPresented(true)
         installKeyMonitor()
         DebugLog.log("panel shown at \(NSStringFromRect(panel.frame))")
     }
 
-    /// - Parameter restoreFocus: hand focus back to the app the user came from.
-    ///   Pass `false` when the panel is closing *because* the user already
-    ///   focused something else, otherwise we would steal it back.
-    func hide(restoreFocus: Bool = false) {
+    func hide() {
         guard panel.isVisible else { return }
         quickLook.hide()
         removeKeyMonitor()
-        panel.orderOut(nil)
-        DebugLog.log("panel hidden (restoreFocus: \(restoreFocus))")
-
-        guard restoreFocus, NSApp.isActive else { return }
-        if let target = model.lastExternalApp, !target.isTerminated {
-            target.activate()
-        }
+        panel.setPresented(false)
+        DebugLog.log("panel hidden")
     }
 
     /// The 钉住 rule, pure so the self test can assert it without a window.
@@ -303,7 +307,7 @@ final class PanelController: NSObject {
             DebugLog.log("panel kept open (pinned)")
             return
         }
-        hide(restoreFocus: false)
+        hide()
     }
 
     // MARK: - Positioning
@@ -343,7 +347,7 @@ final class PanelController: NSObject {
         // A local monitor sees events before they reach the window, which lets
         // ↑/↓ drive the list even while the search field has focus.
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self else { return event }
+            guard let self, self.panel.acceptsShortcut(from: event.window) else { return event }
             return self.handle(event) ? nil : event
         }
     }
@@ -370,7 +374,7 @@ final class PanelController: NSObject {
             if quickLook.isVisible {
                 quickLook.hide()
             } else {
-                hide(restoreFocus: true)
+                hide()
             }
             return true
 
@@ -488,6 +492,6 @@ final class PanelController: NSObject {
 
     private func pin(_ item: ClipItem) {
         model.pinToScreen(item)
-        hide(restoreFocus: true)
+        hide()
     }
 }

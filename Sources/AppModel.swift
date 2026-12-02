@@ -173,9 +173,11 @@ final class AppModel {
     }
 
     @objc private func applicationActivated(_ notification: Notification) {
-        guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
-        else { return }
-        guard app.bundleIdentifier != Bundle.main.bundleIdentifier else { return }
+        rememberExternalApp(notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)
+    }
+
+    private func rememberExternalApp(_ app: NSRunningApplication?) {
+        guard let app, app.bundleIdentifier != Bundle.main.bundleIdentifier else { return }
         lastExternalApp = app
     }
 
@@ -234,7 +236,10 @@ final class AppModel {
     }
 
     /// Reset transient state each time the panel is opened.
-    func prepareForPresentation() {
+    func prepareForPresentation(from frontmost: NSRunningApplication? = nil) {
+        // The invoking app may already have been active before monitoring began.
+        // Opening history from Unseen itself preserves the last external paste target.
+        rememberExternalApp(frontmost)
         searchText = ""
         filter = .all
         selectedIndex = 0
@@ -320,7 +325,7 @@ final class AppModel {
             bundleID: item.bundleID
         )
 
-        PasteboardWriter.write(payload)
+        let writtenChangeCount = PasteboardWriter.write(payload)
         monitor?.syncChangeCount()
         try? database.bumpCopyCount(id: item.id)
 
@@ -334,10 +339,15 @@ final class AppModel {
             return
         }
         guard let target = lastExternalApp, !target.isTerminated else { return }
-        target.activate(options: [])
+        if !target.isActive, !target.activate(options: []) { return }
         // Give the target app a moment to become frontmost before the keystroke.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
-            PasteboardWriter.sendCommandV()
+            guard !target.isTerminated,
+                  PasteboardWriter.canFinishPaste(target: target.processIdentifier,
+                                                  frontmost: NSWorkspace.shared.frontmostApplication?.processIdentifier,
+                                                  written: writtenChangeCount, current: NSPasteboard.general.changeCount)
+            else { return }
+            PasteboardWriter.sendCommandV(to: target.processIdentifier)
         }
     }
 

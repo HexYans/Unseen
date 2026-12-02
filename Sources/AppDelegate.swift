@@ -128,7 +128,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         model.onRequestCapture = { [weak self] mode in self?.startCapture(mode) }
         model.onRequestPresetCapture = { [weak self] in self?.startPreset() }
-        model.onRequestClose = { [weak self] in self?.panelController.hide(restoreFocus: true) }
+        model.onRequestClose = { [weak self] in self?.panelController.hide() }
         model.onRequestMainWindow = { [weak self] in self?.mainWindow.show(section: .history) }
         model.onRequestQuit = { NSApp.terminate(nil) }
         model.onHotKeyChanged = { [weak self] in self?.applyHotKeys() }
@@ -379,7 +379,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             } else {
                 print("own-probe  : clipboard panel did not appear")
             }
-            panelController.hide(restoreFocus: false)
+            panelController.hide()
             try? await Task.sleep(nanoseconds: 300_000_000)
 
             // 2. A pin (钉图): same rule.
@@ -603,7 +603,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func hidePanelForCapture() {
         if panelController.isVisible {
-            panelController.hide(restoreFocus: false)
+            panelController.hide()
         }
     }
     @objc func openSettingsFromMenu() { mainWindow.show(section: .settings) }

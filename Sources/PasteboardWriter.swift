@@ -51,9 +51,13 @@ enum PasteboardWriter {
         _ = AXIsProcessTrustedWithOptions(options)
     }
 
-    /// Post a synthetic ⌘V. No-op unless Accessibility access has been granted.
+    static func canFinishPaste(target: pid_t, frontmost: pid_t?, written: Int, current: Int) -> Bool {
+        target == frontmost && written == current
+    }
+
+    /// Address both events to the same process even if focus changes between them.
     @discardableResult
-    static func sendCommandV() -> Bool {
+    static func sendCommandV(to target: pid_t) -> Bool {
         guard isAccessibilityTrusted else { return false }
         guard let source = CGEventSource(stateID: .combinedSessionState) else { return false }
 
@@ -64,8 +68,8 @@ enum PasteboardWriter {
 
         keyDown.flags = .maskCommand
         keyUp.flags = .maskCommand
-        keyDown.post(tap: .cgAnnotatedSessionEventTap)
-        keyUp.post(tap: .cgAnnotatedSessionEventTap)
+        keyDown.postToPid(target)
+        keyUp.postToPid(target)
         return true
     }
 }

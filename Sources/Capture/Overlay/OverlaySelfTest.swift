@@ -93,6 +93,7 @@ enum OverlaySelfTest {
             return result()
         }
         if focused == "capture-offscreen" {
+            runClipboardPanelFocusTests()
             runSmallSelectionTests()
             runPresetSizeTests()
             runWindowCropOffscreenTests()
@@ -1070,6 +1071,38 @@ enum OverlaySelfTest {
     }
 
     // MARK: - Editable window crops
+
+    private static func runClipboardPanelFocusTests() {
+        // Record the native operations without ordering any real window.
+        final class Probe: ClipboardPanel {
+            var calls: [String] = []
+            var ownsFocus = false
+            override var isKeyWindow: Bool { ownsFocus }
+            override func orderFrontRegardless() { calls.append("front") }
+            override func makeKey() { calls.append("key"); ownsFocus = true }
+            override func orderOut(_ sender: Any?) { calls.append("out"); ownsFocus = false }
+        }
+        let panel = Probe(contentRect: CGRect(x: 0, y: 0, width: 100, height: 100))
+        let other = NSWindow(contentRect: panel.frame, styleMask: .titled, backing: .buffered, defer: true)
+        check("clipboard-panel: the production panel borrows keyboard focus without activating Unseen",
+              panel.styleMask.contains(.nonactivatingPanel) && panel.canBecomeKey && !panel.canBecomeMain
+                  && !panel.becomesKeyOnlyIfNeeded && !panel.canHide)
+        panel.setPresented(true)
+        check("clipboard-panel: showing orders and keys only the requested panel",
+              panel.calls == ["front", "key"] && !panel.isVisible && !other.isVisible)
+        check("clipboard-panel: search shortcuts belong to the panel and leave other windows alone",
+              panel.acceptsShortcut(from: panel) && panel.acceptsShortcut(from: nil)
+                  && !panel.acceptsShortcut(from: other))
+        panel.setPresented(false)
+        check("clipboard-panel: dismissing releases focus and leaves other windows alone",
+              panel.calls == ["front", "key", "out"] && !panel.acceptsShortcut(from: panel)
+                  && !panel.acceptsShortcut(from: nil) && !other.isVisible)
+        check("clipboard-panel: delayed paste requires the original app and clipboard entry",
+              PasteboardWriter.canFinishPaste(target: 10, frontmost: 10, written: 4, current: 4)
+                && !PasteboardWriter.canFinishPaste(target: 10, frontmost: 11, written: 4, current: 4)
+                && !PasteboardWriter.canFinishPaste(target: 10, frontmost: nil, written: 4, current: 4)
+                && !PasteboardWriter.canFinishPaste(target: 10, frontmost: 10, written: 4, current: 5))
+    }
 
     private static func runSmallSelectionTests() {
         let canvas = CGRect(x: 0, y: 0, width: 160, height: 100)
