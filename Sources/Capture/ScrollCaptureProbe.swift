@@ -10,6 +10,7 @@ import UniformTypeIdentifiers
 ///     UNSEEN_SCROLL_PROBE_STOP=8         # seconds before 停止
 ///     UNSEEN_SCROLL_PROBE_AUTO=0         # do not press Auto Scroll
 ///     UNSEEN_SCROLL_PROBE_UI=1           # present the real overlay
+///     UNSEEN_SCROLL_PROBE_UI_SHOTS=0     # record selected-region frames only
 ///     UNSEEN_SCROLL_PROBE_OCR=1          # OCR the stitched result
 ///     UNSEEN_TEST_OUT=/tmp/scroll        # PNG output directory
 ///
@@ -134,6 +135,7 @@ enum ScrollCaptureProbe {
             environment["UNSEEN_SCROLL_PROBE_INTERVAL"] ?? ""
         ) ?? ScrollCaptureController.defaultInterval
         let wantsUI = environment["UNSEEN_SCROLL_PROBE_UI"] == "1"
+        let wantsUIShots = environment["UNSEEN_SCROLL_PROBE_UI_SHOTS"] != "0"
         let wantsOCR = environment["UNSEEN_SCROLL_PROBE_OCR"] == "1"
         let out = outputDirectory
 
@@ -169,6 +171,11 @@ enum ScrollCaptureProbe {
                 controller.presentScrollPreview(for: region, on: screen)
                 overlay = controller
                 view = controller.overlayViewsForTesting.first
+                if environment["UNSEEN_SCROLL_PROBE_TOOLBAR_POINTER"] == "1",
+                   let toolbar = view?.scrollToolbarScreenFrame {
+                    controller.scrollPointerLocationOverride = CGPoint(x: toolbar.midX, y: toolbar.midY)
+                    print("scroll-probe: pointer policy parked on the toolbar")
+                }
                 print("scroll-probe: overlay presented panels=\(controller.overlayViewsForTesting.count)")
             }
 
@@ -193,6 +200,7 @@ enum ScrollCaptureProbe {
             }
             // The user's own wheel reaches the overlay first; the shipping
             // path forwards it after making the panel transparent.
+            overlay?.onScrollControlWheel = { [weak controller] event in controller?.forwardControlWheel(event) }
             overlay?.onScrollWheel = { [weak controller] event in
                 controller?.forwardWheel(event)
             }
@@ -275,11 +283,13 @@ enum ScrollCaptureProbe {
                 }
                 Task { @MainActor in
                     try? await Task.sleep(nanoseconds: 250_000_000)
-                    await captureUIShot(
-                        screen: screen,
-                        to: out,
-                        name: finishCount > 1 ? "scroll-ui-final-\(finishCount)" : "scroll-ui-final"
-                    )
+                    if wantsUIShots {
+                        await captureUIShot(
+                            screen: screen,
+                            to: out,
+                            name: finishCount > 1 ? "scroll-ui-final-\(finishCount)" : "scroll-ui-final"
+                        )
+                    }
                     try? await Task.sleep(nanoseconds: 150_000_000)
                     exit(0)
                 }
@@ -298,8 +308,8 @@ enum ScrollCaptureProbe {
 
             // Screen grabs of the live UI at three points of the run: the
             // empty/settling state, mid-stitch (visible spill), and late.
-            if wantsUI {
-                for (index, delay) in [0.6, 2.0, 4.5].enumerated() {
+            if wantsUI && wantsUIShots {
+                for delay in [0.6, 2.0, 4.5] {
                     Task { @MainActor in
                         try? await Task.sleep(
                             nanoseconds: UInt64(delay * 1_000_000_000)
@@ -323,18 +333,7 @@ enum ScrollCaptureProbe {
                     region: region,
                     screen: screen.frame
                 )
-                // Stop button centre: card origin + footer row (8 pt) +
-                // the right-hand button, using the real card width so the
-                // probe keeps hitting it when the card is wider than 200 pt.
-                let card = placement.card
-                let buttonWidth =
-                    (card.width - ScrollPreviewPod.padding * 2 - 6) / 2
-                let stopPoint = CGPoint(
-                    x: card.minX + ScrollPreviewPod.padding + buttonWidth + 6
-                        + buttonWidth / 2,
-                    y: card.minY + ScrollPreviewPod.padding
-                        + ScrollPreviewPod.footerHeight / 2
-                )
+                let stopPoint = CGPoint(x: placement.control.midX, y: placement.control.midY)
                 let primaryMaxY = NSScreen.screens.first?.frame.maxY ?? screen.frame.maxY
                 let quartz = CGPoint(x: stopPoint.x, y: primaryMaxY - stopPoint.y)
                 DispatchQueue.main.asyncAfter(deadline: .now() + clickAfter) {

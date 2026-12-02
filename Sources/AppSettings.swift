@@ -1446,7 +1446,7 @@ final class AppSettings {
             Key.annotationHiddenTools: [String](),
             Key.annotationToolOrder: AppSettings.defaultAnnotationToolOrder,
             Key.annotationToolHotKeys: AppSettings.defaultAnnotationToolHotKeys,
-            Key.scrollCaptureInterval: 0.35,
+            Key.scrollCaptureInterval: ScrollCaptureController.defaultInterval,
             Key.scrollCaptureMaxFrames: 200,
             Key.scrollCaptureShowsHUD: true,
             Key.ocrLanguage: "zh+en",

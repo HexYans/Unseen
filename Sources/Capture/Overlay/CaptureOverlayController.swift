@@ -16,9 +16,7 @@ final class CaptureOverlayPanel: NSPanel {
 /// panels.
 ///
 /// Before the panels exist it captures one **full-screen snapshot per screen**.
-/// The snapshot is not what the user sees (the dimming hole still reveals the
-/// live desktop); it is the pixel source the mosaic preview needs, because by
-/// the time a mosaic is drawn the selection's real pixels are long gone.
+/// The region editor, loupe, mosaic and export all use these same pixels.
 @MainActor
 final class CaptureOverlayController {
     private struct Entry {
@@ -59,19 +57,21 @@ final class CaptureOverlayController {
     private let windowPickEnabled: Bool
     private var didFinish = false
     private var isPreparing = false
-    /// The live viewfinder's own window. Present for the whole scrolling
-    /// session; closed with the overlay.
-    private var scrollPreviewPanel: ScrollPreviewPanelController?
+    private var initialDisplayTask: Task<Void, Never>?
+    private var deliveringRegionOn: NSScreen?
+    private var recoveredRegion: (rect: CGRect, shot: CapturedScreenshot)?
+    /// Only the wheel switch and its hint need independent hit testing.
+    private var scrollWheelPanel: ScrollWheelPanelController?
     /// Whether the session-scoped bare-Escape hot key is currently registered.
     /// It exists only while the overlay is click-through; see
     /// `installScrollEscapeHotKey`.
-    private var scrollEscapeHotKeyInstalled = false
-    private var scrollReturnHotKeyInstalled = false
+    private var scrollCommands = Set<HotKeyAction>()
     /// A scrolling session asked for click-through so the page keeps the wheel.
     /// The request is not applied to the whole panel (that would kill the
     /// toolbar's clicks); `applyScrollPassthroughPolicy` turns it into a
     /// per-pointer decision. See `setScrollPassthrough`.
     private var scrollPassthroughRequested = false
+    private var scrollAutoDriving = false
     /// Polls `NSEvent.mouseLocation` while the session runs click-through. The
     /// panel cannot receive pointer events in that state, so a timer is the only
     /// way to know the pointer reached the toolbar.
@@ -80,14 +80,11 @@ final class CaptureOverlayController {
     /// pointer; the self test injects a point so the verdict does not depend on
     /// where the mouse happens to be during the run.
     var scrollPointerLocationOverride: CGPoint?
-    /// 设置 → 滚图 → 显示进度卡片. Off means the session runs without the
-    /// viewfinder; the selection and toolbar are unaffected.
-    private var showsScrollPreview: Bool { settings?.scrollCaptureShowsHUD ?? true }
     /// Multi-window selection accumulated across panels, in global AppKit
     /// points and in click order (later clicks are drawn on top). The view owns
     /// its own per-screen highlight; this list is what makes a cross-screen
     /// selection possible.
-    private var selectedWindows: [(id: CGWindowID, frame: CGRect)] = []
+    private let windowSelection = MultiWindowSelection()
     /// 录制中: the recording HUD that replaces the capture toolbar. It is a
     /// separate panel because the overlay is click-through for the session (the
     /// recorded app has to stay usable) but the controls must take clicks.
@@ -100,7 +97,7 @@ final class CaptureOverlayController {
 
     /// Global rectangle in bottom-left AppKit points, plus the annotations
     /// normalised to that rectangle.
-    var onRegionConfirmed: ((CGRect, [Annotation], CaptureToolbarAction) -> Void)?
+    var onRegionConfirmed: ((CGRect, [Annotation], CaptureToolbarAction, CapturedScreenshot?) -> Void)?
     /// 录制中: the user confirmed 开始录制. The overlay deliberately stays open
     /// and becomes the recording UI; the coordinator starts the stream and
     /// reports the clock back through `updateRecordingHUD`.
@@ -119,10 +116,10 @@ final class CaptureOverlayController {
     /// Scroll entry: a new box is ready, in global points. The overlay stays
     /// open — the coordinator starts the session and drives the viewfinder.
     var onScrollSessionStarted: ((CGRect, NSScreen, CaptureOverlayView) -> Void)?
-    /// Scrolling controls from the viewfinder footer.
+    /// The central automatic wheel switch.
     var onScrollToggleAuto: (() -> Void)?
     var onScrollStop: (() -> Void)?
-    /// The finished long image was confirmed (Return or the footer's 完成).
+    /// Confirm the long image with Return or the toolbar's checkmark.
     var onScrollConfirm: (() -> Void)?
     /// The finished long image was discarded (Esc or the shortcut).
     var onScrollClose: (() -> Void)?
@@ -133,8 +130,9 @@ final class CaptureOverlayController {
     var onScrollRegionCommitted: ((CGRect, NSScreen) -> Void)?
     /// The user's own wheel, forwarded to the page under the overlay.
     var onScrollWheel: ((NSEvent) -> Void)?
+    var onScrollControlWheel: ((NSEvent) -> Void)?
     /// 套壳 / 美化 entry: a finished new box, in global points.
-    var onBeautifyRegionConfirmed: ((CGRect) -> Void)?
+    var onBeautifyRegionConfirmed: ((CGRect, CapturedScreenshot?) -> Void)?
     var onCancelled: (() -> Void)?
 
     init(
@@ -180,9 +178,9 @@ final class CaptureOverlayController {
     /// snapshot. The lifecycle under test (a pick closes every panel) does not
     /// depend on the backdrop, and the async snapshot can take seconds or wedge
     /// under a busy window server.
-    func presentPanelsForTesting(on screen: NSScreen) {
+    func presentPanelsForTesting(on screen: NSScreen, snapshot: CapturedScreenshot? = nil) {
         guard entries.isEmpty, !isPreparing, !didFinish else { return }
-        buildPanels(screens: [screen], snapshots: [:])
+        buildPanels(screens: [screen], snapshots: snapshot.map { [screen.displayID: $0] } ?? [:])
     }
 
     // MARK: - Presentation
@@ -196,34 +194,11 @@ final class CaptureOverlayController {
         guard !screens.isEmpty else { return }
 
         isPreparing = true
-        // Activate before the async snapshot: activation is asynchronous, and
-        // waiting for it here means the panels are ordered into an already
-        // active app and get their first display pass immediately.
-        //
-        // Activating an app raises *all* of its visible windows, including a
-        // settings page the user had covered with another app. `begin()`
-        // records those windows first; the helper pushes them back behind the
-        // front app once activation has landed.
+        // Freeze the desktop before activation can raise Unseen's other windows.
         OverlayActivation.begin()
-        OverlayActivation.activate()
         Task { @MainActor [weak self] in
             guard let self else { return }
-            var snapshots: [CGDirectDisplayID: CapturedScreenshot] = [:]
-
-            for screen in screens {
-                do {
-                    snapshots[screen.displayID] = try await ScreenCapture.captureFullScreen(
-                        screen,
-                        includeCursor: false
-                    )
-                } catch {
-                    DebugLog.log(
-                        "overlay: snapshot failed on \(screen.localizedName): "
-                        + error.localizedDescription
-                    )
-                }
-            }
-
+            let snapshots = await ScreenCapture.captureDisplays(screens, includeCursor: self.includeCursor)
             self.isPreparing = false
             guard !self.didFinish, self.entries.isEmpty else { return }
             self.buildPanels(screens: screens, snapshots: snapshots)
@@ -250,6 +225,9 @@ final class CaptureOverlayController {
         OverlayActivation.activate()
         DebugLog.log("overlay: activate requested, isActive=\(NSApp.isActive)")
 
+        windowSelection.onChange = { [weak self] in
+            for entry in self?.entries ?? [] { entry.view.windowSelectionDidChange() }
+        }
         for screen in screens {
             let panel = CaptureOverlayPanel(
                 contentRect: screen.frame,
@@ -307,13 +285,14 @@ final class CaptureOverlayController {
                 showLoupe: settings?.showLoupe ?? true,
                 scrollMode: autoConfirmAsScroll,
                 scrollPreviewEnabled: settings?.scrollCaptureShowsHUD ?? true,
-                scrollPreviewExternal: autoConfirmAsScroll,
+                externalScrollControls: true,
                 recordingMode: recordingMode,
                 settings: settings
             )
+            view.windowSelection = windowSelection
             view.screenFrame = screen.frame
             view.onConfirm = { [weak self] localRect, annotations, action in
-                self?.finishRegion(localRect, annotations: annotations, action: action, on: screen)
+                self?.finishRegion(localRect, annotations: annotations, action: action, on: screen, snapshot: snapshot)
             }
             view.onCopyKeeping = { [weak self] localRect, annotations in
                 self?.copyKeeping(
@@ -323,16 +302,22 @@ final class CaptureOverlayController {
                     snapshot: snapshot
                 )
             }
-            if autoConfirmAsScroll {
+            let canSwitchToScroll = mode == .region && !autoConfirmOnSelectionEnd && !recordingMode && !startsInWindowPick
+            if autoConfirmAsScroll || canSwitchToScroll {
                 // The overlay is *not* closed here: that is the whole change.
                 // The pod and the controls live in this same panel, and the
                 // selection stays visible and grabbable for the entire session.
-                view.onSelectionDrawn = { [weak self, weak view] localRect, annotations in
+                let startScroll: (CGRect) -> Void = { [weak self, weak view] localRect in
                     guard let self, let view else { return }
                     let global = Self.globalRect(localRect, on: screen)
+                    for entry in self.entries where entry.view !== view { entry.panel.orderOut(nil) }
                     self.presentScrollPreview(for: global, on: screen)
                     self.onScrollSessionStarted?(global, screen, view)
-                    _ = annotations
+                }
+                if autoConfirmAsScroll {
+                    view.onSelectionDrawn = { rect, _ in startScroll(rect) }
+                } else if onScrollSessionStarted != nil {
+                    view.onStartScroll = startScroll
                 }
                 view.onScrollToggleAuto = { [weak self] in self?.onScrollToggleAuto?() }
                 view.onScrollStop = { [weak self] in self?.onScrollStop?() }
@@ -352,19 +337,11 @@ final class CaptureOverlayController {
                 view.onScrollWheel = { [weak self] event in self?.onScrollWheel?(event) }
             } else if autoConfirmAsBeautify {
                 view.onSelectionDrawn = { [weak self] localRect, _ in
-                    self?.finishBeautifyRegion(localRect, on: screen)
+                    self?.finishBeautifyRegion(localRect, on: screen, snapshot: snapshot)
                 }
             }
-            // Both multi-window mode and the region overlay's Shift-click set
-            // report through these three callbacks.
-            view.onWindowToggled = { [weak self] windowID, localRect, selected in
-                self?.trackWindow(windowID, localRect: localRect, selected: selected, on: screen)
-            }
-            view.onWindowSelectionCleared = { [weak self] in
-                self?.clearWindowSelection()
-            }
-            view.onWindowsConfirmed = { [weak self] _ in
-                self?.finishWindows()
+            view.onWindowsConfirmed = { [weak self] selection in
+                self?.finishWindows(selection)
             }
             view.onWindowPicked = { [weak self] windowID, localRect in
                 self?.finishPickedWindow(windowID, localRect: localRect, on: screen)
@@ -414,9 +391,10 @@ final class CaptureOverlayController {
         // the surface, but the content is only committed after the next user
         // event (which made the first hotkey look blank until the user
         // dragged). Re-assert the display on the next run-loop turns.
-        Task { @MainActor [weak self] in
+        initialDisplayTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 120_000_000)
-            guard let self, !self.didFinish else { return }
+            guard !Task.isCancelled, let self, !self.didFinish, self.deliveringRegionOn == nil,
+                  !self.scrollPassthroughRequested, !self.recordingIsLive else { return }
             DebugLog.log(
                 "overlay: reassert display isActive=\(NSApp.isActive) "
                 + "keyWindow=\(String(describing: NSApp.keyWindow))"
@@ -440,35 +418,21 @@ final class CaptureOverlayController {
 
     // MARK: - Scrolling viewfinder
 
-    /// Create (or move) the live viewfinder window for a global box.
+    /// Position the central switch over the selected region.
     func presentScrollPreview(for globalRect: CGRect, on screen: NSScreen) {
-        guard showsScrollPreview else { return }
         let placement = ScrollPreviewPlacement.make(
             region: globalRect,
             screen: screen.frame
         )
-        if scrollPreviewPanel == nil {
-            let panel = ScrollPreviewPanelController()
+        if scrollWheelPanel == nil {
+            let panel = ScrollWheelPanelController()
             panel.onToggleAutoScroll = { [weak self] in self?.onScrollToggleAuto?() }
-            panel.onStop = { [weak self] in self?.onScrollStop?() }
-            panel.onConfirm = { [weak self] in self?.onScrollConfirm?() }
             panel.onResume = { [weak self] in self?.onScrollResume?() }
-            // The card shrinks once the page is longer than the selection, and
-            // the session must compose its band at the size the *panel's* pod
-            // actually draws. The view is the one that owns the session callback
-            // (`onScrollPreviewSizeChanged`), so the panel reports through it.
-            panel.pod.onDrawnSizeChange = { [weak self] size in
-                guard let self else { return }
-                for entry in self.entries {
-                    entry.view.adoptScrollBandSize(
-                        ScrollPreviewPod.bandSize(forCardSize: size)
-                    )
-                }
-            }
-            scrollPreviewPanel = panel
-            DebugLog.log("scroll: viewfinder panel at \(NSStringFromRect(placement.frame))")
+            panel.onWheel = { [weak self] event in self?.onScrollControlWheel?(event) }
+            scrollWheelPanel = panel
+            DebugLog.log("scroll: wheel control at \(NSStringFromRect(placement.control))")
         }
-        scrollPreviewPanel?.present(placement: placement)
+        scrollWheelPanel?.present(placement: placement)
     }
 
     /// Feed the live viewfinder. Called by the coordinator after every sample.
@@ -477,34 +441,43 @@ final class CaptureOverlayController {
         phase: ScrollPreviewPod.Phase,
         autoScrolling: Bool
     ) {
-        if phase != .finished { scrollPreviewPanel?.pod.isResumable = false }
-        scrollPreviewPanel?.update(
-            preview: preview,
-            phase: phase,
-            autoScrolling: autoScrolling
-        )
-        // The captured-length boundary lives in the overlay, next to the
-        // selection it describes — not in the viewfinder's own window.
+        if scrollAutoDriving != autoScrolling {
+            scrollAutoDriving = autoScrolling
+            applyScrollPassthroughPolicy()
+        }
+        scrollWheelPanel?.update(phase: phase, autoScrolling: autoScrolling)
         for entry in entries {
-            entry.view.updateScrollProgress(preview)
+            entry.view.updateScrollPreview(preview: preview, phase: phase, autoScrolling: autoScrolling)
         }
     }
 
-    /// Show the finished long image in whichever viewfinder is live.
-    /// `resumable` decides whether the footer also offers 继续.
+    /// Report temporary preparation, permission or matching status.
+    func setScrollHint(_ hint: String?) {
+        scrollWheelPanel?.setHint(hint)
+    }
+
     func presentScrollResult(_ image: CGImage?, resumable: Bool = false) {
-        if let panel = scrollPreviewPanel {
-            let size = ScrollPreviewPod.bandSize(forCardSize: panel.pod.bandCardSize)
-            panel.pod.isResumable = resumable
-            panel.update(
-                preview: image.flatMap { ScrollPreviewFrame.make(from: $0, size: size) },
-                phase: .finished,
-                autoScrolling: false
-            )
-        }
+        scrollAutoDriving = false
+        scrollWheelPanel?.update(phase: .finished, autoScrolling: false, resumable: resumable)
         for entry in entries {
             entry.view.presentScrollResult(image, resumable: resumable)
         }
+    }
+
+    // Modal save panels need Return and Escape for themselves. Keep the
+    // editor and captured pixels alive until the destination accepts them.
+    func suspendScrollControls() {
+        releaseScrollCommands()
+        scrollWheelPanel?.suspend()
+        for entry in entries { entry.panel.orderOut(nil) }
+    }
+
+    func restoreScrollControls() {
+        guard !didFinish, let selected = entries.first(where: { $0.view.isScrollActive }) else { return }
+        OverlayActivation.activate()
+        selected.panel.makeKeyAndOrderFront(nil)
+        selected.panel.makeFirstResponder(selected.view)
+        scrollWheelPanel?.restore()
     }
 
     /// Mouse-transparency for the capture panels. While it is on, the wheel
@@ -538,13 +511,17 @@ final class CaptureOverlayController {
             scrollPassthroughRequested = true
             // The page now owns the keyboard, so there is no `keyDown` left
             // for Esc. Own it for as long as the passthrough lasts.
-            installScrollEscapeHotKey()
+            installScrollCommands()
             if !alreadyRequested { startScrollPointerTracking() }
             // Give the page's own application the wheel. `activate` is what
             // makes the difference between "transparent and scrolling" and
             // "transparent and swallowing".
-            if let targetPID,
-               let pageApp = NSRunningApplication(processIdentifier: targetPID) {
+            if targetPID == ProcessInfo.processInfo.processIdentifier {
+                // The overlay and the scrolling document belong to this process.
+                // Keep the overlay in front while giving the document keyboard focus.
+                NSApp.windows.first(where: { $0 is MainWindow && $0.isVisible })?.makeKey()
+            } else if let targetPID,
+                      let pageApp = NSRunningApplication(processIdentifier: targetPID) {
                 DebugLog.log(
                     "scroll: handing activation to \(pageApp.localizedName ?? "?") "
                         + "(pid \(targetPID))"
@@ -565,16 +542,15 @@ final class CaptureOverlayController {
                     entry.panel.ignoresMouseEvents = false
                 }
             }
-            // Esc goes back to the overlay's own `keyDown` as soon as the app
-            // owns the keyboard again.
-            removeScrollEscapeHotKey()
+            // Inline text and the input method own Return and Escape again.
+            releaseScrollCommands()
             // The overlay is the interaction surface again: after a scroll run
             // that was click-through, the wheel, Return and Esc must come back
             // to it. Asked for unconditionally because `NSApp.isActive` reports
             // true while another app is frontmost in this state (measured on
             // the shipping build), so gating on it skipped the request.
             OverlayActivation.activate()
-            entries.first?.panel.makeKey()
+            entries.first(where: { $0.view.isScrollActive })?.panel.makeKey()
             DebugLog.log(
                 "scroll: activation back to us requested "
                     + "ours=\(NSApp.isActive) "
@@ -602,12 +578,15 @@ final class CaptureOverlayController {
         guard scrollPassthroughRequested, !didFinish else { return }
         let pointer = scrollPointerLocationOverride ?? NSEvent.mouseLocation
         for entry in entries {
-            let hot = entry.view.scrollToolbarScreenFrame.map { frame in
+            // A wheel posted at the selection must reach the document even when
+            // the hardware pointer is parked over the toolbar. The separate
+            // preview window keeps its pause/stop controls during auto scroll.
+            let hot = !scrollAutoDriving && (entry.view.scrollToolbarScreenFrame.map { frame in
                 frame.insetBy(
                     dx: -CaptureOverlayView.scrollToolbarHotMargin,
                     dy: -CaptureOverlayView.scrollToolbarHotMargin
                 ).contains(pointer)
-            } ?? false
+            } ?? false)
             entry.view.setScrollPointerOverToolbar(hot)
             let ignoresMouseEvents = !hot
             guard entry.panel.ignoresMouseEvents != ignoresMouseEvents else { continue }
@@ -652,56 +631,20 @@ final class CaptureOverlayController {
     /// overlay and viewfinder, restore the mouse-transparency flag and hand
     /// activation back. Carbon hot keys are the app's existing transport and
     /// need no Accessibility grant.
-    private func installScrollEscapeHotKey() {
-        guard !scrollEscapeHotKeyInstalled else { return }
-        scrollEscapeHotKeyInstalled = GlobalHotKeyCenter.shared.setScrollEscape { [weak self] in
+    private func installScrollCommands() {
+        guard scrollCommands.isEmpty else { return }
+        scrollCommands = GlobalHotKeyCenter.shared.registerScrollCommands { [weak self] key in
             guard let self, !self.didFinish else { return }
-            DebugLog.log("scroll: escape hotkey fired while click-through")
-            for entry in self.entries {
-                entry.view.handleScrollEscape()
-            }
-        }
-        if !scrollEscapeHotKeyInstalled {
-            DebugLog.log("scroll: Esc hotkey unavailable; ⌥Z still ends the session")
-        }
-        installScrollReturnHotKey()
-    }
-
-    /// Return while the session owns the page's keyboard. On a finished result
-    /// it confirms the long image (same as the viewfinder's 完成); while still
-    /// sampling it stops, which is the existing grammar in `handleScrollKey`.
-    private func installScrollReturnHotKey() {
-        guard !scrollReturnHotKeyInstalled else { return }
-        scrollReturnHotKeyInstalled = GlobalHotKeyCenter.shared.setScrollReturn { [weak self] in
-            guard let self, !self.didFinish else { return }
-            DebugLog.log("scroll: return hotkey fired")
-            for entry in self.entries {
-                _ = entry.view.handleScrollKey(36)
-            }
-        }
-        if !scrollReturnHotKeyInstalled {
-            DebugLog.log("scroll: Return hotkey unavailable; 完成 button still works")
+            _ = self.entries.first(where: { $0.view.isScrollActive })?.view.handleScrollKey(key)
         }
     }
 
-    private func removeScrollEscapeHotKey() {
-        guard scrollEscapeHotKeyInstalled else { return }
-        scrollEscapeHotKeyInstalled = false
-        GlobalHotKeyCenter.shared.clearScrollEscape()
+    private func releaseScrollCommands() {
+        for command in scrollCommands { GlobalHotKeyCenter.shared.unregister(command) }
+        scrollCommands.removeAll()
     }
 
-    /// Return outlives the click-through window on purpose: a finished result is
-    /// exactly when the user presses it, and by then the page may still own the
-    /// keyboard (the overlay only takes the mouse back). It is torn down with the
-    /// panels, in `close()`.
-    private func removeScrollReturnHotKey() {
-        guard scrollReturnHotKeyInstalled else { return }
-        scrollReturnHotKeyInstalled = false
-        GlobalHotKeyCenter.shared.clearScrollReturn()
-    }
-
-    /// Test seam: false once the session has released Esc.
-    var isScrollEscapeHotKeyInstalledForTesting: Bool { scrollEscapeHotKeyInstalled }
+    var isScrollEscapeHotKeyInstalledForTesting: Bool { scrollCommands.contains(.scrollEscape) }
 
     /// Test seam: whether the session still wants the panels click-through.
     var scrollPassthroughRequestedForTesting: Bool { scrollPassthroughRequested }
@@ -710,16 +653,17 @@ final class CaptureOverlayController {
     /// Test seam: re-evaluate the hot-zone policy without waiting for a tick.
     func applyScrollPassthroughPolicyForTesting() { applyScrollPassthroughPolicy() }
 
-    var scrollPreviewPanelForTesting: ScrollPreviewPanelController? { scrollPreviewPanel }
 
     func close() {
         // Also marks the controller finished so a snapshot task that is still
         // in flight cannot build panels after an early cancel.
         didFinish = true
         isPreparing = false
+        initialDisplayTask?.cancel()
+        deliveringRegionOn = nil
+        recoveredRegion = nil
         // A direct close (cancel, a failed start) must never leave the
         // recording HUD or the pointer poller behind.
-        removeScrollReturnHotKey()
         recordingIndicator?.hide()
         recordingIndicator = nil
         recordingEntry?.view.endRecordingUI()
@@ -731,9 +675,9 @@ final class CaptureOverlayController {
         // clickable goes with it, or it would tick forever on a dead session.
         scrollPassthroughRequested = false
         stopScrollPointerTracking()
-        removeScrollEscapeHotKey()
-        scrollPreviewPanel?.close()
-        scrollPreviewPanel = nil
+        releaseScrollCommands()
+        scrollWheelPanel?.close()
+        scrollWheelPanel = nil
         OverlayActivation.logWindowOrder("close-before")
         for entry in entries {
             let number = entry.panel.windowNumber
@@ -748,7 +692,7 @@ final class CaptureOverlayController {
             entry.panel.contentView = nil
         }
         entries.removeAll()
-        selectedWindows.removeAll()
+        windowSelection.clear()
         // Ordering out the key panel hands key status to the next window this
         // app owns (the settings page) and AppKit orders it in, which lifts it
         // above the application the user came from — the flash the finish path
@@ -771,6 +715,7 @@ final class CaptureOverlayController {
         on screen: NSScreen,
         snapshot: CapturedScreenshot?
     ) {
+        guard !didFinish, deliveringRegionOn == nil else { return }
         let global = Self.globalRect(localRect, on: screen)
 
         if let snapshot, let cropped = Self.crop(snapshot, localRect: localRect, on: screen) {
@@ -780,32 +725,21 @@ final class CaptureOverlayController {
             ))
             return
         }
+        if let recoveredRegion, recoveredRegion.rect == global {
+            onCopyKeeping?(global, annotations, recoveredRegion.shot)
+            return
+        }
 
-        // Degraded path: hide the panels, sample, restore. State (selection,
-        // annotations, key status) is never touched; only visibility blinks.
-        let restore = entries
-        let keyPanel = NSApp.keyWindow as? CaptureOverlayPanel
-        let keyView = restore.first { $0.panel === keyPanel }?.view
-
-        for entry in restore { entry.panel.orderOut(nil) }
-
+        // The snapshot may be missing after a display change. Exclude the
+        // selection panels so a fallback can sample without hiding the UI.
+        let panelIDs = Set(entries.map { CGWindowID($0.panel.windowNumber) })
         Task { @MainActor [weak self] in
             guard let self else { return }
-            try? await Task.sleep(nanoseconds: 140_000_000)
             let shot = try? await ScreenCapture.captureArea(
-                global,
-                on: screen,
-                includeCursor: self.includeCursor
+                global, on: screen, includeCursor: includeCursor, excludingWindowIDs: panelIDs
             )
-
-            for entry in restore {
-                entry.panel.orderFrontRegardless()
-            }
-            if let keyPanel, restore.contains(where: { $0.panel === keyPanel }) {
-                keyPanel.makeKeyAndOrderFront(nil)
-                if let keyView { keyPanel.makeFirstResponder(keyView) }
-            }
-            self.onCopyKeeping?(global, annotations, shot)
+            guard !didFinish, deliveringRegionOn == nil else { return }
+            onCopyKeeping?(global, annotations, shot)
         }
     }
 
@@ -821,12 +755,13 @@ final class CaptureOverlayController {
         let scaleX = CGFloat(snapshot.image.width) / screen.frame.width
         let scaleY = CGFloat(snapshot.image.height) / screen.frame.height
 
+        let left = (localRect.minX * scaleX).rounded()
+        let top = ((screen.frame.height - localRect.maxY) * scaleY).rounded()
         let pixelRect = CGRect(
-            x: localRect.minX * scaleX,
-            y: (screen.frame.height - localRect.maxY) * scaleY,
-            width: localRect.width * scaleX,
-            height: localRect.height * scaleY
-        ).integral
+            x: left, y: top,
+            width: (localRect.maxX * scaleX).rounded() - left,
+            height: ((screen.frame.height - localRect.minY) * scaleY).rounded() - top
+        )
 
         let bounds = CGRect(
             x: 0,
@@ -845,9 +780,10 @@ final class CaptureOverlayController {
         _ localRect: CGRect,
         annotations: [Annotation],
         action: CaptureToolbarAction,
-        on screen: NSScreen
+        on screen: NSScreen,
+        snapshot: CapturedScreenshot?
     ) {
-        guard !didFinish else { return }
+        guard !didFinish, deliveringRegionOn == nil else { return }
         let global = Self.globalRect(localRect, on: screen)
 
         // 录制 is the one delivery action that does *not* close the overlay:
@@ -861,12 +797,41 @@ final class CaptureOverlayController {
             return
         }
 
-        didFinish = true
-        close()
-        if let onRegionConfirmed {
-            onRegionConfirmed(global, annotations, action)
-        } else {
-            onCancelled?()
+        guard let onRegionConfirmed else { cancel(); return }
+        initialDisplayTask?.cancel()
+        deliveringRegionOn = screen
+        for entry in entries { entry.panel.orderOut(nil) }
+        OverlayActivation.sinkIfNeeded()
+        onRegionConfirmed(global, annotations, action, Self.selectedShot(snapshot, localRect, screen))
+    }
+
+    /// Keep a fallback frame if the initial display snapshot was unavailable and
+    /// the user retries the same selection after dismissing the save panel.
+    func pixelsForRegionDelivery(_ rect: CGRect, snapshot: CapturedScreenshot?) async throws -> CapturedScreenshot {
+        guard let screen = deliveringRegionOn else { throw CaptureError.noDisplay }
+        if let snapshot { return snapshot }
+        if let recoveredRegion, recoveredRegion.rect == rect { return recoveredRegion.shot }
+        let panelIDs = Set(entries.map { CGWindowID($0.panel.windowNumber) })
+        let shot = try await ScreenCapture.captureArea(
+            rect, on: screen, includeCursor: includeCursor, excludingWindowIDs: panelIDs
+        )
+        guard !didFinish else { throw CancellationError() }
+        recoveredRegion = (rect, shot)
+        if let view = entries.first(where: { $0.screen === screen })?.view,
+           let localRect = Self.localRect(for: rect, on: screen) {
+            view.retainRegionPixels(shot.image, in: localRect)
+        }
+        return shot
+    }
+
+    func restoreRegionEditing() {
+        guard !didFinish, let screen = deliveringRegionOn else { return }
+        deliveringRegionOn = nil
+        OverlayActivation.activate()
+        for entry in entries { entry.panel.orderFrontRegardless() }
+        if let selected = entries.first(where: { $0.screen === screen }) {
+            selected.panel.makeKeyAndOrderFront(nil)
+            selected.panel.makeFirstResponder(selected.view)
         }
     }
 
@@ -941,7 +906,6 @@ final class CaptureOverlayController {
             close()
             return
         }
-        removeScrollReturnHotKey()
         recordingIndicator?.hide()
         recordingIndicator = nil
         recordingEntry?.view.endRecordingUI()
@@ -956,38 +920,20 @@ final class CaptureOverlayController {
     /// proof (the screen panels are the ones that draw the mask and border).
     var panelWindowNumbersForTesting: [Int] { entries.map(\.panel.windowNumber) }
 
-    private func finishBeautifyRegion(_ localRect: CGRect, on screen: NSScreen) {
+    private static func selectedShot(_ snapshot: CapturedScreenshot?, _ rect: CGRect, _ screen: NSScreen) -> CapturedScreenshot? {
+        guard let snapshot, let image = crop(snapshot, localRect: rect, on: screen) else { return nil }
+        return CapturedScreenshot(image: image, scale: snapshot.scale)
+    }
+
+    private func finishBeautifyRegion(_ localRect: CGRect, on screen: NSScreen, snapshot: CapturedScreenshot?) {
         guard !didFinish else { return }
         didFinish = true
         let global = Self.globalRect(localRect, on: screen)
         close()
         if let onBeautifyRegionConfirmed {
-            onBeautifyRegionConfirmed(global)
+            onBeautifyRegionConfirmed(global, Self.selectedShot(snapshot, localRect, screen))
         } else {
             onCancelled?()
-        }
-    }
-
-    // MARK: - Multi-window
-
-    private func trackWindow(
-        _ windowID: CGWindowID,
-        localRect: CGRect,
-        selected: Bool,
-        on screen: NSScreen
-    ) {
-        if selected {
-            guard !selectedWindows.contains(where: { $0.id == windowID }) else { return }
-            selectedWindows.append((windowID, Self.globalRect(localRect, on: screen)))
-        } else {
-            selectedWindows.removeAll { $0.id == windowID }
-        }
-    }
-
-    private func clearWindowSelection() {
-        selectedWindows.removeAll()
-        for entry in entries {
-            entry.view.clearWindowSelection()
         }
     }
 
@@ -1009,15 +955,14 @@ final class CaptureOverlayController {
         }
     }
 
-    private func finishWindows() {
-        guard !didFinish, !selectedWindows.isEmpty else {
+    private func finishWindows(_ selection: [(CGWindowID, CGRect)]) {
+        guard !didFinish, !selection.isEmpty else {
             NSSound.beep()
             return
         }
         didFinish = true
         // Click order is the z-order: the last window the user added is drawn
         // last, so it wins where two windows overlap.
-        let selection = selectedWindows
         close()
         if let onWindowsConfirmed {
             onWindowsConfirmed(selection)

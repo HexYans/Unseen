@@ -90,7 +90,7 @@ struct MosaicSource {
 enum Pixelator {
     static func pixelate(_ image: CGImage, blockSize: CGFloat) -> CGImage? {
         let block = max(1, Int(blockSize.rounded()))
-        guard block > 1, image.width > block, image.height > block else { return image }
+        guard block > 1 else { return image }
 
         let colorSpace = image.colorSpace?.model == .rgb
             ? image.colorSpace!

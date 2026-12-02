@@ -35,49 +35,43 @@ enum BorderHandle: CaseIterable, Hashable {
     }
 }
 
-/// The one definition of what a committed selection's outline looks like:
-/// a dark halo under a white border.
-///
-/// The region selection and the window highlight both read these values, so the
-/// window pick cannot drift back to the accent colour and the two surfaces
-/// cannot disagree about width or halo. The numbers are exactly the ones region
-/// drawing used inline before, so the reference surface is pixel-identical.
+/// Pixel measurements of the selection outline at 2× backing scale.
 enum SelectionBorderStyle {
-    /// A dark halo keeps the white border readable over white documents.
-    static let haloColor = NSColor.black.withAlphaComponent(0.35)
-    static let haloWidth: CGFloat = 3
-    static let haloInset: CGFloat = -0.5
+    static let borderColor = NSColor(srgbRed: 43 / 255, green: 171 / 255, blue: 1, alpha: 1)
+    static let borderWidth: CGFloat = 1
 
-    static let borderColor = NSColor.white
-    static let borderWidth: CGFloat = 1.5
-
-    /// Stroke the shared outline into the current graphics context.
-    static func strokeOutline(_ rect: CGRect) {
-        let halo = NSBezierPath(rect: rect.insetBy(dx: haloInset, dy: haloInset))
-        haloColor.setStroke()
-        halo.lineWidth = haloWidth
-        halo.stroke()
-
-        let border = NSBezierPath(rect: rect)
+    static func strokeOutline(_ rect: CGRect, radius: CGFloat = 0) {
+        let r = min(radius, rect.width / 2, rect.height / 2)
+        let path = NSBezierPath(roundedRect: rect, xRadius: r, yRadius: r)
         borderColor.setStroke()
-        border.lineWidth = borderWidth
-        border.stroke()
+        path.lineWidth = borderWidth
+        path.stroke()
+    }
+
+    /// The edge handles remain available for resizing. The four visible grips
+    /// sit outside the crop so they never obscure the pixels being selected.
+    static func drawCornerGrips(_ rect: CGRect) {
+        borderColor.setFill()
+        let thickness: CGFloat = 4
+        let length = min(18.5, min(rect.width, rect.height) / 2)
+        for left in [true, false] {
+            for bottom in [true, false] {
+                let x = left ? rect.minX - 3.5 : rect.maxX + 3.5
+                let y = bottom ? rect.minY - 3.5 : rect.maxY + 3.5
+                CGRect(x: left ? x : x - length, y: bottom ? y : y - thickness,
+                       width: length, height: thickness).fill()
+                CGRect(x: left ? x : x - thickness, y: bottom ? y : y - length,
+                       width: thickness, height: length).fill()
+            }
+        }
     }
 }
 
-/// The selection itself: border, eight round handles, hit testing, and the
-/// drag maths.
-///
-/// This view is intentionally *not* hit-testable (`hitTest` returns nil) and
-/// does not capture mouse events itself. `CaptureOverlayView` is the event
-/// router and forwards already-converted local points into the `begin` /
-/// `continue` / `end` methods below. That split is what lets the toolbar be a
-/// sibling view that receives its own clicks instead of being covered by the
-/// border.
 final class SelectionBorderView: NSView {
     enum Style {
         /// Normal region selection: border + eight handles.
         case selection
+        case locked
         /// Window-mode hover highlight: a tinted rectangle without handles.
         case highlight
     }
@@ -85,6 +79,8 @@ final class SelectionBorderView: NSView {
     static let minimumSide: CGFloat = 40
     static let handleRadius: CGFloat = 5
     static let handleHitRadius: CGFloat = 9
+
+    var cornerRadius: CGFloat = 0 { didSet { needsDisplay = true } }
 
     var style: Style = .selection {
         didSet {
@@ -389,34 +385,7 @@ final class SelectionBorderView: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         guard hasSelection else { return }
-        NSGraphicsContext.current?.shouldAntialias = true
-
-        switch style {
-        case .highlight:
-            // Window-mode hover: a neutral wash plus the committed selection's
-            // own outline. It used to paint the system accent, which made a
-            // hovered window look nothing like a drawn region.
-            NSColor.white.withAlphaComponent(0.08).setFill()
-            NSBezierPath(rect: selectionRect).fill()
-            SelectionBorderStyle.strokeOutline(selectionRect)
-
-        case .selection:
-            SelectionBorderStyle.strokeOutline(selectionRect)
-
-            for (_, centre) in handleCentres(for: selectionRect) {
-                let rect = CGRect(
-                    x: centre.x - Self.handleRadius,
-                    y: centre.y - Self.handleRadius,
-                    width: Self.handleRadius * 2,
-                    height: Self.handleRadius * 2
-                )
-                let circle = NSBezierPath(ovalIn: rect)
-                NSColor.white.setFill()
-                circle.fill()
-                NSColor.controlAccentColor.setStroke()
-                circle.lineWidth = 2
-                circle.stroke()
-            }
-        }
+        SelectionBorderStyle.strokeOutline(selectionRect, radius: cornerRadius)
+        if style == .selection { SelectionBorderStyle.drawCornerGrips(selectionRect) }
     }
 }

@@ -91,12 +91,15 @@ final class OCRResultWindowController: NSObject, NSWindowDelegate {
 
     // MARK: - Presentation
 
-    func show() {
+    func show(activating: Bool = true) {
         guard !hasClosed, let panel = window else { return }
         position(panel)
-        NSApp.activate(ignoringOtherApps: true)
-        panel.orderFrontRegardless()
-        panel.makeKey()
+        if activating {
+            NSApp.activate(ignoringOtherApps: true)
+            panel.makeKeyAndOrderFront(nil)
+        } else {
+            panel.orderFront(nil)
+        }
         DebugLog.log(
             "ocr: result window shown lines=\(model.lines.count) "
             + "size=\(Int(panel.frame.width))×\(Int(panel.frame.height))"

@@ -17,7 +17,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // it renders PNGs and drives synthetic events, then exits without
         // touching the database or the window server.
         if OverlaySelfTest.isRequested {
-            NSApp.setActivationPolicy(.accessory)
+            NSApp.setActivationPolicy(OverlaySelfTest.isOffscreenOnly ? .prohibited : .accessory)
             NSApp.appearance = NSAppearance(named: .darkAqua)
             DispatchQueue.main.async {
                 // The harness is async now: the recording group records real
@@ -35,6 +35,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if ProcessInfo.processInfo.environment["UNSEEN_PERMCHECK"] != nil {
             print("bundle          : \(Bundle.main.bundlePath)")
             print("identifier      : \(Bundle.main.bundleIdentifier ?? "?")")
+            print("screen capture  : \(ScreenCapture.hasScreenRecordingPermission)")
             print("accessibility   : \(PasteboardWriter.isAccessibilityTrusted)")
             let probe = AppSettings()
             print("showInDock      : \(probe.showInDock)")

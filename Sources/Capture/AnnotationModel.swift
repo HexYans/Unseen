@@ -140,7 +140,7 @@ enum AnnotationTool: String, CaseIterable, Identifiable, Sendable {
 struct Annotation: Equatable {
     var tool: AnnotationTool
 
-    /// Normalised points (0…1, top-left origin).
+    /// Top-left coordinates in viewport units. A long document may span multiple viewport heights.
     /// - arrow / rectangle / ellipse / line: `[start, end]`
     /// - pencil / highlighter: the full sampled polyline
     var points: [CGPoint]
@@ -183,6 +183,14 @@ struct Annotation: Equatable {
         self.text = text
     }
 
+    /// Convert viewport-relative Y coordinates to another origin or image height.
+    func mappingY(scale: CGFloat = 1, offset: CGFloat = 0) -> Self {
+        guard scale != 1 || offset != 0 else { return self }
+        var copy = self
+        copy.points = points.map { CGPoint(x: $0.x, y: $0.y * scale + offset) }
+        return copy
+    }
+
     var requiresText: Bool { tool.requiresText }
 
     var hasText: Bool {
@@ -205,7 +213,7 @@ struct Annotation: Equatable {
     }
 
     var effectiveAlpha: CGFloat {
-        tool == .highlighter ? 0.35 : 1
+        tool == .highlighter ? color.alphaComponent : 1
     }
 
     var boundingRectNormalized: CGRect {
@@ -356,7 +364,7 @@ enum AnnotationRenderer {
     ///     multiply against); the flattener uses `.multiply`, which is what
     ///     makes the marker look like a real highlighter over the image.
     ///   - mosaic: pixels for `.mosaic`. Passing `nil` (snapshot unavailable)
-    ///     draws the translucent placeholder instead, never a broken block.
+    ///     covers the selected pixels with an opaque fill.
     static func draw(
         _ annotations: [Annotation],
         in context: CGContext,
@@ -465,7 +473,8 @@ enum AnnotationRenderer {
     static func flattened(
         base: CGImage,
         annotations: [Annotation],
-        referencePointSize: CGSize
+        referencePointSize: CGSize,
+        viewportHeight: Int? = nil
     ) -> CGImage? {
         let width = base.width
         let height = base.height
@@ -492,25 +501,24 @@ enum AnnotationRenderer {
         // to be drawn so it comes out upright.
         context.draw(base, in: CGRect(origin: .zero, size: pixelSize))
 
+        // Scroll annotations are measured in viewport heights from the document top.
+        let viewportRatio = CGFloat(min(height, max(1, viewportHeight ?? height))) / CGFloat(height)
+        let documentAnnotations = viewportRatio == 1 ? annotations : annotations.map { $0.mappingY(scale: viewportRatio) }
+        var mosaic: MosaicSource?
         let referenceWidth = referencePointSize.width > 0
             ? referencePointSize.width
             : pixelSize.width
         let scale = CGFloat(width) / referenceWidth
 
+        if annotations.contains(where: { $0.tool == .mosaic }) {
+            mosaic = MosaicSource.flattening(image: base, scale: scale)
+        }
+
         // Annotation geometry is top-left y-down, so it gets its own flip.
         context.saveGState()
         context.translateBy(x: 0, y: CGFloat(height))
         context.scaleBy(x: 1, y: -1)
-        // The mosaic samples the captured image itself. Its mapping is the
-        // trivial 1:1 normalised → pixel one, because `renderSize` *is* the
-        // image's pixel size here.
-        draw(
-            annotations,
-            in: context,
-            renderSize: pixelSize,
-            scale: scale,
-            mosaic: MosaicSource.flattening(image: base, scale: scale)
-        )
+        draw(documentAnnotations, in: context, renderSize: pixelSize, scale: scale, mosaic: mosaic)
         context.restoreGState()
 
         return context.makeImage()
@@ -535,18 +543,18 @@ enum AnnotationRenderer {
             context.saveGState()
             context.interpolationQuality = .none
             context.clip(to: destination)
-            context.draw(pixelated, in: destination)
+            // CGImage rows start at the top; the annotation context already
+            // runs downward. Flip the raster locally, keeping its crop in place.
+            context.translateBy(x: destination.minX, y: destination.maxY)
+            context.scaleBy(x: 1, y: -1)
+            context.draw(pixelated, in: CGRect(origin: .zero, size: destination.size))
             context.restoreGState()
             return
         }
 
-        // Degraded preview (no snapshot available): a translucent placeholder
-        // that still shows *where* the mosaic will be. Export always has the
-        // captured pixels, so it never takes this branch.
+        // A missing snapshot or a failed crop must still cover the selected pixels.
         context.saveGState()
-        context.setFillColor(
-            NSColor.white.withAlphaComponent(0.28).cgColor
-        )
+        context.setFillColor(NSColor(white: 0.35, alpha: 1).cgColor)
         context.fill(destination)
         context.setStrokeColor(
             NSColor.black.withAlphaComponent(0.55).cgColor
@@ -1041,14 +1049,13 @@ extension CapturedScreenshot {
     /// nothing to draw, which is what keeps unannotated captures byte-identical
     /// to P0.
     @MainActor
-    func flattened(annotations: [Annotation]) -> CapturedScreenshot {
-        guard !annotations.isEmpty,
-              let flattened = AnnotationRenderer.flattened(
-                  base: image,
-                  annotations: annotations,
-                  referencePointSize: pointSize
-              )
-        else { return self }
+    func flattened(annotations: [Annotation]) -> CapturedScreenshot? {
+        guard !annotations.isEmpty else { return self }
+        guard let flattened = AnnotationRenderer.flattened(
+            base: image,
+            annotations: annotations,
+            referencePointSize: pointSize
+        ) else { return nil }
         return CapturedScreenshot(image: flattened, scale: scale)
     }
 }

@@ -1,6 +1,40 @@
 import AppKit
 import CoreGraphics
 
+/// All display panels share this ordered set. Frames stay in global AppKit
+/// points even when the selected window extends past the display clicked.
+@MainActor
+final class MultiWindowSelection {
+    private(set) var windows: [(id: CGWindowID, frame: CGRect)] = []
+    var onChange: (() -> Void)?
+
+    @discardableResult
+    func toggle(_ id: CGWindowID, frame: CGRect) -> Bool {
+        if let index = windows.firstIndex(where: { $0.id == id }) {
+            windows.remove(at: index)
+            onChange?()
+            return false
+        }
+        windows.append((id, frame))
+        onChange?()
+        return true
+    }
+
+    func clear() {
+        guard !windows.isEmpty else { return }
+        windows.removeAll()
+        onChange?()
+    }
+
+    /// The server inventory includes every display. A per-panel inventory
+    /// would drop selections on the other monitors during a hover refresh.
+    func keepVisible(_ ids: Set<CGWindowID>) {
+        guard windows.contains(where: { !ids.contains($0.id) }) else { return }
+        windows.removeAll { !ids.contains($0.id) }
+        onChange?()
+    }
+}
+
 /// A click-to-select set of windows, captured one by one and composited back
 /// into a single image at the windows' real screen positions.
 ///
@@ -15,17 +49,33 @@ enum MultiWindowComposer {
         let frame: CGRect
     }
 
+    /// Read exactly the confirmed set. A closed or inaccessible window fails
+    /// the capture before a partial composite reaches the clipboard.
+    @MainActor
+    static func capture(
+        _ selection: [(CGWindowID, CGRect)],
+        readWindow: (CGWindowID) async throws -> CapturedScreenshot
+    ) async throws -> (shot: CapturedScreenshot, frame: CGRect) {
+        guard let frame = boundingRect(of: selection.map(\.1)) else { throw CaptureError.encodingFailed }
+        var pieces: [Piece] = []
+        var scale: CGFloat = 1
+        for (id, rect) in selection {
+            let shot = try await readWindow(id)
+            pieces.append(Piece(image: shot.image, frame: rect))
+            scale = max(scale, shot.scale)
+        }
+        guard let image = compose(pieces: pieces, scale: scale) else { throw CaptureError.encodingFailed }
+        return (CapturedScreenshot(image: image, scale: scale), frame)
+    }
+
     /// Outer bounding rectangle of every frame, in the same coordinate space.
     /// Returns `nil` for an empty list or non-finite frames.
     static func boundingRect(of frames: [CGRect]) -> CGRect? {
-        guard var union = frames.first, union.isNull == false, union.isInfinite == false else {
-            return nil
-        }
-        for frame in frames.dropFirst() {
-            guard frame.isNull == false, frame.isInfinite == false else { continue }
-            union = union.union(frame)
-        }
-        guard union.width >= 1, union.height >= 1 else { return nil }
+        guard !frames.isEmpty, frames.allSatisfy({
+            $0.minX.isFinite && $0.minY.isFinite && $0.maxX.isFinite && $0.maxY.isFinite && !$0.isEmpty
+        }) else { return nil }
+        let union = frames.reduce(CGRect.null) { $0.union($1) }
+        guard union.width.isFinite, union.height.isFinite, union.width >= 1, union.height >= 1 else { return nil }
         return union
     }
 
@@ -40,10 +90,14 @@ enum MultiWindowComposer {
         guard !pieces.isEmpty,
               let union = boundingRect(of: pieces.map(\.frame)) else { return nil }
 
+        guard scale.isFinite else { return nil }
         let safeScale = min(max(scale, 1), 4)
-        let width = max(1, Int((union.width * safeScale).rounded()))
-        let height = max(1, Int((union.height * safeScale).rounded()))
-        guard width <= 32_768, height <= 32_768 else { return nil }
+        let pixelWidth = (union.width * safeScale).rounded()
+        let pixelHeight = (union.height * safeScale).rounded()
+        guard pixelWidth <= 32_768, pixelHeight <= 32_768,
+              pixelWidth * pixelHeight <= 96 * 1024 * 1024 else { return nil }
+        let width = Int(pixelWidth)
+        let height = Int(pixelHeight)
 
         // Keep the capture's own RGB space when possible; mixing Display P3
         // windows into a forced sRGB bitmap would shift their colours.
@@ -66,21 +120,13 @@ enum MultiWindowComposer {
             let image = piece.image
             guard image.width > 0, image.height > 0 else { continue }
 
-            // Top-left offset from the union's top-left corner, in pixels.
-            let left = (piece.frame.minX - union.minX) * safeScale
-            let top = (union.maxY - piece.frame.maxY) * safeScale
-
-            // A bottom-left CGContext draws an image's first row at the rect's
-            // maxY, so placing the rect below `height - top` makes the image
-            // start at that top-left offset.
-            let pieceWidth = max(1, (piece.frame.width * safeScale).rounded())
-            let pieceHeight = max(1, (piece.frame.height * safeScale).rounded())
-            let rect = CGRect(
-                x: left.rounded(),
-                y: (CGFloat(height) - top - pieceHeight).rounded(),
-                width: pieceWidth,
-                height: pieceHeight
-            )
+            // Round common boundaries once. Independent rounding of origins
+            // and widths can leave a transparent column between touching windows.
+            let left = ((piece.frame.minX - union.minX) * safeScale).rounded()
+            let bottom = ((piece.frame.minY - union.minY) * safeScale).rounded()
+            let right = ((piece.frame.maxX - union.minX) * safeScale).rounded()
+            let top = ((piece.frame.maxY - union.minY) * safeScale).rounded()
+            let rect = CGRect(x: left, y: bottom, width: right - left, height: top - bottom)
             context.draw(image, in: rect)
         }
 

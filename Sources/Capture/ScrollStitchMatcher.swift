@@ -1,264 +1,287 @@
 import CoreGraphics
-import Foundation
 
-/// The overlap test, ported from iShot's scroll-capture matcher.
-///
-/// iShot decides "these two frames overlap by N rows" with two functions, read
-/// out of the shipped binary with REA (`+[Global sameArr:to:]` and
-/// `+[Global sameArrColumn:to:]`):
-///
-/// * **row identity** — two rows are the same when, walking both byte buffers
-///   four bytes at a time (RGBA), the **luminance** `0.11·R + 0.59·G + 0.30·B`
-///   of every pixel differs by less than **6**. It skips a fixed margin at both
-///   ends of the row, so rounded window corners and the scrollbar cannot veto a
-///   match.
-/// * **row signature** — the cheap pre-check compares per-column integer values
-///   with a tolerance of **3**, and only then does the pixel pass run.
-///
-/// That is a far more forgiving test than "what fraction of sampled pixels
-/// differ", and it is the reason iShot's long capture simply works on ordinary
-/// pages: text antialiasing, a hover highlight, a blinking caret and a 1-pixel
-/// subpixel scroll all still read as "same row", while a real move never does.
-///
-/// This file is a from-scratch implementation of that behaviour on the app's own
-/// raster type; no iShot code is copied, only the two thresholds and the shape
-/// of the comparison.
+/// Match two viewport-sized rasters. The search never scales with the length
+/// of the document accumulated so far.
 enum ScrollStitchMatcher {
-    /// Per-pixel luminance tolerance, iShot's constant.
-    static let luminanceTolerance = 6.0
-    /// Per-column signature tolerance, iShot's constant.
-    static let signatureTolerance = 3
-    /// Smallest overlap worth calling a match.
-    static let minimumOverlap = 8
-    /// Pixels skipped at each end of a row, so window corners and scrollbars
-    /// cannot decide the match. iShot's buffer margin is 80 bytes ≈ 20 pixels.
-    static let edgeMargin = 20
-
-    /// Luminance of one sampled pixel, 0…255.
-    static func luminance(_ rgb: (Int, Int, Int)) -> Double {
-        0.11 * Double(rgb.0) + 0.59 * Double(rgb.1) + 0.30 * Double(rgb.2)
+    struct Alignment {
+        /// A positive shift means the user scrolled down.
+        let shift: Int
+        /// Unobscured rows, in viewport coordinates. Pick a seam in this range
+        /// on both sides of the match to omit fixed toolbars and footers.
+        let body: Range<Int>
     }
 
-    /// One row's signature: the mean luminance of the compared columns.
-    ///
-    /// iShot keeps a whole array of per-column values; a mean is the same test
-    /// with one number, and the pixel pass below is what actually decides.
-    /// How many buckets a row's signature is split into. One mean luminance is
-    /// far too weak — a blank line, a paragraph and a heading all average to
-    /// "paper" — so the row is described by a handful of horizontal slices, and
-    /// every slice has to agree. Cheap enough to run on every candidate offset.
-    static let signatureBuckets = 8
+    typealias Raster = ScrollStitcher.SampledRaster
 
-    static func rowSignature(
-        _ raster: ScrollStitcher.SampledRaster,
-        y: Int,
-        margins: (left: Int, right: Int) = (0, 0)
-    ) -> [Int] {
-        let columnCount = raster.columnCount
-        guard columnCount > 0 else { return [] }
-        var sums = [Double](repeating: 0, count: signatureBuckets)
-        var counts = [Int](repeating: 0, count: signatureBuckets)
-        for column in 0..<columnCount {
-            guard isInsideMargin(column: column, of: raster) else { continue }
-            guard column >= margins.left,
-                  column < columnCount - margins.right else { continue }
-            let bucket = min(signatureBuckets - 1, column * signatureBuckets / columnCount)
-            sums[bucket] += luminance(raster.rgb(column: column, y: y))
-            counts[bucket] += 1
-        }
-        return (0..<signatureBuckets).map { bucket in
-            guard counts[bucket] > 0 else { return -1 }
-            return Int((sums[bucket] / Double(counts[bucket])).rounded())
-        }
-    }
+    static func align(_ previous: Raster, _ next: Raster, within learnedBody: Range<Int>? = nil,
+                      exactOnly: Bool = false) -> Alignment? {
+        guard previous.width == next.width, previous.height == next.height else { return nil }
+        let height = next.height
+        let full = learnedBody ?? 0..<height
+        guard full.lowerBound >= 0, full.upperBound <= height, !full.isEmpty else { return nil }
+        if previous.bytes == next.bytes { return Alignment(shift: 0, body: full) }
 
-    /// Signature agreement: every bucket within tolerance, skipping empty ones.
-    static func signaturesMatch(_ a: [Int], _ b: [Int]) -> Bool {
-        guard a.count == b.count, !a.isEmpty else { return false }
-        for index in 0..<a.count {
-            if a[index] < 0 || b[index] < 0 { continue }
-            if abs(a[index] - b[index]) > signatureTolerance { return false }
-        }
-        return true
-    }
-
-    /// Pixels skipped at each end of a row, so a rounded window corner or a
-    /// scrollbar cannot decide a match. iShot's buffer margin is 80 bytes ≈ 20 px.
-    private static func isInsideMargin(
-        column: Int,
-        of raster: ScrollStitcher.SampledRaster
-    ) -> Bool {
-        let share = Double(edgeMargin) / Double(max(1, raster.width))
-        let first = Int((Double(raster.columnCount) * share).rounded(.up))
-        return column >= first && column < raster.columnCount - first
-    }
-
-    /// iShot's left/right **static margins**, in sampled-column indices.
-    ///
-    /// Read out of `-[MXClipView screenShotsAtScrollScreenshots]`: for every
-    /// column it keeps the whole column's luminance vector, compares column `i`
-    /// of the previous frame with column `i` of the current one using
-    /// `sameArrColumn:to:` (tolerance 3), and walks inward from both edges while
-    /// they still match:
-    ///
-    ///     staticLeft  = leading columns that never changed
-    ///     staticRight = trailing columns that never changed
-    ///
-    /// Those two numbers are then used as a **byte margin** by `sameArr:to:`,
-    /// which compares two rows only inside `[staticLeft, width - staticRight)`.
-    /// That is the whole trick behind scrolling a window with a fixed sidebar:
-    /// the sidebar is the left margin, so row comparison never looks at it, while
-    /// the appended picture still keeps the full width.
-    static func staticMargins(
-        _ a: ScrollStitcher.SampledRaster,
-        _ b: ScrollStitcher.SampledRaster
-    ) -> (left: Int, right: Int) {
-        let height = min(a.height, b.height)
-        let columns = min(a.columnCount, b.columnCount)
-        guard height >= 2, columns >= 2 else { return (0, 0) }
-
-        func columnMatches(_ column: Int) -> Bool {
-            // iShot compares the whole column vector and requires every entry to
-            // agree. A live window is not that clean — antialiasing, a caret, a
-            // hover highlight — so a few disagreeing rows are tolerated; the
-            // margin only has to be *mostly* static to be useful.
-            let stride = max(1, height / 96)
-            var sampled = 0
-            var mismatched = 0
-            var y = 0
-            while y < height {
-                sampled += 1
-                let delta = abs(
-                    luminance(a.rgb(column: column, y: y))
-                        - luminance(b.rgb(column: column, y: y))
-                )
-                if delta > Double(signatureTolerance) { mismatched += 1 }
-                y += stride
+        // Detect persistent sidebars independently of the horizontal bars.
+        // Requiring a few changed rows keeps a blinking caret from turning a
+        // fixed sidebar into a source of motion.
+        var changedInColumn = [Int](repeating: 0, count: next.columnCount)
+        var changedInRow = [Int](repeating: 0, count: height)
+        let columnCount = next.columnCount
+        for y in full {
+            for x in 0..<columnCount where previous.differs(from: next, at: (y * columnCount + x) * 4) {
+                changedInColumn[x] += 1
+                changedInRow[y] += 1
             }
-            guard sampled > 0 else { return false }
-            return Double(mismatched) <= Double(sampled) * 0.05
         }
-
-        var left = 0
-        while left < columns, columnMatches(left) { left += 1 }
-        var right = 0
-        while right < columns - left, columnMatches(columns - right - 1) { right += 1 }
-        // A margin that swallows the whole row leaves nothing to compare; iShot
-        // guards the same case by refusing to compare when the band is empty.
-        guard left + right < columns else { return (0, 0) }
-        return (left, right)
-    }
-
-    /// True when the two rows are "the same row" by iShot's rule.
-    static func rowsMatch(
-        _ a: ScrollStitcher.SampledRaster,
-        _ aY: Int,
-        _ b: ScrollStitcher.SampledRaster,
-        _ bY: Int,
-        margins: (left: Int, right: Int) = (0, 0)
-    ) -> Bool {
-        guard aY >= 0, aY < a.height, bY >= 0, bY < b.height else { return false }
-        let columns = min(a.columnCount, b.columnCount)
-        guard columns > 0 else { return false }
-        var compared = 0
-        for column in 0..<columns {
-            guard isInsideMargin(column: column, of: a) else { continue }
-            guard column >= margins.left, column < columns - margins.right else { continue }
-            compared += 1
-            let left = luminance(a.rgb(column: column, y: aY))
-            let right = luminance(b.rgb(column: column, y: bY))
-            if abs(left - right) > luminanceTolerance { return false }
-        }
-        return compared > 0
-    }
-
-    /// The overlap, measured inside iShot's static margins.
-    ///
-    /// Two attempts: the margins taken from the frame pair, then no margins at
-    /// all (a page whose columns all changed — a video, a gradient — has no
-    /// usable margin, and iShot's own guard refuses to compare in that case).
-    static func overlapBest(
-        existing: ScrollStitcher.SampledRaster,
-        next: ScrollStitcher.SampledRaster,
-        previous: ScrollStitcher.SampledRaster?
-    ) -> (overlap: Int, band: String)? {
-        if let previous {
-            let margins = staticMargins(previous, next)
-            if margins.left + margins.right < next.columnCount {
-                if let overlap = overlap(
-                    existing: existing,
-                    next: next,
-                    margins: margins
-                ) {
-                    return (overlap, "margins(\(margins.left),\(margins.right))")
+        let columns = changedInColumn.indices.filter { changedInColumn[$0] >= max(2, height / 150) }
+        guard let top = full.first(where: { changedInRow[$0] > 0 }),
+            let bottom = full.last(where: { changedInRow[$0] > 0 }),
+            !columns.isEmpty
+        else { return Alignment(shift: 0, body: full) }
+        let body = top..<(bottom + 1)
+        if body.count >= ScrollStitcher.minimumOverlap {
+            let left = rowHashes(previous, columns: columns, body: body)
+            let right = rowHashes(next, columns: columns, body: body)
+            switch exactShift(left, right) {
+            case .matched(let shift):
+                return Alignment(shift: shift, body: body)
+            case .ambiguous:
+                return nil
+            case .unmatched:
+                // A transient popover, sticky banner or animation can cover
+                // one end of the viewport. Match the unobscured part and
+                // place the seam inside that same part of both frames.
+                let trim = body.count / 3
+                var unobscured: Alignment?
+                if trim >= ScrollStitcher.minimumOverlap {
+                    let ranges = [trim..<body.count, 0..<(body.count - trim)]
+                    for range in ranges {
+                        guard case .matched(let shift) = exactShift(Array(left[range]), Array(right[range])),
+                              shift != 0, range.count - abs(shift) >= max(60, body.count / 5)
+                        else { continue }
+                        if let unobscured, unobscured.shift != shift { return nil }
+                        let visible = (body.lowerBound + range.lowerBound)..<(body.lowerBound + range.upperBound)
+                        unobscured = unobscured ?? Alignment(shift: shift, body: visible)
+                    }
+                    if let unobscured { return unobscured }
                 }
-            }
-        }
-        if let overlap = overlap(existing: existing, next: next) {
-            return (overlap, "whole")
-        }
-        return nil
-    }
-
-    /// How many rows the two frames share, iShot's way.
-    ///
-    /// `next` is the freshly captured frame; `existing` is the stitch so far.
-    /// The answer is the largest overlap whose every row passes the signature
-    /// pre-check and then the pixel test — searched from the largest candidate
-    /// down, so the first hit is the most conservative (least appended).
-    ///
-    /// Returns nil when nothing matches, which the caller treats as "no
-    /// scroll" — the same conclusion iShot draws.
-    static func overlap(
-        existing: ScrollStitcher.SampledRaster,
-        next: ScrollStitcher.SampledRaster,
-        margins: (left: Int, right: Int) = (0, 0)
-    ) -> Int? {
-        let height = min(existing.height, next.height)
-        guard height >= minimumOverlap else { return nil }
-        let skipTop = 0
-        let existingSignature = (0..<existing.height).map {
-            rowSignature(existing, y: $0, margins: margins)
-        }
-        let nextSignature = (0..<next.height).map {
-            rowSignature(next, y: $0, margins: margins)
-        }
-
-        var overlap = height
-        while overlap >= minimumOverlap {
-            let existingStart = existing.height - overlap
-            guard existingStart >= 0 else { break }
-            // Pre-check on signatures, then the pixel pass on the same rows.
-            guard overlap - skipTop >= minimumOverlap else {
-                overlap -= 1
-                continue
-            }
-            var signatureOK = true
-            for offset in skipTop..<overlap {
-                if !signaturesMatch(
-                    nextSignature[offset],
-                    existingSignature[existingStart + offset]
-                ) {
-                    signatureOK = false
-                    break
-                }
-            }
-            if signatureOK {
-                var pixelsOK = true
-                for offset in skipTop..<overlap {
-                    if !rowsMatch(
-                        existing, existingStart + offset,
-                        next, offset,
-                        margins: margins
-                    ) {
-                        pixelsOK = false
-                        break
+                // Animation in one sidebar can change the hash of every row.
+                // Two independent column groups can still locate the document.
+                if columns.count >= 12 {
+                    var votes: [Int: Int] = [:]
+                    for band in 0..<3 {
+                        let first = band * columns.count / 3
+                        let end = (band + 1) * columns.count / 3
+                        let strip = Array(columns[first..<end])
+                        let old = rowHashes(previous, columns: strip, body: body)
+                        let new = rowHashes(next, columns: strip, body: body)
+                        if case .matched(let shift) = exactShift(old, new) {
+                            votes[shift, default: 0] += 1
+                        }
+                    }
+                    if let winner = votes.first(where: { $0.value >= 2 }) {
+                        return Alignment(shift: winner.key, body: body)
                     }
                 }
-                if pixelsOK { return overlap }
+                if exactOnly { return nil }
+                if let shift = landmarkShift(previous, next, columns: columns, body: body) {
+                    return Alignment(shift: shift, body: body)
+                }
+                if let shift = profileShift(previous, next, columns: columns, body: body) {
+                    return Alignment(shift: shift, body: body)
+                }
             }
-            overlap -= 1
+        }
+        // Local repaints such as a blinking caret or a fading scrollbar are
+        // stillness. An unplaceable moving frame must stay recoverable.
+        let changed = changedInRow.reduce(0, +)
+        if changed <= max(4, height * columnCount / 500) {
+            return Alignment(shift: 0, body: full)
         }
         return nil
+    }
+
+    /// Antialiasing, a fading scrollbar or a color-profile conversion can
+    /// perturb every RGB hash. Look for distinctive rows on either side of a
+    /// visible transition, then verify their spatial pattern across the overlap.
+    /// The row comparison follows iShot's six-level luminance tolerance.
+    private static func landmarkShift(_ a: Raster, _ b: Raster, columns: [Int], body: Range<Int>) -> Int? {
+        // Ignore the outer 20 capture pixels on each side of the moving content.
+        // Narrow selections still use their complete width.
+        let inset = 20 * a.columnCount / a.width
+        let inner = columns.count > 2 * inset + 8 ? Array(columns.dropFirst(inset).dropLast(inset)) : columns
+        let count = min(16, inner.count)
+        let rows = body.count
+        guard count >= 4, rows >= ScrollStitcher.minimumOverlap else { return nil }
+        let sample = (0..<count).map { inner[($0 * (inner.count - 1)) / (count - 1)] }
+        func luminance(_ frame: Raster) -> [UInt8] {
+            var result = [UInt8]()
+            result.reserveCapacity(rows * count)
+            for y in body {
+                for x in sample {
+                    let p = (y * frame.columnCount + x) * 4
+                    let r = Int(frame.bytes[p]), g = Int(frame.bytes[p + 1]), b = Int(frame.bytes[p + 2])
+                    result.append(UInt8((77 * r + 150 * g + 29 * b) >> 8))
+                }
+            }
+            return result
+        }
+        let left = luminance(a), right = luminance(b)
+        func sameRow(_ p: [UInt8], _ y: Int, _ q: [UInt8], _ z: Int) -> Bool {
+            let i = y * count, j = z * count
+            for x in 0..<count where abs(Int(p[i + x]) - Int(q[j + x])) > 6 { return false }
+            return true
+        }
+        func transitions(_ p: [UInt8]) -> [Int] {
+            (1..<rows).filter { !sameRow(p, $0, p, $0 - 1) }
+        }
+        let old = transitions(left), new = transitions(right)
+        guard old.count >= 3, new.count >= 3 else { return nil }
+        // Spread lookups over the viewport so a quick wheel can still share
+        // landmarks near just one end. Blank paper is never an anchor.
+        let step = max(1, new.count / 48)
+        var votes: [Int: Int] = [:]
+        for index in stride(from: 0, to: new.count, by: step) {
+            let y = new[index]
+            var offsets: [Int] = []
+            for z in old where abs(z - y) <= rows - ScrollStitcher.minimumOverlap && sameRow(left, z, right, y) {
+                offsets.append(z - y)
+                if offsets.count > 24 { break }
+            }
+            if offsets.count <= 24 {
+                for shift in offsets { votes[shift, default: 0] += 1 }
+            }
+        }
+        var matches: [(shift: Int, score: Double)] = []
+        for (shift, votes) in votes.sorted(by: { $0.value > $1.value }).prefix(32) where votes >= 2 {
+            let overlap = max(0, -shift)..<min(rows, rows - shift)
+            let landmarks = new.filter { overlap.contains($0) }
+            guard landmarks.count >= 3 else { continue }
+            var agreed = 0, checked = 0
+            for index in stride(from: 0, to: landmarks.count, by: max(1, landmarks.count / 64)) {
+                let y = landmarks[index]
+                checked += 1
+                if sameRow(left, y + shift, right, y) { agreed += 1 }
+            }
+            let score = Double(agreed) / Double(checked)
+            if agreed >= 3, score >= 0.88 { matches.append((shift, score)) }
+        }
+        guard let best = matches.max(by: { $0.score < $1.score }),
+              !matches.contains(where: { $0.shift != best.shift && $0.score >= best.score - 0.035 })
+        else { return nil }
+        return best.shift
+    }
+
+    private static func rowHashes(_ raster: Raster, columns: [Int], body: Range<Int>) -> [UInt64] {
+        body.map { y in
+            var hash: UInt64 = 14_695_981_039_346_656_037
+            let start = y * raster.columnCount * 4
+            for x in columns {
+                let i = start + x * 4
+                let color =
+                    UInt64(raster.bytes[i]) << 16 | UInt64(raster.bytes[i + 1]) << 8
+                    | UInt64(raster.bytes[i + 2])
+                hash = (hash ^ color) &* 1_099_511_628_211
+            }
+            return hash
+        }
+    }
+
+    private enum ShiftResult {
+        case matched(Int), ambiguous, unmatched
+    }
+
+    /// Blank rows can agree at any offset. Index transitions into *different*
+    /// rows and verify the agreement of the transitions throughout the shared
+    /// body. Two good answers on a repeating texture are an ambiguous capture.
+    private static func exactShift(_ a: [UInt64], _ b: [UInt64]) -> ShiftResult {
+        guard a.count >= ScrollStitcher.minimumOverlap else { return .unmatched }
+        var positions: [UInt64: [Int]] = [:]
+        for y in 1..<a.count where a[y] != a[y - 1] { positions[a[y], default: []].append(y) }
+        var votes: [Int: Int] = [:]
+        let limit = a.count - ScrollStitcher.minimumOverlap
+        for y in 1..<b.count where b[y] != b[y - 1] {
+            // Very common rules offer no positional evidence and could make
+            // this index quadratic on a screen of ruled paper.
+            guard let rows = positions[b[y]], rows.count <= 48 else { continue }
+            for row in rows where abs(row - y) <= limit { votes[row - y, default: 0] += 1 }
+        }
+        let candidates = votes.filter { $0.value >= 2 }.sorted { $0.value > $1.value }
+        var matches: [(shift: Int, agreement: Double)] = []
+        for (shift, _) in candidates.prefix(64) {
+            let lo = max(0, -shift) + 1
+            let hi = min(b.count, a.count - shift)
+            var compared = 0
+            var equal = 0
+            for y in lo..<hi {
+                let old = y + shift
+                guard a[old] != a[old - 1] || b[y] != b[y - 1] else { continue }
+                compared += 1
+                if a[old] == b[y] && a[old - 1] == b[y - 1] { equal += 1 }
+            }
+            guard equal >= 2, compared > 0 else { continue }
+            let agreement = Double(equal) / Double(compared)
+            if agreement >= 0.84 { matches.append((shift, agreement)) }
+        }
+        guard let best = matches.max(by: { $0.agreement < $1.agreement }) else { return .unmatched }
+        if matches.contains(where: { $0.shift != best.shift && $0.agreement >= best.agreement - 0.035 }) {
+            return .ambiguous
+        }
+        return .matched(best.shift)
+    }
+
+    /// Compare row brightness when a fractional scroll changes glyph pixels.
+    /// Normalized correlation tolerates a brightness offset. A competing peak
+    /// several rows away means the row profile cannot locate this frame.
+    static func profileShift(_ a: Raster, _ b: Raster, columns: [Int], body: Range<Int>) -> Int? {
+        let count = body.count
+        let limit = count - ScrollStitcher.minimumOverlap
+        guard limit >= 1, !columns.isEmpty else { return nil }
+        func profile(_ raster: Raster) -> [Double] {
+            body.map { y in
+                var sum = 0
+                for x in columns {
+                    let i = (y * raster.columnCount + x) * 4
+                    sum +=
+                        Int(raster.bytes[i]) * 77 + Int(raster.bytes[i + 1]) * 150 + Int(raster.bytes[i + 2])
+                        * 29
+                }
+                return Double(sum) / Double(columns.count * 256)
+            }
+        }
+        let left = profile(a)
+        let right = profile(b)
+        var peaks: [(shift: Int, value: Double)] = []
+        for shift in -limit...limit {
+            let lo = max(0, -shift)
+            let hi = min(count, count - shift)
+            let stride = (hi - lo + ScrollStitcher.profileSampleRows - 1) / ScrollStitcher.profileSampleRows
+            var xx = 0.0
+            var yy = 0.0
+            var xy = 0.0
+            var x = 0.0
+            var y = 0.0
+            var n = 0.0
+            for index in Swift.stride(from: lo, to: hi, by: stride) {
+                let u = left[index + shift]
+                let v = right[index]
+                x += u
+                y += v
+                xx += u * u
+                yy += v * v
+                xy += u * v
+                n += 1
+            }
+            let vx = xx - x * x / n
+            let vy = yy - y * y / n
+            guard min(vx, vy) > n else { continue }
+            let correlation = (xy - x * y / n) / (vx * vy).squareRoot()
+            if correlation >= 0.985 { peaks.append((shift, correlation)) }
+        }
+        guard let best = peaks.max(by: { $0.value < $1.value }), best.value >= 0.99 else { return nil }
+        if peaks.contains(where: { abs($0.shift - best.shift) > 4 && $0.value > best.value - 0.002 }) {
+            return nil
+        }
+        return best.shift
     }
 }

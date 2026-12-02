@@ -178,6 +178,15 @@ enum OwnWindowCapture {
         numbers(in: NSApp.windows)
     }
 
+    nonisolated static func isCaptureChrome(
+        windowNumber: CGWindowID,
+        ownerPID: pid_t?,
+        ownPID: pid_t,
+        capturable: Set<Int>
+    ) -> Bool {
+        ownerPID == ownPID && !capturable.contains(Int(windowNumber))
+    }
+
     /// The same rule over an explicit window list, so callers and the self test
     /// can state the policy without depending on what else is on screen.
     static func numbers(in windows: [NSWindow]) -> Set<Int> {
@@ -561,10 +570,7 @@ enum ScreenCapture {
     ///
     /// The caller (the overlay controller) guarantees the rectangle is inside
     /// `screen.frame`; this method intersects defensively anyway.
-    /// - Parameter excludingOwnWindows: omit every window owned by this process
-    ///   from the frame. Scrolling capture keeps a HUD on screen while the
-    ///   timer samples the page, and that HUD must never end up in the long
-    ///   image (the overlay itself is closed before sampling starts).
+    /// - Parameter excludingOwnWindows: omit every window owned by this process.
     /// - Parameter excludingWindowIDs: extra windows to leave out of the frame.
     ///   Scrolling capture passes the auxiliary windows an app keeps pinned in
     ///   front of its page (a translate bubble, a floating toolbar): they do
@@ -577,7 +583,48 @@ enum ScreenCapture {
         excludingOwnWindows: Bool = false,
         excludingWindowIDs: Set<CGWindowID> = []
     ) async throws -> CapturedScreenshot {
-        let content = try await shareableContent()
+        let request = try await prepareArea(
+            globalRect, on: screen, includeCursor: includeCursor,
+            excludingOwnWindows: excludingOwnWindows, excludingWindowIDs: excludingWindowIDs
+        )
+        return try await request.capture()
+    }
+
+    /// A scroll session can sample the same crop without rediscovering every window per frame.
+    struct AreaRequest {
+        let filter: SCContentFilter
+        let configuration: SCStreamConfiguration
+        let crop: CGRect
+        let scale: CGFloat
+
+        @MainActor func capture() async throws -> CapturedScreenshot {
+            let image = try await SCScreenshotManager.captureImage(
+                contentFilter: filter, configuration: configuration
+            )
+            let bounds = CGRect(x: 0, y: 0, width: image.width, height: image.height)
+            if crop != bounds, bounds.contains(crop), let exact = image.cropping(to: crop) {
+                return CapturedScreenshot(image: exact, scale: scale)
+            }
+            return CapturedScreenshot(image: image, scale: scale)
+        }
+    }
+
+    static func prepareArea(
+        _ globalRect: CGRect, on screen: NSScreen, includeCursor: Bool,
+        excludingOwnWindows: Bool, excludingWindowIDs: Set<CGWindowID>,
+        includingOwnWindowNumbers: Set<Int> = [], includeOffscreenWindowsInFilter: Bool = false
+    ) async throws -> AreaRequest {
+        let content = try await shareableContent(onScreenWindowsOnly: !includeOffscreenWindowsInFilter)
+        return try prepareArea(globalRect, on: screen, includeCursor: includeCursor,
+                               excludingOwnWindows: excludingOwnWindows, excludingWindowIDs: excludingWindowIDs,
+                               includingOwnWindowNumbers: includingOwnWindowNumbers, content: content)
+    }
+
+    private static func prepareArea(
+        _ globalRect: CGRect, on screen: NSScreen, includeCursor: Bool,
+        excludingOwnWindows: Bool, excludingWindowIDs: Set<CGWindowID>,
+        includingOwnWindowNumbers: Set<Int>, content: SCShareableContent
+    ) throws -> AreaRequest {
         guard let display = content.displays.first(where: { $0.displayID == screen.displayID }) else {
             throw CaptureError.noDisplay
         }
@@ -641,52 +688,24 @@ enum ScreenCapture {
         configuration.showsCursor = includeCursor
         configuration.captureResolution = .best
 
-        // Two independent reasons to leave a window out:
-        // 1. the caller asked to drop every window owned by this process
-        //    (scrolling capture keeps a HUD up while sampling);
-        // 2. the window is registered in `excludedWindowNumbers` (the camera
-        //    picture-in-picture, which stays visible during the overlay).
-        var excludedWindows: [SCWindow] = []
-        var excludedIDs: Set<CGWindowID> = []
-        if excludingOwnWindows {
-            for window in content.windows
-            where window.owningApplication?.processID == ProcessInfo.processInfo.processIdentifier {
-                excludedWindows.append(window)
-                excludedIDs.insert(window.windowID)
-            }
-        }
-        for window in content.windows
-        where excludedWindowNumbers.contains(window.windowID) && !excludedIDs.contains(window.windowID) {
-            excludedWindows.append(window)
-            excludedIDs.insert(window.windowID)
-        }
-        for window in content.windows
-        where excludingWindowIDs.contains(window.windowID) && !excludedIDs.contains(window.windowID) {
-            excludedWindows.append(window)
-            excludedIDs.insert(window.windowID)
+        let explicitExclusions = excludedWindowNumbers.union(excludingWindowIDs)
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        let excludedWindows = content.windows.filter { window in
+            explicitExclusions.contains(window.windowID) || (excludingOwnWindows && OwnWindowCapture.isCaptureChrome(
+                windowNumber: window.windowID,
+                ownerPID: window.owningApplication?.processID,
+                ownPID: ownPID,
+                capturable: includingOwnWindowNumbers
+            ))
         }
         let filter = SCContentFilter(display: display, excludingWindows: excludedWindows)
-        let captured = try await SCScreenshotManager.captureImage(
-            contentFilter: filter,
-            configuration: configuration
-        )
-
-        // Cut the exact selection out of the 1:1 request. Cropping copies whole
-        // pixels, so the delivered bitmap is the requested pixels — the request
-        // was only grown to whole points so ScreenCaptureKit would not filter it.
         let cropRect = CGRect(
             x: pixelLeft - requestLeft,
             y: pixelTop - requestTop,
             width: CGFloat(pixelWidth),
             height: CGFloat(pixelHeight)
         )
-        if cropRect.minX >= 0, cropRect.minY >= 0,
-           cropRect.maxX <= CGFloat(captured.width),
-           cropRect.maxY <= CGFloat(captured.height),
-           let cropped = captured.cropping(to: cropRect) {
-            return CapturedScreenshot(image: cropped, scale: scale)
-        }
-        return CapturedScreenshot(image: captured, scale: scale)
+        return AreaRequest(filter: filter, configuration: configuration, crop: cropRect, scale: scale)
     }
 
     static func captureFullScreen(
@@ -694,6 +713,36 @@ enum ScreenCapture {
         includeCursor: Bool
     ) async throws -> CapturedScreenshot {
         try await captureArea(screen.frame, on: screen, includeCursor: includeCursor)
+    }
+
+    /// Freeze all attached displays before raising the overlay. A shared window inventory
+    /// avoids re-enumerating apps on each screen; the independent captures run concurrently.
+    static func captureDisplays(_ screens: [NSScreen], includeCursor: Bool) async -> [CGDirectDisplayID: CapturedScreenshot] {
+        let content: SCShareableContent
+        do {
+            content = try await shareableContent()
+        } catch {
+            DebugLog.log("overlay: display enumeration failed: \(error.localizedDescription)")
+            return [:]
+        }
+        let pending = screens.map { screen in
+            Task { @MainActor () -> (CGDirectDisplayID, CapturedScreenshot)? in
+                do {
+                    let request = try prepareArea(screen.frame, on: screen, includeCursor: includeCursor,
+                                                  excludingOwnWindows: false, excludingWindowIDs: [],
+                                                  includingOwnWindowNumbers: [], content: content)
+                    return (screen.displayID, try await request.capture())
+                } catch {
+                    DebugLog.log("overlay: snapshot failed on \(screen.localizedName): \(error.localizedDescription)")
+                    return nil
+                }
+            }
+        }
+        var result: [CGDirectDisplayID: CapturedScreenshot] = [:]
+        for capture in pending {
+            if let (display, shot) = await capture.value { result[display] = shot }
+        }
+        return result
     }
 
     // MARK: - Window
@@ -911,15 +960,14 @@ enum ScreenCapture {
 
     // MARK: - Shared plumbing
 
-    private static func shareableContent() async throws -> SCShareableContent {
-        guard CGPreflightScreenCaptureAccess() else {
-            CGRequestScreenCaptureAccess()
+    private static func shareableContent(onScreenWindowsOnly: Bool = true) async throws -> SCShareableContent {
+        guard hasScreenRecordingPermission || requestScreenRecordingPermission() else {
             throw CaptureError.screenRecordingDenied
         }
         do {
             return try await SCShareableContent.excludingDesktopWindows(
                 false,
-                onScreenWindowsOnly: true
+                onScreenWindowsOnly: onScreenWindowsOnly
             )
         } catch {
             throw CaptureError.shareableContentUnavailable(error.localizedDescription)

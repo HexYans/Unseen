@@ -28,12 +28,11 @@ struct RecognizedItem: Equatable, Sendable {
 /// almost always want the URL, not the surrounding caption.
 /// Runtime knobs for OCR, fed by 设置 → OCR.
 ///
-/// `nonisolated(unsafe)` is the same single-threaded UI contract as
-/// `AnnotationDefaults`: settings writes on the main actor, Vision reads while
-/// a capture is running.
+/// The UI snapshots these preferences before dispatching Vision work.
+@MainActor
 enum TextRecognitionRuntime {
-    nonisolated(unsafe) static var languages = TextRecognition.recognitionLanguages
-    nonisolated(unsafe) static var detectsBarcodes = true
+    static var languages = TextRecognition.recognitionLanguages
+    static var detectsBarcodes = true
 }
 
 enum TextRecognition {
@@ -75,6 +74,7 @@ enum TextRecognition {
     ]
 
     /// Recognise text and barcodes in one image. Barcodes come first.
+    @MainActor
     static func recognize(in image: NSImage) -> [RecognizedItem] {
         var proposedRect = NSRect(origin: .zero, size: image.size)
         guard let cgImage = image.cgImage(
@@ -89,17 +89,23 @@ enum TextRecognition {
 
     /// Pixel-level entry point. Useful for callers that already hold a
     /// `CGImage` (the capture path) and for the self test.
+    @MainActor
     static func recognize(in cgImage: CGImage) -> [RecognizedItem] {
+        recognize(in: cgImage, languages: TextRecognitionRuntime.languages, detectsBarcodes: TextRecognitionRuntime.detectsBarcodes)
+    }
+
+    static func recognize(in cgImage: CGImage, languages: [String], detectsBarcodes: Bool) -> [RecognizedItem] {
+        guard !Task.isCancelled else { return [] }
         guard cgImage.width > 0, cgImage.height > 0 else { return [] }
 
         let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
         var items: [RecognizedItem] = []
 
         // Barcodes first — both the request order here and the final array.
-        if let barcodes = recognizeBarcodes(with: handler) {
+        if detectsBarcodes, let barcodes = recognizeBarcodes(with: handler) {
             items.append(contentsOf: barcodes)
         }
-        if let texts = recognizeText(with: handler) {
+        if !Task.isCancelled, let texts = recognizeText(with: handler, languages: languages) {
             items.append(contentsOf: texts)
         }
         return items
@@ -110,7 +116,6 @@ enum TextRecognition {
     private static func recognizeBarcodes(
         with handler: VNImageRequestHandler
     ) -> [RecognizedItem]? {
-        guard TextRecognitionRuntime.detectsBarcodes else { return [] }
         let request = VNDetectBarcodesRequest()
         request.symbologies = barcodeSymbologies
 
@@ -134,18 +139,19 @@ enum TextRecognition {
     }
 
     private static func recognizeText(
-        with handler: VNImageRequestHandler
+        with handler: VNImageRequestHandler, languages: [String]
     ) -> [RecognizedItem]? {
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = .accurate
         request.usesLanguageCorrection = true
-        request.recognitionLanguages = TextRecognitionRuntime.languages
+        request.recognitionLanguages = languages
 
         do {
             try handler.perform([request])
         } catch {
             // A language pack can be unavailable on a stripped-down system.
             // Fall back to English rather than losing text recognition.
+            guard !Task.isCancelled, languages != ["en-US"] else { return [] }
             request.recognitionLanguages = ["en-US"]
             do {
                 try handler.perform([request])

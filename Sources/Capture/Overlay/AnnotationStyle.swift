@@ -139,7 +139,7 @@ struct AnnotationStyle: Equatable {
             color: color,
             lineWidth: lineWidth,
             fontSize: AnnotationDefaults.fontSize,
-            opacity: 1
+            opacity: tool == .highlighter ? 0.35 : 1
         )
     }
 
@@ -174,8 +174,10 @@ struct AnnotationStyle: Equatable {
 /// The style-aware bits of `AnnotationTool` used by the panel. Kept here so the
 /// model does not need a direct dependency on the overlay view.
 extension AnnotationTool {
+    var supportsStyle: Bool { self != .move && self != .sticker && self != .mosaic }
+
     var supportsLineWidth: Bool {
-        isDrawingTool
+        AnnotationDefaults.lineWidthOverrideTools.contains(self)
     }
 
     var supportsFontSize: Bool {

@@ -118,12 +118,15 @@ enum HotKeyAction: UInt32, CaseIterable {
     case cameraOverlay = 17
     case openSettings = 18
     /// Not a user binding. Bare Escape, registered only while a scrolling
-    /// capture has handed the keyboard to the page (see `setScrollEscape`).
+    /// capture has handed the keyboard to the page (see `registerScrollCommands`).
     case scrollEscape = 19
     /// Not a user binding. Return, registered only while a scrolling capture
     /// has handed the keyboard to the page, so the finished long image can be
     /// confirmed without reaching for the viewfinder's 完成 button.
     case scrollReturn = 20
+    case scrollSave = 21
+    case scrollOCR = 22
+    case scrollEnter = 23
 }
 
 /// Every row that owns a configurable shortcut, in the order the
@@ -475,81 +478,29 @@ final class GlobalHotKeyCenter {
     ///
     /// Returns `false` when the key cannot be registered; ⌥Z still stops the
     /// session, so the capture is never trapped.
-    /// Return during a click-through scroll session. Same transport and the same
-    /// reasoning as `setScrollEscape`: while the page owns the keyboard the
-    /// overlay never sees `keyDown`, so Return has to arrive as a Carbon hot key.
-    @discardableResult
-    func setScrollReturn(handler: @escaping () -> Void) -> Bool {
-        unregister(.scrollReturn)
+    /// Register the same unmodified keys as the in-app editor while the page
+    /// owns keyboard focus. End the lease as soon as a panel takes focus.
+    func registerScrollCommands(_ handler: @escaping (UInt16) -> Void) -> Set<HotKeyAction> {
         installEventHandlerIfNeeded()
-
-        var reference: EventHotKeyRef?
-        let status = RegisterEventHotKey(
-            UInt32(kVK_Return),
-            0,
-            EventHotKeyID(
-                signature: HotKeyIdentity.signature,
-                id: HotKeyAction.scrollReturn.rawValue
-            ),
-            GetApplicationEventTarget(),
-            0,
-            &reference
-        )
-
-        guard status == noErr, let reference else {
-            lastErrors[.scrollReturn] = "无法注册 Return（错误码 \(status)），请点预览上的完成。"
-            handlers[.scrollReturn] = nil
-            DebugLog.log("scroll: return hotkey registration failed (\(status))")
-            return false
+        let bindings: [(HotKeyAction, Int)] = [
+            (.scrollEscape, kVK_Escape), (.scrollReturn, kVK_Return),
+            (.scrollEnter, kVK_ANSI_KeypadEnter), (.scrollSave, kVK_Space), (.scrollOCR, kVK_ANSI_O)
+        ]
+        var registered = Set<HotKeyAction>()
+        for (action, key) in bindings {
+            unregister(action)
+            let id = EventHotKeyID(signature: HotKeyIdentity.signature, id: action.rawValue)
+            var reference: EventHotKeyRef?
+            let status = RegisterEventHotKey(UInt32(key), 0, id, GetApplicationEventTarget(), 0, &reference)
+            guard status == noErr, let reference else {
+                DebugLog.log("scroll: unable to register key \(key): \(status)")
+                continue
+            }
+            references[action] = reference
+            handlers[action] = { handler(UInt16(key)) }
+            registered.insert(action)
         }
-
-        references[.scrollReturn] = reference
-        handlers[.scrollReturn] = handler
-        DebugLog.log("scroll: return hotkey installed")
-        return true
-    }
-
-    func clearScrollReturn() {
-        unregister(.scrollReturn)
-    }
-
-    @discardableResult
-    func setScrollEscape(handler: @escaping () -> Void) -> Bool {
-        unregister(.scrollEscape)
-        installEventHandlerIfNeeded()
-
-        var reference: EventHotKeyRef?
-        let status = RegisterEventHotKey(
-            UInt32(kVK_Escape),
-            0,
-            EventHotKeyID(
-                signature: HotKeyIdentity.signature,
-                id: HotKeyAction.scrollEscape.rawValue
-            ),
-            GetApplicationEventTarget(),
-            0,
-            &reference
-        )
-
-        guard status == noErr, let reference else {
-            lastErrors[.scrollEscape] = "无法注册 Esc（错误码 \(status)），滚动截图仍可用 ⌥Z 结束。"
-            handlers[.scrollEscape] = nil
-            DebugLog.log("scroll: escape hotkey registration failed (\(status))")
-            return false
-        }
-
-        references[.scrollEscape] = reference
-        handlers[.scrollEscape] = handler
-        lastErrors[.scrollEscape] = nil
-        DebugLog.log("registered scroll escape hotkey (bare Esc)")
-        return true
-    }
-
-    /// Give Escape back to the system. Called on every scroll exit.
-    func clearScrollEscape() {
-        guard references[.scrollEscape] != nil || handlers[.scrollEscape] != nil else { return }
-        unregister(.scrollEscape)
-        DebugLog.log("unregistered scroll escape hotkey")
+        return registered
     }
 
     fileprivate func fire(_ action: HotKeyAction) {

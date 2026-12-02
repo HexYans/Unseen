@@ -43,10 +43,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     /// Multi-window mode: one click toggled a window in/out of the set.
     /// `position` is the view-local frame; the controller converts it.
     var onWindowToggled: ((CGWindowID, CGRect, Bool) -> Void)?
-    /// Multi-window mode: a click on empty desktop cleared the selection.
-    var onWindowSelectionCleared: (() -> Void)?
-    /// Multi-window mode: Return pressed. The view reports the local frames it
-    /// currently has selected; the controller owns the cross-screen set.
+    /// Multi-window mode: Return pressed with the global frames in click order.
     var onWindowsConfirmed: (([(CGWindowID, CGRect)]) -> Void)?
     /// Window picking: the user clicked the highlighted window. The rectangle
     /// is that window's local frame (the controller converts it for delivery).
@@ -54,7 +51,10 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     /// Scroll entry: a finished new selection is reported here instead of
     /// `.ocr` auto-confirm.
     var onSelectionDrawn: ((CGRect, [Annotation]) -> Void)?
-    /// Scrolling capture: the footer's Auto Scroll control was pressed.
+    var onStartScroll: ((CGRect) -> Void)? {
+        didSet { layoutSelection() }
+    }
+    /// Toggle the centered automatic wheel control.
     var onScrollToggleAuto: (() -> Void)?
     /// Scrolling capture: 停止, Return, or the second press of the shortcut.
     var onScrollStop: (() -> Void)?
@@ -65,8 +65,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     /// Scrolling capture: the finished result was thrown away (Esc, or the
     /// shortcut). Nothing is delivered and the overlay goes.
     var onScrollClose: (() -> Void)?
-    /// Scrolling capture: the finished card's 继续 (or a wheel over the finished
-    /// overlay). The session restarts on the same stitch.
+    /// Continue the current document when its wheel control or viewport is scrolled.
     var onScrollResume: (() -> Void)?
     /// Scrolling capture: a capture-toolbar action was pressed. The coordinator
     /// finishes the session and delivers the long image with that action.
@@ -76,8 +75,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     /// Scrolling capture: the user moved or resized the box. The session must
     /// sample the new rectangle (and restart its stitch).
     var onScrollRegionCommitted: ((CGRect) -> Void)?
-    /// The viewfinder's well + spill, in points, so the session can compose its
-    /// preview band at the exact size the pod draws.
+    /// Available size of the document thumbnail, in points.
     var onScrollPreviewSizeChanged: ((CGSize) -> Void)?
     /// Scrolling capture: forward the wheel to the page under the overlay.
     var onScrollWheel: ((NSEvent) -> Void)?
@@ -121,17 +119,13 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     /// Last pointer position in view coordinates. The loupe follows it, and
     /// the freeze/unfreeze paths reuse it so the loupe cannot be left behind.
     private var lastPointerPoint: CGPoint?
-    /// Scrolling entry: the region overlay stays open for the whole session and
-    /// grows the fixed viewfinder, instead of closing on selection and showing
-    /// a separate preview panel.
-    private let scrollMode: Bool
-    /// 设置 → 滚图 → 显示进度卡片. When off the session still runs; only the
-    /// viewfinder is hidden.
+    /// Keep the selected region and compact toolbar available throughout capture.
+    private var scrollMode: Bool
+    /// 设置 → 滚图 → 显示长图预览.
     private let scrollPreviewEnabled: Bool
-    /// The live viewfinder is hosted by its own window (`ScrollPreviewPanel`)
-    /// so it stays clickable while the overlay is mouse-transparent for the
-    /// page's wheel events. Offscreen renders keep it as a subview.
-    private let scrollPreviewExternal: Bool
+    /// Live controls have an independent hit target while the overlay passes
+    /// wheels to the page. The document preview is always a subview.
+    private let externalScrollControls: Bool
     /// Region recording: the overlay behaves exactly like a region capture
     /// (drag, arrow nudge, window pick, size chip) but its delivery action is
     /// 开始录制 instead of 拷贝, and nothing starts until the user presses
@@ -180,8 +174,16 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     /// The fixed viewfinder pod. Its frame is a pure function of the selection;
     /// the picture inside is what moves.
     private let scrollPod = ScrollPreviewPod()
+    private let scrollWheelButton = ScrollWheelButton()
     private(set) var isScrollActive = false
     private(set) var scrollPhase: ScrollPreviewPod.Phase = .empty
+    private var reviewImage: CGImage?
+    private var reviewTopRow = 0
+    private var reviewViewportRows = 0
+    private var reviewPageOffset: CGFloat {
+        reviewViewportRows > 0 ? CGFloat(reviewTopRow) / CGFloat(reviewViewportRows) : 0
+    }
+    private var isEditingLongImage: Bool { isScrollActive && scrollPhase == .finished }
     private var lastNotifiedScrollRect: CGRect?
     private var scrollRegionCommitTask: Task<Void, Never>?
     private var lastScrollBandSize: CGSize = .zero
@@ -219,14 +221,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
 
     // MARK: - Window hit testing
 
-    private struct CandidateWindow {
-        let id: CGWindowID
-        let frame: CGRect
-        let owner: String
-        let title: String
-    }
-
-    private var candidateWindows: [CandidateWindow] = []
+    private var candidateWindows: [WindowCandidate] = []
     private var hoveredWindowID: CGWindowID?
     /// Window-pick candidates in this view's coordinates, front-most first.
     private var windowPickCandidates: [WindowCandidate] = []
@@ -292,8 +287,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     /// outside an existing box starts a new box, but it must not also be read
     /// as "capture the window under the pointer".
     private var pressHadSelection = false
-    /// Multi-window selection set, by window id.
-    private var selectedWindowIDs: Set<CGWindowID> = []
+    var windowSelection = MultiWindowSelection()
     private var lastWindowRefresh: TimeInterval = 0
     private var trackingArea: NSTrackingArea?
 
@@ -355,7 +349,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         showLoupe: Bool = true,
         scrollMode: Bool = false,
         scrollPreviewEnabled: Bool = true,
-        scrollPreviewExternal: Bool = false,
+        externalScrollControls: Bool = false,
         recordingMode: Bool = false,
         settings: AppSettings? = nil
     ) {
@@ -369,7 +363,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         self.showLoupe = showLoupe
         self.scrollMode = scrollMode
         self.scrollPreviewEnabled = scrollPreviewEnabled
-        self.scrollPreviewExternal = scrollPreviewExternal
+        self.externalScrollControls = externalScrollControls
         self.recordingMode = recordingMode
         self.toolbar = CaptureToolbarView(offscreen: rendersOffscreen)
         super.init(frame: frame)
@@ -378,6 +372,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         // tools and no copy-save-OCR-pin. Set before the first layout so the
         // plate is never measured at the screenshot width.
         toolbar.isRecordingMode = recordingMode
+        toolbar.setToolShortcuts(settings: settings)
 
         wantsLayer = true
 
@@ -411,21 +406,23 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         windowHighlight.isHidden = true
         addSubview(windowHighlight)
 
-        // The pod sits above the veil and the selection border but below the
-        // toolbar. Its frame includes the strip above the card, so clicks in
-        // either area are swallowed instead of starting a new box.
+        // Offscreen rendering uses the same thumbnail and wheel switch as the
+        // live session's independent windows.
         scrollPod.isHidden = true
         addSubview(scrollPod)
-        scrollPod.onToggleAutoScroll = { [weak self] in self?.onScrollToggleAuto?() }
-        scrollPod.onStop = { [weak self] in self?.onScrollStop?() }
-        scrollPod.onConfirm = { [weak self] in self?.onScrollConfirm?() }
-        scrollPod.onResume = { [weak self] in self?.onScrollResume?() }
+        scrollWheelButton.isHidden = true
+        addSubview(scrollWheelButton)
+        scrollWheelButton.onPress = { [weak self] in
+            guard let self else { return }
+            if self.scrollPhase == .finished { self.onScrollResume?() }
+            self.onScrollToggleAuto?()
+        }
+        scrollPod.onNavigateDocument = { [weak self] fraction in self?.navigateScrollDocument(to: fraction) }
         // The card can shrink once the page is longer than the selection, and
         // the session composes its band at exactly the size the card draws.
         scrollPod.onDrawnSizeChange = { [weak self] size in
-            self?.adoptScrollBandSize(
-                ScrollPreviewPod.bandSize(forCardSize: size)
-            )
+            guard let self else { return }
+            self.adoptScrollBandSize(ScrollPreviewPod.bandSize(forCardSize: size, backingScale: self.window?.backingScaleFactor ?? 1))
         }
 
         loupe.frame = bounds
@@ -487,8 +484,16 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         toolbar.onUserMoved = { [weak self] in
             self?.layoutSelection()
         }
-        toolbar.onAuxRowVisibilityChanged = { [weak self] in
-            self?.layoutSelection()
+        let radius: CGFloat = settings?.captureCornerRadiusEnabled == true ? (settings?.exportCornerRadius ?? 0) : 0
+        indicator.cornerRadiusValue = radius
+        selectionBorder.cornerRadius = radius
+        dimming.holeCornerRadius = radius
+        indicator.onCornerRadiusChanged = { [weak self] radius in
+            guard let self else { return }
+            self.selectionBorder.cornerRadius = radius
+            self.dimming.holeCornerRadius = radius
+            self.settings?.captureCornerRadiusEnabled = radius > 0
+            self.settings?.captureCornerRadius = radius
         }
         toolbar.setCrosshairOn(showCrosshair)
         toolbar.setShadowLevel(Self.shadowLevel(for: settings))
@@ -522,6 +527,26 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     override var isOpaque: Bool { false }
     override var acceptsFirstResponder: Bool { true }
 
+    override func draw(_ dirtyRect: NSRect) {
+        guard let context = NSGraphicsContext.current?.cgContext else { return }
+        if isScrollActive {
+            if let viewport = annotationCanvas.selectionImage, let rect = committedRect {
+                context.draw(viewport, in: rect)
+            }
+        } else if !scrollMode, !recordingMode, !windowConfirmationOnly, mode == .region {
+            if let recovered = annotationCanvas.recoveredRegion, recovered.rect == committedRect {
+                context.draw(recovered.image, in: recovered.rect)
+            } else if let image = annotationCanvas.mosaicBaseImage {
+                context.draw(image, in: bounds)
+            }
+        }
+    }
+
+    func retainRegionPixels(_ image: CGImage, in rect: CGRect) {
+        annotationCanvas.recoveredRegion = (rect, image)
+        needsDisplay = true
+    }
+
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     // MARK: - Layout
@@ -540,6 +565,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     /// every drag tick so the toolbar visibly follows the selection; nothing
     /// is frozen at mouse-up.
     private func layoutSelection() {
+        if annotationCanvas.recoveredRegion != nil { needsDisplay = true }
         let rect = selectionBorder.selectionRect
         // No box, no freeze — unless a window is armed: an armed window *is* a
         // settled selection, it just lives in `armedWindowPick` instead of the
@@ -569,6 +595,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
 
         if !isScrollActive {
             scrollPod.isHidden = true
+            scrollWheelButton.isHidden = true
         }
 
         // A live recording keeps the selector's chrome and drops only the
@@ -592,7 +619,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
 
         // Shift-selected windows: the set owns the highlight and no rectangle
         // exists yet. Enter composites, Esc clears the set first.
-        if !selectedWindowIDs.isEmpty {
+        if !windowSelection.windows.isEmpty {
             dimming.selectionRect = .zero
             annotationCanvas.selectionRect = .zero
             toolbar.isHidden = true
@@ -663,7 +690,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
                     "单击选中 \(Int(size.width))×\(Int(size.height)) · 回车录制"
             } else {
                 windowHighlight.hint =
-                    "单击选中 \(Int(size.width))×\(Int(size.height)) · 再单击截取"
+                    "单击框选 \(Int(size.width))×\(Int(size.height))"
             }
             windowHighlight.hintAnchor = hoverPoint
             return
@@ -713,26 +740,9 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
             self.toolbarIsRevealed = true
             self.toolbar.alphaValue = 0
             self.toolbar.isHidden = false
-            // The chip travels with the toolbar: it was hidden while the plate
-            // waited out iShot's 0.5 s, so it becomes visible with it.
-            let chipRidesWithToolbar = self.toolbar.isAuxRowVisible
-            if chipRidesWithToolbar {
-                self.indicator.isHidden = false
-                self.indicator.alphaValue = 0
-                let chip = self.toolbar.sizeChipFrame
-                self.indicator.frame = chip.offsetBy(
-                    dx: self.toolbar.frame.minX,
-                    dy: self.toolbar.frame.minY
-                )
-            }
             NSAnimationContext.beginGrouping()
-            NSAnimationContext.current.duration = 0.15
+            NSAnimationContext.current.duration = 0.12
             self.toolbar.animator().alphaValue = 1
-            if chipRidesWithToolbar {
-                // The plate is one surface: the chip fades in with it instead
-                // of popping in fully opaque over a half-transparent toolbar.
-                self.indicator.animator().alphaValue = 1
-            }
             NSAnimationContext.endGrouping()
         }
     }
@@ -744,13 +754,8 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
 
     // MARK: - The committed rectangle
 
-    /// The one rectangle every commit path acts on.
-    ///
-    /// A drawn selection wins; otherwise an armed window stands in for one.
-    /// This is the deliberate product deviation from iShot documented in
-    /// `Docs/iShot-capability-map.md` §15: iShot turns a picked window into a
-    /// crop rectangle before any toolbar exists, while this overlay keeps the
-    /// window pick as a sub-state but gives it the same committed-rect angle.
+    /// Screenshot edits use a single adjustable crop. Recording can also use
+    /// the window it is tracking as its source rectangle.
     var committedRect: CGRect? {
         let selection = selectionBorder.selectionRect
         if selectionBorder.hasSelection, selection.width >= 1, selection.height >= 1 {
@@ -769,6 +774,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     /// would hide the toolbar behind the user's next move. A dragged box keeps
     /// iShot's delayed reveal.
     private func layoutCommittedChrome(for rect: CGRect, revealImmediately: Bool) {
+        toolbar.canStartScroll = onStartScroll != nil && selectionBorder.hasSelection && !isScrollActive
         if toolbarSuppressed {
             cancelToolbarReveal()
             toolbar.isHidden = true
@@ -781,44 +787,14 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
             scheduleToolbarReveal()
         }
 
-        // The size chip has exactly one home at a time:
-        //
-        // * auxiliary group visible — it is the plate's chip. The toolbar
-        //   reserves the slot from the chip's own `preferredSize` (so the
-        //   two-field editor still grows), and the chip rides with the
-        //   toolbar. Hiding the toolbar (Ctrl or the 0.5 s delay) hides the
-        //   chip with it, because they are one surface.
-        // * auxiliary group hidden — the historical floating chip returns
-        //   unchanged, dodging the toolbar exactly as before.
-        indicator.chipStyle = toolbar.isAuxRowVisible ? .toolbar : .floating
-        // The text must land before the slot is measured: the toolbar reserves
-        // exactly the chip's `preferredSize`, which is derived from the text
-        // (and from the two-field editor while editing).
-        indicator.text = SizeIndicatorView.text(for: rect.size)
-        if toolbar.isAuxRowVisible {
-            toolbar.auxSizeChipSize = indicator.preferredSize
-        }
-
+        toolbar.isScrollingCapture = isScrollActive
         toolbar.frame = toolbar.placement(for: rect, screenBounds: bounds)
         toolbar.layoutSubtreeIfNeeded()
 
-        if toolbar.isAuxRowVisible {
-            indicator.isHidden = toolbar.isHidden
-            let chip = toolbar.sizeChipFrame
-            indicator.frame = chip.offsetBy(
-                dx: toolbar.frame.minX,
-                dy: toolbar.frame.minY
-            )
-        } else {
-            indicator.isHidden = false
-            indicator.frame = indicator.placement(
-                for: rect,
-                screenBounds: bounds,
-                avoiding: toolbar.frame
-            )
-        }
-        // The plate may just have appeared (the 0.5 s reveal) or moved under a
-        // stationary pointer; the loupe has to step aside either way.
+        indicator.text = SizeIndicatorView.text(for: rect.size)
+        indicator.alphaValue = 1
+        indicator.isHidden = toolbarSuppressed
+        indicator.frame = indicator.placement(for: rect, screenBounds: bounds, avoiding: toolbar.frame)
         updateLoupe(at: lastPointerPoint)
     }
 
@@ -858,7 +834,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         armedWindowPick = nil
         hoveredPick = nil
         hoverPoint = nil
-        selectedWindowIDs.removeAll()
+        windowSelection.clear()
         lockedAspect = nil
 
         annotationCanvas.isHidden = true
@@ -922,6 +898,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         windowHighlight.hintAnchor = nil
         windowHighlight.isHidden = true
         scrollPod.isHidden = true
+        scrollWheelButton.isHidden = true
         annotationCanvas.isHidden = true
         annotationCanvas.selectionRect = rect
         crosshair.isHidden = !crosshairWanted
@@ -929,7 +906,6 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         // Exactly what `layoutCommittedChrome` draws for a screenshot box.
         dimming.selectionRect = rect
         indicator.isHidden = false
-        indicator.chipStyle = .floating
         indicator.text = SizeIndicatorView.text(for: rect.size)
         toolbar.frame = toolbar.placement(for: rect, screenBounds: bounds)
         recordingControlFrame = toolbar.frame
@@ -978,6 +954,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         crosshair.isHidden = true
         if !isScrollActive {
             isScrollActive = true
+            needsDisplay = true
             scrollPhase = .empty
             scrollPod.reset()
             scrollPod.isHidden = !scrollPreviewEnabled
@@ -1002,18 +979,24 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     /// keyboard). One implementation means both transports end in exactly the
     /// same coordinator cleanup as region / window / full-screen captures.
     ///
-    /// * Return stops a running session; on a finished result it confirms.
+    /// * Return copies, Space saves and O recognises text, including during sampling.
     /// * Esc cancels while running; on a finished result it discards — nothing
     ///   has been copied or written yet at that point.
     @discardableResult
     func handleScrollKey(_ keyCode: UInt16) -> Bool {
-        guard isScrollActive, [53, 36, 76].contains(keyCode) else { return false }
-        if keyCode == 53 {
-            handleScrollEscape()
-        } else if scrollPhase == .finished {
-            onScrollConfirm?()
-        } else {
-            onScrollStop?()
+        guard isScrollActive else { return false }
+        if let field = textInputField {
+            guard [53, 36, 76].contains(keyCode),
+                  (field.currentEditor() as? NSTextView)?.hasMarkedText() != true else { return false }
+            if keyCode == 53 { cancelTextInput() } else { commitTextInput() }
+            return true
+        }
+        switch keyCode {
+        case 53: handleScrollEscape()
+        case 36, 76: onScrollConfirm?()
+        case 49: onScrollAction?(.save)
+        case 31: onScrollAction?(.ocr)
+        default: return false
         }
         return true
     }
@@ -1040,10 +1023,24 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         autoScrolling: Bool
     ) {
         guard isScrollActive else { return }
+        if scrollPhase == .finished, phase != .finished {
+            reviewImage = nil
+            annotationCanvas.scrollDocument = nil
+            reviewTopRow = 0
+            reviewViewportRows = 0
+            annotationCanvas.selectionImage = nil
+            annotationsChanged()
+            selectionBorder.style = .selection
+            toolbar.setSizeControlsEnabled(true)
+            needsDisplay = true
+        }
         scrollPhase = phase
-        scrollPod.update(preview: preview, phase: phase, autoScrolling: autoScrolling)
+        if scrollWheelButton.isDriving != autoScrolling { scrollWheelButton.isDriving = autoScrolling }
+        if scrollPreviewEnabled {
+            scrollPod.update(preview: preview, phase: phase, autoScrolling: autoScrolling)
+        }
         updateScrollProgress(preview)
-        if scrollPod.isHidden, scrollPreviewEnabled, !scrollPreviewExternal {
+        if scrollPod.isHidden, scrollPreviewEnabled {
             scrollPod.isHidden = false
             layoutSelection()
         }
@@ -1055,42 +1052,64 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     func updateScrollProgress(_ preview: ScrollPreviewFrame?) {
         guard isScrollActive, scrollMode else { return }
         let region = selectionBorder.selectionRect
-        guard let preview, preview.image.width > 0, region.height >= 1 else {
+        guard let preview, preview.documentSize.width > 0, region.height >= 1 else {
             scrollProgressRatio = 0
             return
         }
-        // `contentHeight` is the whole stitch at the *band's* width. One point
-        // of the band is `preview.image.width` pixels of the page, so the same
-        // length expressed at the selection's width is this ratio.
-        let stitchedPoints = preview.contentHeight
-            * (region.width / CGFloat(preview.image.width))
+        let stitchedPoints = preview.documentSize.height * region.width / preview.documentSize.width
         scrollProgressRatio = stitchedPoints / region.height
     }
 
-    /// Show the finished long image in the viewfinder. The full image is
-    /// composed once by the session; the pod still receives only the band it
-    /// draws, so 完成 does not depend on the picture's length.
-    ///
-    /// `resumable` is what the session says about continuing: a finished
-    /// session that stopped on its own or on 停止 can append more rows, so the
-    /// footer offers 继续 next to 完成. A session that ran out of frames or
-    /// height cannot, and offering the button would be a lie.
+    /// Open the finished document at original resolution and let the wheel
+    /// control resume sampling if the session still has capacity.
     func presentScrollResult(_ image: CGImage?, resumable: Bool = false) {
         guard isScrollActive else { return }
         scrollPhase = .finished
+        selectionBorder.style = .locked
+        toolbar.setSizeControlsEnabled(false)
         scrollPod.isResumable = resumable
+        scrollWheelButton.isDriving = false
+        scrollWheelButton.isHidden = externalScrollControls || !resumable
         guard let image else {
             scrollPod.update(preview: nil, phase: .finished, autoScrolling: false)
             return
         }
-        let size = ScrollPreviewPod.bandSize(forCardSize: scrollPod.bandCardSize)
+        if let rect = committedRect, rect.width > 0 {
+            if reviewImage !== image { annotationCanvas.selectionImage = nil }
+            reviewImage = image
+            reviewViewportRows = min(image.height, max(1, Int((CGFloat(image.width) * rect.height / rect.width).rounded())))
+            showScrollDocument(from: reviewTopRow)
+        }
+        guard scrollPreviewEnabled else { return }
+        let size = scrollBandSize
         let band = ScrollPreviewFrame.make(from: image, size: size)
         scrollPod.update(preview: band, phase: .finished, autoScrolling: false)
     }
 
+    /// Centre the original-resolution editing viewport on the clicked thumbnail row.
+    func navigateScrollDocument(to fraction: CGFloat) {
+        guard let image = reviewImage, fraction.isFinite else { return }
+        let row = CGFloat(image.height) * min(max(fraction, 0), 1)
+        showScrollDocument(from: Int(row.rounded()) - reviewViewportRows / 2)
+    }
+
+    private func showScrollDocument(from top: Int) {
+        guard let image = reviewImage, reviewViewportRows > 0, !isPainting else { return }
+        if textInputField != nil { commitTextInput() }
+        dismissStickerPicker()
+        let row = min(max(0, top), image.height - reviewViewportRows)
+        guard row != reviewTopRow || annotationCanvas.selectionImage == nil else { return }
+        guard let viewport = image.cropping(to: CGRect(x: 0, y: row, width: image.width, height: reviewViewportRows)) else { return }
+        reviewTopRow = row
+        annotationCanvas.scrollDocument = (image, row..<(row + reviewViewportRows))
+        annotationCanvas.selectionImage = viewport
+        annotationsChanged()
+        needsDisplay = true
+    }
+
     /// The viewfinder band size, in points, for the size the band is composed at.
     var scrollBandSize: CGSize {
-        ScrollPreviewPod.bandSize(forCardSize: scrollPod.bandCardSize)
+        ScrollPreviewPod.bandSize(forCardSize: scrollPod.bandCardSize, backingScale: window?.backingScaleFactor ?? 1)
     }
 
     // MARK: - Scrolling: keeping the toolbar clickable
@@ -1152,30 +1171,26 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     /// The viewfinder is a pure function of the selection: same box, same
     /// frame, no matter how long the stitched image becomes.
     private func layoutScrollPod(for rect: CGRect) {
+        let placement = ScrollPreviewPlacement.make(region: rect, screen: bounds)
+        scrollWheelButton.frame = placement.control
+        scrollWheelButton.isHidden = externalScrollControls || !isScrollActive || rect.isEmpty
+            || (scrollPhase == .finished && !scrollPod.isResumable)
         guard isScrollActive, scrollPreviewEnabled,
               rect.width >= 2, rect.height >= 2 else {
             scrollPod.isHidden = true
             return
         }
-        let placement = ScrollPreviewPlacement.make(region: rect, screen: bounds)
-        // The frame is the card's *box* (the selection's height); the card drawn
-        // inside starts short, grows to that height, and then scales down inside
-        // the same box so the frame never has to move.
+        // The preview grows up from the selection's bottom edge until the
+        // document needs to shrink to fit its lane.
         scrollPod.configure(
             cardSize: placement.cardSize,
-            innerEdgeOnRight: placement.onLeft
+            innerEdgeOnRight: placement.alignsToRightEdge
         )
-        // The external panel uses the same placement; the in-view copy is only
-        // drawn for offscreen renders (the panel would otherwise be a second,
-        // translucent copy showing through).
-        scrollPod.isHidden = scrollPreviewExternal
+        scrollPod.isHidden = false
         if scrollPod.frame != placement.frame {
             scrollPod.frame = placement.frame
         }
-        scrollPod.needsDisplay = true
-        adoptScrollBandSize(
-            ScrollPreviewPod.bandSize(forCardSize: scrollPod.bandCardSize)
-        )
+        adoptScrollBandSize(scrollBandSize)
     }
 
     /// A handle drag, a keyboard nudge or the size chip changed the box. Wait
@@ -1236,7 +1251,10 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     /// region. A live scrolling capture is the opposite situation — the user is
     /// reading the page and dragging the wheel — so the cross is dropped for the
     /// whole session, including after the selection is confirmed.
-    private var crosshairWanted: Bool { showCrosshair && !isScrollActive }
+    private var crosshairWanted: Bool {
+        showCrosshair && !isScrollActive && (recordingMode || !selectionBorder.hasSelection
+            || selectionBorder.isCreatingSelection || selectionBorder.activeHandle != nil)
+    }
 
     private func freezeCrosshair(for rect: CGRect, releasedAt point: CGPoint) {
         guard showCrosshair, !windowConfirmationOnly,
@@ -1286,7 +1304,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
               !isRecordingLive,
               !crosshair.isFrozen,
               armedWindowPick == nil,
-              selectedWindowIDs.isEmpty,
+              windowSelection.windows.isEmpty,
               let point,
               bounds.contains(point),
               loupe.magnifiedImage != nil,
@@ -1403,9 +1421,9 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
 
         // A plain click while a Shift-set exists clears it and then behaves
         // normally (the click can still capture the window under the pointer).
-        if mode == .region, windowPickEnabled, !selectedWindowIDs.isEmpty,
+        if mode == .region, windowPickEnabled, !windowSelection.windows.isEmpty,
            !event.modifierFlags.contains(.shift) {
-            selectedWindowIDs.removeAll()
+            windowSelection.clear()
             updateWindowHighlights()
             layoutSelection()
         }
@@ -1418,9 +1436,8 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
            event.modifierFlags.contains(.shift),
            !selectionBorder.hasSelection {
             if !usesInjectedWindowCandidates { refreshCandidateWindowsIfStale() }
-            if let target = hoveredAtPress?.candidate
-                ?? pickWindowUnderPoint(point).pick?.candidate {
-                toggleRegionWindow(target)
+            if let target = pickWindowUnderPoint(point).pick?.candidate {
+                toggleWindow(CGWindowID(target.windowNumber), localFrame: target.bounds)
                 suppressMouseUp = true
                 return
             }
@@ -1434,13 +1451,12 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
 
         if mode == .multiWindow {
             if let hit = candidateWindow(at: point) {
-                toggleWindow(hit)
+                toggleWindow(CGWindowID(hit.windowNumber), localFrame: hit.bounds)
             } else {
                 // A click on empty desktop clears the set rather than
                 // cancelling outright; Esc/right-click still exits.
-                selectedWindowIDs.removeAll()
+                windowSelection.clear()
                 updateWindowHighlights()
-                onWindowSelectionCleared?()
             }
             return
         }
@@ -1453,11 +1469,11 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
             if rect.width >= SelectionBorderView.minimumSide,
                rect.height >= SelectionBorderView.minimumSide,
                rect.contains(point) {
-                onConfirm?(
-                    rect,
-                    annotationsForExport,
-                    recordingMode ? .record : .copyClosing
-                )
+                if isScrollActive {
+                    _ = handleScrollKey(36)
+                } else {
+                    onConfirm?(rect, annotationsForExport, recordingMode ? .record : .copyClosing)
+                }
                 return
             }
         }
@@ -1496,6 +1512,8 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
             beginStroke(at: point)
             return
         }
+
+        guard !isEditingLongImage else { return }
 
         // Remembered only for the box-creating path; handle/move/paint
         // branches above return before this and must not arm window picking.
@@ -1595,6 +1613,8 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
             return
         }
 
+        guard !isEditingLongImage else { return }
+
         // Read these before `endInteraction`, which resets the creating flag.
         let wasCreating = selectionBorder.isCreatingSelection
         // Whether a committed box existed when the mouse went down. A click
@@ -1692,6 +1712,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     }
 
     private func canPaint(at point: CGPoint) -> Bool {
+        guard !isScrollActive || isEditingLongImage else { return false }
         guard currentTool.isDrawingTool, let rect = committedRect else { return false }
         // Handles win over painting even when a drawing tool is active.
         guard selectionBorder.handle(at: point) == nil else { return false }
@@ -1766,7 +1787,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
 
         // A click with no drag must not leave a dot behind.
         guard stroke.hasMinimumGeometry(in: rect.size) else { return }
-        annotationStore.add(stroke)
+        annotationStore.add(stroke.mappingY(offset: reviewPageOffset))
     }
 
     // MARK: - Inline text input
@@ -1897,7 +1918,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
             fontSize: tool.isTextTool ? style.fontSize : nil,
             text: trimmed
         )
-        annotationStore.add(annotation)
+        annotationStore.add(annotation.mappingY(offset: reviewPageOffset))
         DebugLog.log(
             "text: committed \(tool.rawValue) '\(trimmed)' "
             + "click=(\(Int(clickAnchor.x)),\(Int(clickAnchor.y))) "
@@ -1929,7 +1950,8 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     private func installTextKeyMonitor() {
         guard textKeyMonitor == nil else { return }
         textKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self, self.textInputField != nil else { return event }
+            guard let self, let field = self.textInputField,
+                  (field.currentEditor() as? NSTextView)?.hasMarkedText() != true else { return event }
             switch event.keyCode {
             case 53: // esc
                 self.cancelTextInput()
@@ -1980,7 +2002,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     /// rectangle, so committing turns the armed window into an ordinary
     /// selection (documented as a product choice).
     private func beginSizeEditing() {
-        guard !sizeEditActive, let rect = committedRect else { return }
+        guard !isEditingLongImage, !sizeEditActive, let rect = committedRect else { return }
         sizeEditActive = true
         // An annotation text field can never coexist (different tool / focus),
         // but committing keeps the responder chain unambiguous if it somehow
@@ -2014,6 +2036,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     /// by the same `centeredResize` every other size commit uses. The steppers
     /// are a coarse nudge; the chip's editor remains the exact path.
     private func stepSelectionSize(by delta: CGFloat) {
+        guard !isEditingLongImage else { return }
         if sizeEditActive { commitSizeEdit() }
         guard let rect = committedRect else { return }
         let target = CGSize(
@@ -2182,7 +2205,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
             lineWidth: 0,
             text: String(value)
         )
-        annotationStore.add(annotation)
+        annotationStore.add(annotation.mappingY(offset: reviewPageOffset))
         DebugLog.log("counter: placed \(value) at (\(Int(point.x)),\(Int(point.y)))")
     }
 
@@ -2197,7 +2220,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
             lineWidth: 0,
             text: emoji
         )
-        annotationStore.add(annotation)
+        annotationStore.add(annotation.mappingY(offset: reviewPageOffset))
         DebugLog.log("sticker: placed \(emoji) at (\(Int(point.x)),\(Int(point.y)))")
     }
 
@@ -2262,12 +2285,13 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
             return
         }
         stylePopover?.close()
+        let tool = currentTool
         let controller = AnnotationStylePanelController(
-            tool: currentTool,
-            style: style(for: currentTool)
+            tool: tool,
+            style: style(for: tool)
         ) { [weak self] style in
             guard let self else { return }
-            self.setStyle(style, for: self.currentTool)
+            self.setStyle(style, for: tool)
         }
         let popover = NSPopover()
         popover.behavior = .transient
@@ -2286,7 +2310,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     /// defaults are the fallback. Only a usable combination (⌘ / ⌥ / ⌃) can
     /// match, so ordinary typing never changes tools.
     private func handleAnnotationToolShortcut(_ event: NSEvent) -> Bool {
-        guard !windowConfirmationOnly, !isScrollActive, textInputField == nil else {
+        guard !windowConfirmationOnly, !recordingMode, (!isScrollActive || scrollPhase == .finished), textInputField == nil else {
             return false
         }
         let carbon = KeyCodeFormatter.carbonModifiers(from: event.modifierFlags)
@@ -2297,10 +2321,12 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         )
         guard pressed.isBound else { return false }
 
-        let tool = settings?.annotationTool(matching: pressed)
-            ?? AnnotationTool.allCases.first {
-                HotKeyConfiguration.annotationTool($0) == pressed
-            }
+        let tool: AnnotationTool?
+        if let settings {
+            tool = settings.annotationTool(matching: pressed)
+        } else {
+            tool = AnnotationTool.allCases.first { HotKeyConfiguration.annotationTool($0) == pressed }
+        }
         guard let tool else { return false }
         selectTool(tool)
         DebugLog.log("tool: \(pressed.displayString) → \(tool.rawValue)")
@@ -2314,6 +2340,8 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         if sizeEditActive { commitSizeEdit() }
         commitTextInput()
         dismissStickerPicker()
+        stylePopover?.close()
+        stylePopover = nil
         currentTool = tool
         toolbar.setCurrentTool(tool)
 
@@ -2328,6 +2356,17 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
 
     private func annotationsChanged() {
         annotationCanvas.annotations = annotationStore.annotations
+        let review: ScrollPreviewPod.Review?
+        if let image = reviewImage, let rect = committedRect, reviewViewportRows > 0 {
+            let ratio = CGFloat(reviewViewportRows) / CGFloat(image.height)
+            let documentSize = CGSize(width: rect.width, height: rect.height / ratio)
+            let top = reviewPageOffset * rect.height
+            review = .init(annotations: annotationStore.annotations.map { $0.mappingY(scale: ratio) },
+                           size: documentSize, visibleRows: top..<(top + rect.height))
+        } else {
+            review = nil
+        }
+        scrollPod.review = review
         // Keep a draft that predates a store change (undo during painting is
         // impossible from the UI, but the test hooks can do it).
         annotationCanvas.draft = activeStroke
@@ -2349,8 +2388,13 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         annotationStore.redo()
     }
 
-    /// Annotations as they will be exported. Normalised to the selection.
+    /// Export coordinates use the selection size and the document’s top-left origin.
     var annotationsForExport: [Annotation] { annotationStore.annotations }
+
+    func finishAnnotationEditing() -> [Annotation] {
+        commitTextInput()
+        return annotationsForExport
+    }
 
     override func mouseMoved(with event: NSEvent) {
         guard !isRecordingLive else { return }
@@ -2378,7 +2422,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         // window or repaint the hover highlight underneath it.
         if sizeEditActive { return }
         if mode == .multiWindow {
-            refreshCandidateWindowsIfStale()
+            if !usesInjectedWindowCandidates { refreshCandidateWindowsIfStale() }
             updateMultiWindowHover(at: point)
             return
         }
@@ -2469,7 +2513,14 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         // events land on the page (click-through + activation are restored by
         // the resume); this one is consumed here, and deliberately not
         // re-posted — that loop is what the previous fix removed.
-        if isScrollActive, scrollPhase == .finished, scrollPod.isResumable {
+        if isEditingLongImage, event.modifierFlags.contains(.option) {
+            guard let rect = committedRect, rect.height > 0 else { return }
+            let delta = event.scrollingDeltaY * (event.hasPreciseScrollingDeltas ? 1 : 12)
+            showScrollDocument(from: reviewTopRow - Int((delta * CGFloat(reviewViewportRows) / rect.height).rounded()))
+            return
+        }
+        if isEditingLongImage, currentTool != .highlighter, scrollPod.isResumable,
+           event.momentumPhase.isEmpty, abs(event.scrollingDeltaY) > 0 {
             DebugLog.log("scroll: wheel after finish → resume instead of swallowing")
             onScrollResume?()
             return
@@ -2494,7 +2545,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     override func rightMouseDown(with event: NSEvent) {
         guard !isRecordingLive else { return }
         // In a Shift-selected set, the first right-click clears the set.
-        if !selectedWindowIDs.isEmpty {
+        if !windowSelection.windows.isEmpty {
             clearWindowSelection()
             return
         }
@@ -2565,6 +2616,24 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
             return
         }
 
+        if isEditingLongImage, textInputField == nil, let image = reviewImage {
+            switch event.keyCode {
+            case 116:
+                showScrollDocument(from: reviewTopRow - reviewViewportRows)
+                return
+            case 121:
+                showScrollDocument(from: reviewTopRow + reviewViewportRows)
+                return
+            case 115:
+                showScrollDocument(from: 0)
+                return
+            case 119:
+                showScrollDocument(from: image.height)
+                return
+            default: break
+            }
+        }
+
         // Escape first closes an open emoji grid; only a second press cancels
         // the capture. The popover is not key while the overlay panel is, so
         // its own Escape handling never runs.
@@ -2593,8 +2662,19 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
             return
         }
 
+        if !isScrollActive, !recordingMode, !windowConfirmationOnly, mode == .region,
+           textInputField == nil, committedRect != nil,
+           event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty {
+            switch event.keyCode {
+            case 1 where onStartScroll != nil: toolbarAction(.scroll); return
+            case 31: toolbarAction(.ocr); return
+            case 49: toolbarAction(.save); return
+            default: break
+            }
+        }
+
         // iShot: number keys lock width:height (0=Free, 1=1:1 … 9=4:3).
-        if !windowConfirmationOnly,
+        if !windowConfirmationOnly, !isEditingLongImage,
            textInputField == nil,
            !event.modifierFlags.contains(.command),
            !event.modifierFlags.contains(.control),
@@ -2617,10 +2697,10 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         }
 
         // iShot: F selects the whole screen as the rectangle.
-        if event.keyCode == 3, !windowConfirmationOnly, textInputField == nil,
+        if event.keyCode == 3, !windowConfirmationOnly, !isEditingLongImage, textInputField == nil,
            !event.modifierFlags.contains(.command),
            !event.modifierFlags.contains(.control) {
-            selectedWindowIDs.removeAll()
+            windowSelection.clear()
             updateWindowHighlights()
             selectionBorder.setSelection(bounds)
             lockedAspect = nil
@@ -2632,7 +2712,8 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         if [123, 124, 125, 126].contains(event.keyCode),
            selectionBorder.hasSelection,
            textInputField == nil {
-            let step: CGFloat = event.modifierFlags.contains(.shift) ? 10 : 1
+            let pixels: CGFloat = event.modifierFlags.contains(.shift) ? 10 : 1
+            let step = pixels / (window?.backingScaleFactor ?? 1)
             let dx: CGFloat = event.keyCode == 123 ? -step : (event.keyCode == 124 ? step : 0)
             let dy: CGFloat = event.keyCode == 125 ? -step : (event.keyCode == 126 ? step : 0)
             nudgeSelection(dx: dx, dy: dy)
@@ -2642,7 +2723,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         // The scrolling session's Return/Esc grammar. While the session is
         // click-through these keys reach the page, not us; the controller's
         // temporary global Escape hotkey funnels into the same method.
-        if handleScrollKey(event.keyCode) {
+        if event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty, handleScrollKey(event.keyCode) {
             return
         }
 
@@ -2653,7 +2734,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
                 armedPickAtPress = nil
                 return
             }
-            if !selectedWindowIDs.isEmpty {
+            if !windowSelection.windows.isEmpty {
                 clearWindowSelection()
                 return
             }
@@ -2665,8 +2746,11 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
                 } else {
                     NSSound.beep()
                 }
-            } else if mode == .multiWindow || !selectedWindowIDs.isEmpty {
+            } else if mode == .multiWindow || !windowSelection.windows.isEmpty {
                 confirmMultiWindow()
+            } else if scrollMode, let rect = committedRect, let onSelectionDrawn {
+                beginScrollSession()
+                onSelectionDrawn(rect, annotationsForExport)
             } else if recordingMode {
                 confirmRecording()
             } else {
@@ -2709,6 +2793,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     }
 
     private func nudgeSelection(dx: CGFloat, dy: CGFloat) {
+        guard !isEditingLongImage else { return }
         var rect = selectionBorder.selectionRect
         guard rect.width >= 1, rect.height >= 1 else { return }
         let maxX = max(bounds.minX, bounds.maxX - rect.width)
@@ -2746,6 +2831,16 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         // before the action reads the rectangle.
         if sizeEditActive { commitSizeEdit() }
         guard let rect = committedRect, rect.width >= 1, rect.height >= 1 else { return }
+
+        if action == .scroll {
+            guard toolbar.canStartScroll, let onStartScroll else { return }
+            commitTextInput()
+            scrollMode = true
+            selectTool(.move)
+            beginScrollSession()
+            onStartScroll(rect)
+            return
+        }
 
         // "Copy and keep" is the only non-terminal action: it reports the
         // payload and returns, leaving the panel, selection and annotations
@@ -2824,12 +2919,10 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         lastWindowRefresh = ProcessInfo.processInfo.systemUptime
         let primaryHeight = NSScreen.screens.first?.frame.maxY ?? 0
         let ownPID = ProcessInfo.processInfo.processIdentifier
-        let raw = CGWindowListCopyWindowInfo(
-            [.optionOnScreenOnly],
-            kCGNullWindowID
-        ) as? [[String: Any]] ?? []
+        guard let raw = CGWindowListCopyWindowInfo(
+            [.optionOnScreenOnly], kCGNullWindowID
+        ) as? [[String: Any]] else { return }
 
-        var result: [CandidateWindow] = []
         var pickCandidates: [WindowCandidate] = []
         var menubarHeights: Set<Int> = []
 
@@ -2861,7 +2954,6 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
             )
             guard local.intersects(bounds) else { continue }
 
-            let clipped = local.intersection(bounds)
             pickCandidates.append(WindowCandidate(
                 windowNumber: Int(windowID),
                 bounds: local,
@@ -2872,33 +2964,20 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
                 isOwnedBySelf: ownerPID == ownPID
             ))
 
-            // The highlight/snap list keeps only what iShot would actually
-            // capture as "a window": no menu bar, no cursor mirror, no helper
-            // overlay, no speck-sized chrome.
-            guard layer >= 0, layer != 24, layer != 25,
-                  !owner.isEmpty,
-                  !WindowPicker.isSystemOverlay(ownerName: owner),
-                  ownerPID != ownPID,
-                  quartz.width >= SelectionBorderView.minimumSide,
-                  quartz.height >= SelectionBorderView.minimumSide
-            else { continue }
-            result.append(CandidateWindow(
-                id: windowID,
-                frame: clipped,
-                owner: owner,
-                title: windowName
-            ))
         }
 
-        candidateWindows = result
+        candidateWindows = multiWindowCandidates(in: pickCandidates)
         windowPickCandidates = pickCandidates
         windowPickMenubarHeights = menubarHeights
         windowPickScreenHeight = screenFrame.height
-        snapTargets = result.map(\.frame) + [bounds]
-        if mode == .multiWindow || !selectedWindowIDs.isEmpty {
+        snapTargets = candidateWindows.map { $0.bounds.intersection(bounds) } + [bounds]
+        if mode == .multiWindow || !windowSelection.windows.isEmpty {
             // Windows close while the overlay is up; a stale id would be
             // impossible to capture later.
-            selectedWindowIDs.formIntersection(Set(result.map(\.id)))
+            if !windowSelection.windows.isEmpty {
+                let visible = raw.compactMap { ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value }
+                windowSelection.keepVisible(Set(visible))
+            }
             updateWindowHighlights()
         }
     }
@@ -2941,73 +3020,64 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         )
     }
 
-    private func candidateWindow(at point: CGPoint) -> CandidateWindow? {
-        candidateWindows.first { $0.frame.contains(point) }
+    private func multiWindowCandidates(in windows: [WindowCandidate]) -> [WindowCandidate] {
+        let capturable = OwnWindowCapture.capturableWindowNumbers
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        return windows.filter { window in
+            let owned = window.isOwnedBySelf || window.ownerPID == ownPID
+            return window.layer >= 0 && window.layer != 24 && window.layer != 25
+                && !window.ownerName.isEmpty && !WindowPicker.isSystemOverlay(ownerName: window.ownerName)
+                && (!owned || capturable.contains(window.windowNumber))
+                && window.bounds.width >= SelectionBorderView.minimumSide
+                && window.bounds.height >= SelectionBorderView.minimumSide
+        }
+    }
+
+    private func candidateWindow(at point: CGPoint) -> WindowCandidate? {
+        candidateWindows.first { $0.bounds.contains(point) }
     }
 
     // MARK: - Multi-window selection
 
     /// Shift-click in the region overlay: add/remove one window without
     /// leaving the overlay, exactly like iShot's multi-window modifier.
-    private func toggleRegionWindow(_ window: WindowCandidate) {
-        let selected: Bool
-        if selectedWindowIDs.contains(CGWindowID(window.windowNumber)) {
-            selectedWindowIDs.remove(CGWindowID(window.windowNumber))
-            selected = false
-        } else {
-            selectedWindowIDs.insert(CGWindowID(window.windowNumber))
-            selected = true
-        }
+    private func toggleWindow(_ id: CGWindowID, localFrame: CGRect) {
+        let global = localFrame.offsetBy(dx: screenFrame.minX, dy: screenFrame.minY)
+        let selected = windowSelection.toggle(id, frame: global)
         hoveredWindowID = nil
-        updateWindowHighlights()
-        layoutSelection()
-        onWindowToggled?(CGWindowID(window.windowNumber), window.bounds, selected)
-        DebugLog.log(
-            "window-pick: shift \(selected ? "added" : "removed") window "
-            + "\(window.windowNumber), set=\(selectedWindowIDs.count)"
-        )
-    }
-
-    private func toggleWindow(_ window: CandidateWindow) {
-        let selected: Bool
-        if selectedWindowIDs.contains(window.id) {
-            selectedWindowIDs.remove(window.id)
-            selected = false
-        } else {
-            selectedWindowIDs.insert(window.id)
-            selected = true
-        }
-        updateWindowHighlights()
-        onWindowToggled?(window.id, window.frame, selected)
+        windowSelectionDidChange()
+        onWindowToggled?(id, localFrame, selected)
     }
 
     private func updateMultiWindowHover(at point: CGPoint) {
-        let id = candidateWindow(at: point)?.id
+        let id = candidateWindow(at: point).map { CGWindowID($0.windowNumber) }
         guard id != hoveredWindowID else { return }
         hoveredWindowID = id
         updateWindowHighlights()
     }
 
     private func updateWindowHighlights() {
-        if mode != .multiWindow, selectedWindowIDs.isEmpty {
+        if mode != .multiWindow, windowSelection.windows.isEmpty {
             windowHighlight.entries = []
             windowHighlight.hint = ""
             windowHighlight.hintAnchor = nil
             windowHighlight.isHidden = true
             return
         }
-        // `windowPickCandidates` is the shared stack (global-pick data in local
-        // coordinates); using it keeps the region Shift-set drawing even when
-        // the multi-window render cache has not been populated.
-        windowHighlight.entries = windowPickCandidates.map { window in
+        let orders = Dictionary(uniqueKeysWithValues: windowSelection.windows.enumerated().map {
+            ($0.element.id, $0.offset + 1)
+        })
+        let windows = mode == .multiWindow ? candidateWindows : windowPickCandidates.filter {
+            orders[CGWindowID($0.windowNumber)] != nil
+        }
+        windowHighlight.entries = windows.map { window in
             let id = CGWindowID(window.windowNumber)
             return WindowHighlightView.Entry(
-                frame: window.bounds,
-                selected: selectedWindowIDs.contains(id),
-                hovered: hoveredWindowID == id
+                frame: window.bounds, selected: orders[id] != nil,
+                hovered: hoveredWindowID == id, selectionOrder: orders[id]
             )
         }
-        let count = selectedWindowIDs.count
+        let count = windowSelection.windows.count
         windowHighlight.hint = count == 0
             ? "点击窗口加入选择 · 回车合成 · Esc 取消"
             : "已选 \(count) 个窗口 · 回车合成 · Esc 取消"
@@ -3016,25 +3086,20 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     }
 
     private func confirmMultiWindow() {
-        // `windowPickCandidates` is the stack both modes share; using it keeps
-        // the region Shift-set working even when `candidateWindows` (the
-        // multi-window render list) was not refreshed.
-        let selected = windowPickCandidates.compactMap { candidate -> (CGWindowID, CGRect)? in
-            let id = CGWindowID(candidate.windowNumber)
-            return selectedWindowIDs.contains(id) ? (id, candidate.bounds) : nil
-        }
-        guard !selected.isEmpty else {
+        guard !windowSelection.windows.isEmpty else {
             NSSound.beep()
             return
         }
-        onWindowsConfirmed?(selected)
+        onWindowsConfirmed?(windowSelection.windows)
     }
 
-    /// Called by the controller when another screen cleared the shared set.
-    func clearWindowSelection() {
-        guard mode == .multiWindow || !selectedWindowIDs.isEmpty else { return }
-        selectedWindowIDs.removeAll()
+    private func clearWindowSelection() {
+        windowSelection.clear()
         hoveredWindowID = nil
+        windowSelectionDidChange()
+    }
+
+    func windowSelectionDidChange() {
         updateWindowHighlights()
         layoutSelection()
     }
@@ -3045,7 +3110,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     /// recording / beautify / preset opt out so a stray click stays a no-op
     /// instead of silently changing what is being captured.
     private var allowsWindowPick: Bool {
-        mode == .region && windowPickEnabled
+        mode == .region && windowPickEnabled && !scrollMode
     }
 
     /// Pure click-vs-drag rule, so the 4 pt threshold is verifiable without a
@@ -3094,56 +3159,8 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     ///   the new window, so "click anywhere twice" can never capture something
     ///   the user did not confirm twice.
     private func resolveWindowTap(at point: CGPoint, armedAtPress: WindowPick?) {
-        // The confirmation (second click) must see the window's *current*
-        // frame: its pixels are captured immediately after this, so the stack
-        // is refreshed and the click is resolved again. ~1 ms; not the
-        // perceived latency.
-        if let armed = armedAtPress {
-            // Recording: a window is just a rectangle source. The second click
-            // keeps it armed and the user starts the stream explicitly, so a
-            // double-click can never begin a recording by accident.
-            if recordingMode {
-                DebugLog.log(
-                    "window-pick: recording keeps armed window "
-                    + "\(armed.candidate.windowNumber); waiting for Return"
-                )
-                return
-            }
-            let outcome = pickWindowFresh(at: point)
-            guard let target = outcome.pick,
-                  target.candidate.windowNumber == armed.candidate.windowNumber else {
-                // Clicked elsewhere: back to normal region drawing.
-                clearArmedWindowPick()
-                DebugLog.log(
-                    "window-pick: dismissed armed window "
-                    + "\(armed.candidate.windowNumber) — click landed elsewhere"
-                )
-                return
-            }
-            DebugLog.log(
-                "window-pick: second tap confirms window \(target.candidate.windowNumber) "
-                + "owner=\(target.candidate.ownerName) title=\(target.candidate.windowName) "
-                + "rect=\(NSStringFromRect(target.rect))"
-            )
-            // In scrolling mode a window is just the region: the whole frame,
-            // title bar included, becomes the scrolling box and the session
-            // starts. There is no window-ID capture here because the page will
-            // change while the stitch runs.
-            // A committed window accepts annotations (its rect drives the
-            // canvas), so a second-click confirmation must not drop them. With
-            // no drawings, keep the window-ID capture path and its exact window
-            // pixels; with drawings, take the region path so they get baked in.
-            let annotations = annotationsForExport
-            let rect = target.rect
-            clearArmedWindowPick()
-            if annotations.isEmpty {
-                onWindowPicked?(CGWindowID(target.candidate.windowNumber), rect)
-            } else {
-                onConfirm?(rect, annotations, .copyClosing)
-            }
-            return
-        }
-
+        // The recording entry keeps the selected window until the user starts recording.
+        if recordingMode, armedAtPress != nil { return }
         // First click: the window under the pointer is already highlighted and
         // already on screen. Promoting that preview is both faster and more
         // honest than querying the stack again — the user clicked the window
@@ -3200,6 +3217,18 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     /// Make `target` the armed window and put its highlighted pixels on screen
     /// in this same event turn.
     private func armWindow(_ target: WindowPick, at point: CGPoint) {
+        if !recordingMode {
+            let rect = target.rect.intersection(bounds)
+            guard !rect.isEmpty else { return }
+            hoveredPick = nil
+            hoverPoint = nil
+            armedWindowPick = nil
+            toolbarIsRevealed = true
+            selectionBorder.setSelection(rect)
+            layoutSelection()
+            freezeCrosshair(for: rect, releasedAt: point)
+            return
+        }
         let armedAt = CFAbsoluteTimeGetCurrent()
         armedWindowPick = target
         hoverPoint = point
@@ -3283,6 +3312,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     var scrollPhaseForTesting: ScrollPreviewPod.Phase { scrollPhase }
     var scrollPodFrameForTesting: CGRect { scrollPod.frame }
     var scrollPodForTesting: ScrollPreviewPod { scrollPod }
+    var scrollWheelButtonForTesting: ScrollWheelButton { scrollWheelButton }
     var scrollPreviewVisibleForTesting: Bool { !scrollPod.isHidden }
     var scrollPodCardFrameForTesting: CGRect {
         scrollPod.frame.offsetBy(dx: 0, dy: 0).intersection(scrollPod.frame)
@@ -3351,40 +3381,9 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
 
     // MARK: - Capture-toolbar self-test hooks
 
-    var isAuxRowVisibleForTesting: Bool { toolbar.isAuxRowVisibleForTesting }
-    var toolbarRowOneFrameForTesting: CGRect {
-        toolbar.rowOneFrameForTesting.offsetBy(dx: toolbar.frame.minX, dy: toolbar.frame.minY)
-    }
     /// The left auxiliary group's visible extent, in overlay coordinates.
-    var toolbarAuxFrameForTesting: CGRect {
-        toolbar.auxGroupFrameForTesting.offsetBy(dx: toolbar.frame.minX, dy: toolbar.frame.minY)
-    }
-    var toolbarSizeChipFrameForTesting: CGRect {
-        toolbar.sizeChipFrame.offsetBy(dx: toolbar.frame.minX, dy: toolbar.frame.minY)
-    }
     var toolbarMoreFrameForTesting: CGRect {
         toolbar.moreButtonFrame.offsetBy(dx: toolbar.frame.minX, dy: toolbar.frame.minY)
-    }
-    var toolbarDragHandleFrameForTesting: CGRect {
-        toolbar.dragHandleFrame.offsetBy(dx: toolbar.frame.minX, dy: toolbar.frame.minY)
-    }
-    var toolbarShadowChipFrameForTesting: CGRect {
-        toolbar.shadowChipFrameForTesting.offsetBy(dx: toolbar.frame.minX, dy: toolbar.frame.minY)
-    }
-    var toolbarStepDownFrameForTesting: CGRect {
-        toolbar.stepDownFrameForTesting.offsetBy(dx: toolbar.frame.minX, dy: toolbar.frame.minY)
-    }
-    var toolbarStepUpFrameForTesting: CGRect {
-        toolbar.stepUpFrameForTesting.offsetBy(dx: toolbar.frame.minX, dy: toolbar.frame.minY)
-    }
-    var toolbarCrosshairSwitchFrameForTesting: CGRect {
-        toolbar.crosshairSwitchFrameForTesting.offsetBy(
-            dx: toolbar.frame.minX,
-            dy: toolbar.frame.minY
-        )
-    }
-    var toolbarSeparatorXsForTesting: [CGFloat] {
-        toolbar.separatorXsForTesting.map { $0 + toolbar.frame.minX }
     }
     var toolbarShadowLevelForTesting: CaptureToolbarShadowLevel { toolbar.shadowLevelForTesting }
     var toolbarCrosshairSwitchOnForTesting: Bool { toolbar.isCrosshairOnForTesting }
@@ -3424,9 +3423,6 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         return handled
     }
 
-    var sizeChipAppearanceForTesting: String {
-        indicator.chipStyle == .toolbar ? "toolbar" : "floating"
-    }
 
     // MARK: - Editable size chip self-test hooks
 
@@ -3468,7 +3464,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     }
 
     func addAnnotationForTesting(_ annotation: Annotation) {
-        annotationStore.add(annotation)
+        annotationStore.add(annotation.mappingY(offset: reviewPageOffset))
     }
 
     @discardableResult
@@ -3613,13 +3609,14 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     }
     var windowHoverHintForTesting: String { windowHighlight.hint }
     var windowHoverFramesForTesting: [CGRect] { windowHighlight.entries.map(\.frame) }
+    var windowSelectionBadgeNumbersForTesting: [Int] { windowHighlight.entries.compactMap(\.selectionOrder) }
     var dimmingSelectionRectForTesting: CGRect { dimming.selectionRect }
     var isToolbarSuppressedForTesting: Bool { toolbarSuppressed }
     var isWindowConfirmationModeForTesting: Bool { windowConfirmationOnly }
     var lockedAspectForTesting: CGFloat? { lockedAspect }
     var highlighterOpacityForTesting: CGFloat { style(for: .highlighter).opacity }
     var selectedWindowIDsForTesting: [CGWindowID] {
-        selectedWindowIDs.sorted { $0 < $1 }
+        windowSelection.windows.map(\.id).sorted()
     }
     var lastAnnotationColorForTesting: NSColor? {
         annotationStore.annotations.last?.color
@@ -3671,6 +3668,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     /// builds the same values from `CGWindowListCopyWindowInfo`.
     func setWindowPickCandidatesForTesting(_ candidates: [WindowCandidate]) {
         windowPickCandidates = candidates
+        candidateWindows = multiWindowCandidates(in: candidates)
         snapTargets = candidates.map(\.bounds) + [bounds]
         usesInjectedWindowCandidates = true
     }

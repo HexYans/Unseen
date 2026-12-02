@@ -12,6 +12,11 @@ enum AnnotationPalette {
         let name: String
         let hex: String
         let color: NSColor
+
+        var markColor: Color {
+            let luminance = 0.2126 * color.redComponent + 0.7152 * color.greenComponent + 0.0722 * color.blueComponent
+            return luminance > 0.58 ? .black : .white
+        }
     }
 
     static let swatches: [Swatch] = [
@@ -28,10 +33,19 @@ enum AnnotationPalette {
     /// (`AnnotationTool.defaultColor`) and older preferences may hold a custom
     /// hex, so snap to the nearest standard within a small RGB distance instead
     /// of showing no selection at all. Beyond that distance nothing is marked.
-    static func closestSwatch(to color: NSColor) -> Swatch? {
+    // The annotation accessory has five 16 pt ink wells and one custom well.
+    static let overlaySwatches = [
+        Swatch(name: "红", hex: "FF0000", color: fixed(0xFF0000)),
+        Swatch(name: "粉", hex: "EC6896", color: fixed(0xEC6896)),
+        Swatch(name: "蓝", hex: "4BA7D3", color: fixed(0x4BA7D3)),
+        Swatch(name: "黄", hex: "F8D169", color: fixed(0xF8D169)),
+        Swatch(name: "绿", hex: "48A150", color: fixed(0x48A150))
+    ]
+
+    static func closestSwatch(to color: NSColor, in palette: [Swatch] = swatches) -> Swatch? {
         guard let color = color.usingColorSpace(.sRGB) else { return nil }
         var best: (swatch: Swatch, distance: CGFloat)?
-        for swatch in swatches {
+        for swatch in palette {
             guard let candidate = swatch.color.usingColorSpace(.sRGB) else { continue }
             let red = color.redComponent - candidate.redComponent
             let green = color.greenComponent - candidate.greenComponent
@@ -63,12 +77,13 @@ enum AnnotationPalette {
 struct AnnotationColorSwatches: View {
     var selected: NSColor?
     var swatchSize: CGFloat = 18
+    var palette = AnnotationPalette.swatches
     var onSelect: (NSColor) -> Void
 
     var body: some View {
-        let selectedSwatch = selected.flatMap(AnnotationPalette.closestSwatch)
+        let selectedSwatch = selected.flatMap { AnnotationPalette.closestSwatch(to: $0, in: palette) }
         HStack(spacing: 6) {
-            ForEach(Array(AnnotationPalette.swatches.enumerated()), id: \.offset) { _, swatch in
+            ForEach(palette, id: \.hex) { swatch in
                 let isSelected = selectedSwatch?.hex == swatch.hex
                 Button {
                     onSelect(swatch.color)
@@ -82,137 +97,128 @@ struct AnnotationColorSwatches: View {
                                     isSelected
                                         ? Color.primary.opacity(0.75)
                                         : Color.primary.opacity(0.14),
-                                    lineWidth: isSelected ? 2 : 1
+                                    lineWidth: 1
                                 )
+                            if isSelected {
+                                Image(systemName: "checkmark")
+                                    .font(.system(size: swatchSize * 0.55, weight: .bold))
+                                    .foregroundStyle(swatch.markColor)
+                            }
                         }
                 }
                 .buttonStyle(.plain)
                 .help("\(swatch.name) #\(swatch.hex)")
                 .accessibilityLabel(swatch.name)
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
             }
         }
     }
 }
 
-/// The iShot-style annotation style popover: colour swatches, stroke width,
-/// text/note font size and highlighter opacity. Edits apply to the next
-/// annotation of the current tool; existing marks stay untouched.
+/// A two-row accessory matching the editor’s compact size/opacity controls
+/// and two rows of round ink wells. It also permits a custom colour.
 struct AnnotationStylePanel: View {
     let tool: AnnotationTool
     @State private var style: AnnotationStyle
     private let onChange: (AnnotationStyle) -> Void
 
-    init(
-        tool: AnnotationTool,
-        style: AnnotationStyle,
-        onChange: @escaping (AnnotationStyle) -> Void
-    ) {
+    init(tool: AnnotationTool, style: AnnotationStyle, onChange: @escaping (AnnotationStyle) -> Void) {
         self.tool = tool
-        self._style = State(initialValue: style)
+        _style = State(initialValue: style)
         self.onChange = onChange
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 8) {
-                Image(systemName: tool.symbol)
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(.tint)
-                Text(tool.title)
-                    .font(.system(size: 13, weight: .semibold))
-                Spacer()
-                Button("恢复默认") {
-                    update(.defaultStyle(for: tool))
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                if tool.supportsFontSize {
+                    adjustment("字号", key: \.fontSize, range: AnnotationStyle.fontSizeRange)
+                } else if tool.supportsLineWidth {
+                    adjustment("粗细", key: \.lineWidth, range: AnnotationStyle.lineWidthRange)
                 }
-                .font(.system(size: 11))
-                .buttonStyle(.link)
-            }
-
-            VStack(alignment: .leading, spacing: 6) {
-                Text("颜色")
-                    .font(.system(size: 10.5, weight: .medium))
-                    .foregroundStyle(.secondary)
-                AnnotationColorSwatches(selected: style.nsColor) { swatch in
-                    var next = style
-                    next.color = swatch
-                    update(next)
+                if tool.supportsOpacity {
+                    adjustment("透明度", key: \.opacity, range: AnnotationStyle.opacityRange, percent: true)
+                } else {
+                    HStack(spacing: 4) {
+                        Text("颜色").foregroundStyle(.secondary)
+                        Text("#" + AnnotationDefaults.hexString(of: style.nsColor).trimmingCharacters(in: CharacterSet(charactersIn: "#")))
+                            .monospacedDigit()
+                    }.font(.system(size: 10))
                 }
             }
-
-            if tool.supportsLineWidth {
-                slider(
-                    title: "线宽",
-                    value: $style.lineWidth,
-                    range: AnnotationStyle.lineWidthRange,
-                    format: "%.1f pt"
-                )
-            }
-
-            if tool.supportsFontSize {
-                slider(
-                    title: "字号",
-                    value: $style.fontSize,
-                    range: AnnotationStyle.fontSizeRange,
-                    format: "%.0f pt"
-                )
-            }
-
-            if tool.supportsOpacity {
-                slider(
-                    title: "不透明度",
-                    value: $style.opacity,
-                    range: AnnotationStyle.opacityRange,
-                    format: "%.0f%%",
-                    displayScale: 100
-                )
-            }
-
-            if !tool.supportsLineWidth, !tool.supportsFontSize, !tool.supportsOpacity {
-                Text(tool.isClickPlacement
-                     ? "这个工具使用固定外观；颜色仍可用于序号。"
-                     : "这个工具没有可调样式。")
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(.tertiary)
-            }
-        }
-        .padding(14)
-        .frame(width: 300)
-    }
-
-    private func slider(
-        title: String,
-        value: Binding<CGFloat>,
-        range: ClosedRange<CGFloat>,
-        format: String,
-        displayScale: CGFloat = 1
-    ) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            HStack {
-                Text(title)
-                    .font(.system(size: 10.5, weight: .medium))
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Text(String(format: format, value.wrappedValue * displayScale))
-                    .font(.system(size: 10, design: .monospaced))
-                    .foregroundStyle(.tertiary)
-            }
-            Slider(
-                value: Binding(
-                    get: { Double(value.wrappedValue) },
-                    set: { newValue in
-                        var next = style
-                        if title == "线宽" { next.lineWidth = CGFloat(newValue) }
-                        if title == "字号" { next.fontSize = CGFloat(newValue) }
-                        if title == "不透明度" { next.opacity = CGFloat(newValue) }
-                        update(next)
+            .frame(width: 130, alignment: .leading)
+            Divider().frame(height: 30)
+            Grid(horizontalSpacing: 5, verticalSpacing: 3) {
+                GridRow {
+                    ForEach(AnnotationPalette.overlaySwatches.prefix(3), id: \.hex) { well($0) }
+                }
+                GridRow {
+                    ForEach(AnnotationPalette.overlaySwatches.suffix(2), id: \.hex) { well($0) }
+                    ColorPicker("", selection: Binding(
+                        get: { Color(nsColor: style.nsColor) },
+                        set: { newValue in var next = style; next.color = NSColor(newValue); update(next) }
+                    ), supportsOpacity: false)
+                    .labelsHidden()
+                    .controlSize(.mini)
+                    .opacity(0.02)
+                    .frame(width: 19, height: 18)
+                    .clipped()
+                    .overlay {
+                        Circle()
+                            .fill(AngularGradient(colors: [.red, .orange, .yellow, .green, .cyan, .blue, .purple, .red], center: .center))
+                            .overlay { Circle().fill(Color(nsColor: style.nsColor)).padding(3) }
+                            .overlay { Circle().strokeBorder(.white.opacity(0.4), lineWidth: 0.6) }
+                            .frame(width: 16, height: 16)
+                            .allowsHitTesting(false)
                     }
-                ),
-                in: Double(range.lowerBound)...Double(range.upperBound)
-            )
-            .controlSize(.small)
+                    .help("自定义颜色").accessibilityLabel("自定义颜色")
+                }
+            }
+            Divider().frame(height: 30)
+            Button {
+                update(.defaultStyle(for: tool))
+            } label: {
+                Image(systemName: "arrow.counterclockwise").frame(width: 22, height: 28)
+            }
+            .buttonStyle(.plain).help("恢复默认样式").accessibilityLabel("恢复默认样式")
         }
+        .padding(.horizontal, 12)
+        .frame(width: 292, height: 50)
+        .background(Color(white: 0.18))
+        .foregroundStyle(.white)
+        .environment(\.colorScheme, .dark)
     }
 
+    private func well(_ swatch: AnnotationPalette.Swatch) -> some View {
+        let selected = AnnotationPalette.closestSwatch(to: style.nsColor, in: AnnotationPalette.overlaySwatches)?.hex == swatch.hex
+        return Button {
+            var next = style
+            next.color = swatch.color
+            update(next)
+        } label: {
+            Circle().fill(Color(nsColor: swatch.color))
+                .overlay { Circle().strokeBorder(.white.opacity(selected ? 1 : 0.20), lineWidth: selected ? 2 : 0.6) }
+                .frame(width: 16, height: 16).frame(width: 19, height: 18)
+        }
+        .buttonStyle(.plain)
+        .help(swatch.name + " #" + swatch.hex)
+        .accessibilityLabel(swatch.name)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private func adjustment(_ label: String, key: WritableKeyPath<AnnotationStyle, CGFloat>,
+                            range: ClosedRange<CGFloat>, percent: Bool = false) -> some View {
+        HStack(spacing: 4) {
+            Text(label).frame(width: 31, alignment: .leading)
+            Slider(value: Binding(
+                get: { Double(style[keyPath: key]) },
+                set: { value in var next = style; next[keyPath: key] = CGFloat(value); update(next) }
+            ), in: Double(range.lowerBound)...Double(range.upperBound))
+            .controlSize(.mini).frame(width: 58).accessibilityLabel(label)
+            Text(percent ? String(format: "%.0f%%", style[keyPath: key] * 100) : String(format: "%.1f", style[keyPath: key]))
+                .monospacedDigit().frame(width: 30, alignment: .trailing)
+        }.font(.system(size: 10)).frame(height: 17)
+    }
     private func update(_ next: AnnotationStyle) {
         style = next.clamped(for: tool)
         onChange(style)
@@ -234,15 +240,14 @@ final class AnnotationStylePanelController: NSViewController {
         self.style = style
         self.onChange = onChange
         super.init(nibName: nil, bundle: nil)
-        preferredContentSize = NSSize(width: 300, height: tool.supportsFontSize ? 330 : 300)
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     override func loadView() {
-        view = NSHostingView(
-            rootView: AnnotationStylePanel(tool: tool, style: style, onChange: onChange)
-        )
+        let hosting = NSHostingView(rootView: AnnotationStylePanel(tool: tool, style: style, onChange: onChange))
+        view = hosting
+        preferredContentSize = hosting.fittingSize
     }
 }

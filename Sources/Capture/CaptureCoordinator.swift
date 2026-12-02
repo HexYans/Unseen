@@ -71,11 +71,13 @@ private enum CaptureDelivery {
 final class CaptureCoordinator {
     private let model: AppModel?
     private let settings: AppSettings
+    private let capturePasteboard: NSPasteboard
     private var overlay: CaptureOverlayController?
     /// Retained while the instant-capture confirmation ring fades out.
     private var instantCue: InstantCaptureCueController?
     /// Retained while the OCR result card is on screen; closing it releases.
     private var ocrWindow: OCRResultWindowController?
+    private var ocrTask: Task<Void, Never>?
     /// One scrolling-capture session at a time.
     private var scrollController: ScrollCaptureController?
     /// The scrolling overlay's view. Kept because the session lives *inside*
@@ -83,13 +85,6 @@ final class CaptureCoordinator {
     /// stay visible until the user closes the result.
     private weak var scrollOverlayView: CaptureOverlayView?
     private var scrollRegion: CGRect?
-    private var scrollScreen: NSScreen?
-    /// The last stitched image, before annotations. 拷贝 (keep) uses this while
-    /// the session is still running.
-    private var scrollLiveShot: CapturedScreenshot?
-    /// The final stitched image, kept after 停止 so toolbar actions pressed on
-    /// the finished result still deliver.
-    private var scrollFinalShot: CapturedScreenshot?
     /// The final image *before* annotations, so a tool action pressed after
     /// the session has stopped can still bake in the latest drawing.
     private var scrollFinalRaw: (image: CGImage, scale: CGFloat)?
@@ -102,7 +97,6 @@ final class CaptureCoordinator {
     /// or the shortcut pressed in that window used to close the overlay and
     /// throw the picture away; they are queued here instead and answered by
     /// `handleScrollFinished`.
-    private var scrollConfirmWhenComposed = false
     /// Present only while a delayed screenshot counts down.
     private var delayController: DelayCountdownController?
 
@@ -136,21 +130,26 @@ final class CaptureCoordinator {
 
     /// True while ScreenCaptureKit is working, so a second hotkey press cannot
     /// stack two captures.
-    private(set) var isBusy = false
+    private var captureInProgress = false
+    var isBusy: Bool { captureInProgress || ocrTask != nil }
     /// Short human-readable result for the capture page / debug log.
     private(set) var lastMessage: String?
     private(set) var lastErrorMessage: String?
+    @ObservationIgnored var saveDestinationForTesting: (() -> URL?)?
+    @ObservationIgnored var errorPresenterForTesting: ((Error) -> Void)?
 
     init(model: AppModel) {
         self.model = model
         self.settings = model.settings
+        self.capturePasteboard = .general
     }
 
     /// Test-only entry: the instant path needs preferences and pixels, not the
     /// clipboard history. Keeping the model optional lets the self test drive
     /// the real coordinator without opening the user's database or starting the
     /// pasteboard monitor.
-    init(settings: AppSettings) {
+    init(settings: AppSettings, pasteboard: NSPasteboard = .general) {
+        self.capturePasteboard = pasteboard
         self.model = nil
         self.settings = settings
     }
@@ -189,34 +188,24 @@ final class CaptureCoordinator {
     /// `startInstant` and is reached only from `⌃⌥⌘W` / `⌃⌥⌘F`.
     @discardableResult
     func start(_ mode: CaptureMode) -> Task<InstantCaptureResult, Never>? {
-        guard !isBusy, overlay == nil else {
+        guard !isBusy, overlay == nil, delayController == nil else {
             DebugLog.log("capture: ignored \(mode.rawValue), already busy")
             return nil
         }
 
+        guard ensureScreenAccess() else { return nil }
         switch Self.entry(for: mode) {
         case .regionOverlay:
-            // Ask once; if it is already denied macOS shows the settings
-            // guidance itself and the capture attempt reports the error.
-            if !ScreenCapture.hasScreenRecordingPermission {
-                ScreenCapture.requestScreenRecordingPermission()
-            }
             DebugLog.log("capture: start mode=\(mode.rawValue)")
             presentOverlay(mode: .region, prefill: nil)
             return nil
 
         case .windowOverlay:
-            if !ScreenCapture.hasScreenRecordingPermission {
-                ScreenCapture.requestScreenRecordingPermission()
-            }
             DebugLog.log("capture: start mode=\(mode.rawValue) (window confirmation overlay)")
             presentOverlay(mode: .region, prefill: nil, startsInWindowPick: true)
             return nil
 
         case .directScreen:
-            if !ScreenCapture.hasScreenRecordingPermission {
-                ScreenCapture.requestScreenRecordingPermission()
-            }
             DebugLog.log("capture: start mode=\(mode.rawValue)")
             captureFullScreenNow()
             return nil
@@ -224,8 +213,13 @@ final class CaptureCoordinator {
     }
 
     func cancel() {
-        overlay?.close()
-        overlay = nil
+        if let task = ocrTask {
+            task.cancel()
+            ocrTask = nil
+            lastMessage = "已取消文字识别"
+        }
+        closeScrollOverlay()
+        stopKeyDisplaySession()
         restoreFocusAfterCapture()
     }
 
@@ -249,17 +243,19 @@ final class CaptureCoordinator {
         pointer: CGPoint? = nil,
         candidates: [WindowCandidate]? = nil
     ) -> Task<InstantCaptureResult, Never>? {
-        guard !isBusy, overlay == nil else {
+        guard !isBusy, overlay == nil, delayController == nil else {
             DebugLog.log("instant: ignored \(kind.rawValue), another capture surface is busy")
             NSSound.beep()
             return nil
         }
 
-        if !ScreenCapture.hasScreenRecordingPermission {
-            ScreenCapture.requestScreenRecordingPermission()
+        guard ScreenCapture.hasScreenRecordingPermission || ScreenCapture.requestScreenRecordingPermission() else {
+            let error = CaptureError.screenRecordingDenied
+            let failure = refuseInstant(kind, message: error.localizedDescription, error: error)
+            return Task { failure }
         }
 
-        isBusy = true
+        captureInProgress = true
         DebugLog.log(
             "instant: start \(kind.rawValue) pointer="
             + NSStringFromPoint(pointer ?? NSEvent.mouseLocation)
@@ -267,7 +263,7 @@ final class CaptureCoordinator {
 
         return Task { @MainActor [weak self] in
             guard let self else { return InstantCaptureResult.failure(kind) }
-            defer { self.isBusy = false }
+            defer { self.captureInProgress = false }
             return await self.performInstant(
                 kind,
                 pointer: pointer,
@@ -459,13 +455,11 @@ final class CaptureCoordinator {
     /// different selection model, and adding it to the mode enum would change
     /// the capture page and every switch that handles modes.
     func startOCR() {
-        guard !isBusy, overlay == nil else {
+        guard !isBusy, overlay == nil, delayController == nil else {
             DebugLog.log("capture: ignored OCR, already busy")
             return
         }
-        if !ScreenCapture.hasScreenRecordingPermission {
-            ScreenCapture.requestScreenRecordingPermission()
-        }
+        guard ensureScreenAccess() else { return }
         DebugLog.log("capture: start OCR")
         presentOverlay(
             mode: .region,
@@ -484,9 +478,7 @@ final class CaptureCoordinator {
             DebugLog.log("capture: ignored beautify, already busy")
             return
         }
-        if !ScreenCapture.hasScreenRecordingPermission {
-            ScreenCapture.requestScreenRecordingPermission()
-        }
+        guard ensureScreenAccess() else { return }
         DebugLog.log("capture: start beautify selection")
         presentOverlay(
             mode: .region,
@@ -497,15 +489,19 @@ final class CaptureCoordinator {
         )
     }
 
-    private func beginBeautify(_ rect: CGRect) {
+    private func beginBeautify(_ rect: CGRect, snapshot: CapturedScreenshot?) {
+        if let snapshot {
+            presentBeautify(snapshot)
+            return
+        }
         guard let screen = Self.screen(containing: rect) else {
             report(CaptureError.noDisplay)
             return
         }
-        isBusy = true
+        captureInProgress = true
         Task { @MainActor [weak self] in
             guard let self else { return }
-            defer { self.isBusy = false }
+            defer { self.captureInProgress = false }
             do {
                 // Same compositor settle as every other capture path.
                 try await Task.sleep(nanoseconds: 140_000_000)
@@ -632,9 +628,7 @@ final class CaptureCoordinator {
             DebugLog.log("capture: ignored scroll, already busy")
             return
         }
-        if !ScreenCapture.hasScreenRecordingPermission {
-            ScreenCapture.requestScreenRecordingPermission()
-        }
+        guard ensureScreenAccess() else { return }
         DebugLog.log("capture: start scroll selection")
         presentOverlay(
             mode: .region,
@@ -660,12 +654,8 @@ final class CaptureCoordinator {
 
         scrollOverlayView = view
         scrollRegion = rect
-        scrollScreen = screen
-        scrollLiveShot = nil
-        scrollFinalShot = nil
         scrollFinalRaw = nil
         scrollPendingAction = nil
-        scrollConfirmWhenComposed = false
 
         let controller = ScrollCaptureController(
             region: rect,
@@ -694,11 +684,15 @@ final class CaptureCoordinator {
         view.onScrollPreviewSizeChanged = { [weak controller] size in
             controller?.setPreviewBandSize(size)
         }
-        controller.onUpdate = { [weak self] preview, _, autoScrolling in
+        controller.onHint = { [weak self] hint in
+            self?.overlay?.setScrollHint(hint)
+            if let hint { self?.lastMessage = hint }
+        }
+        controller.onUpdate = { [weak self] preview, grew, autoScrolling in
             guard let self else { return }
             self.overlay?.updateScrollPreview(
                 preview: preview,
-                phase: .capturing,
+                phase: grew ? .capturing : .empty,
                 autoScrolling: autoScrolling
             )
         }
@@ -746,19 +740,7 @@ final class CaptureCoordinator {
     /// The 停止 button, Return, the second hotkey press, or the bottom
     /// detector all land here.
     private func finishScroll() {
-        guard let controller = scrollController else { return }
-        if controller.isRunning {
-            controller.finish()
-        } else if controller.isComposing {
-            // 停止 / Return arrived while the final image was being composed:
-            // there is a result on the way, so this is the confirmation, not a
-            // reason to close the overlay and drop it.
-            scrollConfirmWhenComposed = true
-            DebugLog.log("scroll: confirm queued until the compose lands")
-        } else {
-            closeScrollOverlay()
-            restoreFocusAfterCapture()
-        }
+        scrollController?.finish()
     }
 
     /// 继续 (or a wheel over the finished card): keep the same stitch and pick
@@ -780,9 +762,7 @@ final class CaptureCoordinator {
             return
         }
         scrollPendingAction = nil
-        scrollFinalShot = nil
         scrollFinalRaw = nil
-        scrollLiveShot = nil
         lastMessage = "继续滚动：长图会接着变长"
         DebugLog.log("scroll: resume after finish")
         controller.resume()
@@ -791,37 +771,31 @@ final class CaptureCoordinator {
     /// Close the overlay and release the session. Safe after the session has
     /// finished; a running session is abandoned without reporting.
     private func closeScrollOverlay() {
-        scrollConfirmWhenComposed = false
         scrollController?.abandon()
         scrollController = nil
         scrollOverlayView = nil
         scrollRegion = nil
-        scrollScreen = nil
-        scrollLiveShot = nil
-        scrollFinalShot = nil
         scrollFinalRaw = nil
         scrollPendingAction = nil
         if let overlay {
             overlay.close()
             self.overlay = nil
         }
+        stopKeyDisplaySession()
         DebugLog.log("scroll: overlay closed")
     }
 
     private func handleScrollCancelled(_ reason: String?) {
-        scrollConfirmWhenComposed = false
         scrollController = nil
         scrollOverlayView = nil
         scrollRegion = nil
-        scrollScreen = nil
-        scrollLiveShot = nil
-        scrollFinalShot = nil
         scrollFinalRaw = nil
         scrollPendingAction = nil
         if let overlay {
             overlay.close()
             self.overlay = nil
         }
+        stopKeyDisplaySession()
         if let reason {
             lastErrorMessage = reason
             lastMessage = nil
@@ -848,12 +822,13 @@ final class CaptureCoordinator {
                 NSSound.beep()
                 return
             }
-            let flattened = scrollDeliverable(
-                image,
-                region: region,
-                scale: scale,
-                annotations: annotations
-            )
+            guard scrollController === controller else { return }
+            guard let flattened = scrollDeliverable(
+                image, region: region, scale: scale, annotations: annotations
+            ) else {
+                report(AnnotationRenderError())
+                return
+            }
             let shot = CapturedScreenshot(image: flattened, scale: scale)
             copyToPasteboard(decorated(shot))
             lastErrorMessage = nil
@@ -868,8 +843,7 @@ final class CaptureCoordinator {
     /// stored image. Both paths use the ordinary capture delivery so 保存 /
     /// 另存为 / 贴图 / OCR mean exactly what they mean for a region shot.
     private func handleScrollAction(
-        _ action: CaptureToolbarAction,
-        saveCopy: Bool = false
+        _ action: CaptureToolbarAction
     ) {
         guard action != .cancel, !action.keepsOverlayOpen else { return }
         if let controller = scrollController, controller.isRunning {
@@ -877,25 +851,25 @@ final class CaptureCoordinator {
             controller.finish()
             return
         }
+        if scrollController?.isComposing == true {
+            scrollPendingAction = action
+            return
+        }
         guard let raw = scrollFinalRaw, let region = scrollRegion else {
             NSSound.beep()
             return
         }
         // Annotations may have been drawn after the session stopped; flatten
-        // the current set into the top of the final image now.
-        let annotations = scrollOverlayView?.annotationsForExport ?? []
-        let flattened = scrollDeliverable(
-            raw.image,
-            region: region,
-            scale: raw.scale,
-            annotations: annotations
-        )
+        // the current set into the final image at its document positions.
+        let annotations = scrollOverlayView?.finishAnnotationEditing() ?? []
+        guard let flattened = scrollDeliverable(
+            raw.image, region: region, scale: raw.scale, annotations: annotations
+        ) else {
+            report(AnnotationRenderError())
+            return
+        }
         let shot = CapturedScreenshot(image: flattened, scale: raw.scale)
-        scrollFinalShot = nil
-        scrollFinalRaw = nil
-        scrollConfirmWhenComposed = false
-        closeScrollOverlay()
-        deliverScroll(shot, action: action, region: region, saveCopy: saveCopy)
+        deliverScroll(shot, action: action, region: region)
     }
 
     /// The scrolling session stopped on its own (bottom detector), on 停止, on
@@ -910,31 +884,17 @@ final class CaptureCoordinator {
     /// left the finished card on screen, so the picture was already delivered
     /// before anyone confirmed it.
     private func handleScrollFinished(_ image: CGImage, scale: CGFloat, frames: Int) {
-        guard let view = scrollOverlayView, let region = scrollRegion else {
+        guard scrollOverlayView != nil, scrollRegion != nil else {
             handleScrollCancelled("滚动截图的选区已丢失。")
             return
         }
-        let annotations = view.annotationsForExport
-        let flattened = scrollDeliverable(
-            image,
-            region: region,
-            scale: scale,
-            annotations: annotations
-        )
-        let shot = CapturedScreenshot(image: flattened, scale: max(scale, 1))
-        scrollLiveShot = shot
-
         let pending = scrollPendingAction
         scrollPendingAction = nil
+        scrollFinalRaw = (image, scale)
         if let pending {
-            // Terminal action: an explicit toolbar button was pressed while
-            // the session ran. The click is the confirmation, so deliver it and
-            // let the overlay go (save-as and OCR open their own windows).
-            let region = scrollRegion
-            scrollFinalShot = nil
-            scrollFinalRaw = nil
-            closeScrollOverlay()
-            deliverScroll(shot, action: pending, region: region)
+            // Keep the result and its editor available if composition fails.
+            overlay?.presentScrollResult(image, resumable: scrollController?.canResume ?? false)
+            handleScrollAction(pending)
             return
         }
 
@@ -942,59 +902,25 @@ final class CaptureCoordinator {
         // toolbar and the viewfinder stay live so the user can annotate, 继续,
         // press Return, or press Esc to throw it away.
         let resumable = scrollController?.canResume ?? false
-        scrollFinalShot = shot
-        scrollFinalRaw = (image, scale)
-        overlay?.presentScrollResult(flattened, resumable: resumable)
-        let size = shot.pointSize
+        overlay?.presentScrollResult(image, resumable: resumable)
+        let size = CapturedScreenshot(image: image, scale: scale).pointSize
         let dimensions = "\(Int(size.width.rounded())) × \(Int(size.height.rounded()))"
         lastErrorMessage = nil
-        lastMessage = "滚动截图完成：\(frames) 帧 → \(dimensions)，按 Return 或点「完成」交付"
+        lastMessage = "长图 \(dimensions) · 回车拷贝，空格保存"
         DebugLog.log(
             "scroll: awaiting confirmation frames=\(frames) size=\(dimensions) "
                 + "resumable=\(resumable)"
         )
-        if scrollConfirmWhenComposed {
-            // The user confirmed while the compose was still running. The
-            // result is here now, so honour that Return / 完成 exactly once.
-            scrollConfirmWhenComposed = false
-            DebugLog.log("scroll: delivering the queued confirmation")
-            confirmScroll()
-        }
     }
 
-    /// Return, the viewfinder's 完成, or the scroll shortcut on a stopped
-    /// result. `handleScrollAction` owns the actual delivery: it flattens the
-    /// annotations drawn *after* the stop, closes the overlay, and runs the
-    /// same copy / save / pin / OCR path a region shot uses.
     private func confirmScroll() {
-        guard let controller = scrollController else { return }
-        if controller.isRunning {
-            // Return during the run stops it; the next one delivers.
-            finishScroll()
-            return
-        }
-        if controller.isComposing {
-            scrollConfirmWhenComposed = true
-            DebugLog.log("scroll: confirm queued until the compose lands")
-            return
-        }
-        guard scrollFinalRaw != nil else {
-            DebugLog.log("scroll: confirm ignored, no pending result")
-            NSSound.beep()
-            return
-        }
-        DebugLog.log("scroll: confirmed, delivering")
-        // A confirmed long screenshot is copied *and* written to the capture
-        // folder, exactly like the stop path did before the confirmation step
-        // existed. Copying alone made "保存" silently stop happening.
-        handleScrollAction(.copyClosing, saveCopy: true)
+        handleScrollAction(.copyClosing)
     }
 
     private func deliverScroll(
         _ shot: CapturedScreenshot,
         action: CaptureToolbarAction,
-        region: CGRect?,
-        saveCopy: Bool = false
+        region: CGRect?
     ) {
         let delivery: CaptureDelivery
         switch action {
@@ -1006,43 +932,36 @@ final class CaptureCoordinator {
         // `.record` belongs to the recording overlay and is intercepted before
         // this funnel. Reaching here would mean a recording action on a
         // screenshot path, which must capture nothing rather than copy a box.
-        case .record, .copyKeeping, .cancel: return
+        case .record, .scroll, .copyKeeping, .cancel: return
         }
+        let surface = overlay
+        surface?.suspendScrollControls()
         do {
-            try deliver(shot, as: delivery, pinFrame: region, alsoSave: saveCopy)
+            try deliver(shot, as: delivery, pinFrame: delivery == .pin ? nil : region)
         } catch is SavePanelCancelled {
-            lastMessage = "已取消保存"
+            lastMessage = "已取消保存，可继续编辑长图"
             lastErrorMessage = nil
+            surface?.restoreScrollControls()
+            return
         } catch {
             report(error)
+            surface?.restoreScrollControls()
+            return
         }
-        if delivery != .ocr || ocrWindow == nil {
+        closeScrollOverlay()
+        if delivery != .ocr {
             restoreFocusAfterCapture()
         }
     }
 
-    /// Bake annotations into the **top** of the long image.
-    ///
-    /// The selection's first frame is the top of the stitch, so annotation
-    /// coordinates normalised to the selection map to exactly that first
-    /// screen. Later rows are untouched. This keeps every drawing tool usable
-    /// during a scroll capture instead of pretending they are UI decoration.
-    /// The pixels a scrolling capture delivers: annotations baked into the top
-    /// slice, then the window corners clipped out (P6) so a long shot comes out
-    /// with the same Apple corner the overlay shaded.
+    /// Apply edits at their document positions before the export decoration.
     private func scrollDeliverable(
         _ image: CGImage,
         region: CGRect,
         scale: CGFloat,
         annotations: [Annotation]
-    ) -> CGImage {
-        let flattened = flattenScrollAnnotations(
-            image,
-            region: region,
-            scale: scale,
-            annotations: annotations
-        )
-        return CaptureCorner.clipped(flattened, scale: scale)
+    ) -> CGImage? {
+        flattenScrollAnnotations(image, region: region, scale: scale, annotations: annotations)
     }
 
     private func flattenScrollAnnotations(
@@ -1050,45 +969,10 @@ final class CaptureCoordinator {
         region: CGRect,
         scale: CGFloat,
         annotations: [Annotation]
-    ) -> CGImage {
-        guard !annotations.isEmpty, image.width > 0, image.height > 0 else { return image }
-        let topHeight = min(
-            image.height,
-            max(1, Int((region.height * max(scale, 1)).rounded()))
-        )
-        guard let top = image.cropping(to: CGRect(
-            x: 0,
-            y: 0,
-            width: image.width,
-            height: topHeight
-        )) else { return image }
-        let flattenedTop = AnnotationRenderer.flattened(
-            base: top,
-            annotations: annotations,
-            referencePointSize: region.size
-        ) ?? top
-        guard let context = CGContext(
-            data: nil,
-            width: image.width,
-            height: image.height,
-            bitsPerComponent: 8,
-            bytesPerRow: 0,
-            space: image.colorSpace ?? CGColorSpaceCreateDeviceRGB(),
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else { return image }
-        let pixelSize = CGSize(width: image.width, height: image.height)
-        context.draw(image, in: CGRect(origin: .zero, size: pixelSize))
-        // Bottom-left context: the first frame is the top slice.
-        context.draw(
-            flattenedTop,
-            in: CGRect(
-                x: 0,
-                y: CGFloat(image.height - topHeight),
-                width: CGFloat(image.width),
-                height: CGFloat(topHeight)
-            )
-        )
-        return context.makeImage() ?? image
+    ) -> CGImage? {
+        AnnotationRenderer.flattened(base: image, annotations: annotations,
+                                     referencePointSize: region.size,
+                                     viewportHeight: Int((region.height * scale).rounded()))
     }
 
     // MARK: - Delayed screenshot
@@ -1106,9 +990,7 @@ final class CaptureCoordinator {
             DebugLog.log("capture: ignored delay, already busy")
             return
         }
-        if !ScreenCapture.hasScreenRecordingPermission {
-            ScreenCapture.requestScreenRecordingPermission()
-        }
+        guard ensureScreenAccess() else { return }
 
         let screen = Self.screenUnderMouse()
         let controller = DelayCountdownController(
@@ -1138,9 +1020,7 @@ final class CaptureCoordinator {
             DebugLog.log("capture: ignored multi-window, already busy")
             return
         }
-        if !ScreenCapture.hasScreenRecordingPermission {
-            ScreenCapture.requestScreenRecordingPermission()
-        }
+        guard ensureScreenAccess() else { return }
         DebugLog.log("capture: start multi-window selection")
         presentOverlay(mode: .multiWindow, prefill: nil)
     }
@@ -1154,9 +1034,7 @@ final class CaptureCoordinator {
             DebugLog.log("capture: ignored preset, already busy")
             return
         }
-        if !ScreenCapture.hasScreenRecordingPermission {
-            ScreenCapture.requestScreenRecordingPermission()
-        }
+        guard ensureScreenAccess() else { return }
         guard let screen = Self.screenUnderMouse() else {
             report(CaptureError.noDisplay)
             return
@@ -1255,7 +1133,7 @@ final class CaptureCoordinator {
         recordingElapsedText = "00:00"
 
         let configuration = settings.recordingConfiguration
-        isBusy = true
+        captureInProgress = true
         Task { @MainActor [weak self] in
             guard let self else { return }
             // Let the window server actually order the HUD in: the stream's
@@ -1274,7 +1152,7 @@ final class CaptureCoordinator {
                     directory: self.settings.captureDirectory
                 )
                 self.recorder = recorder
-                self.isBusy = false
+                self.captureInProgress = false
                 self.lastErrorMessage = nil
                 self.recordingState = .recording
                 self.recordingElapsedText = "00:00"
@@ -1298,7 +1176,7 @@ final class CaptureCoordinator {
                 )
                 self.onRecordingChanged?(.recording, "00:00")
             } catch {
-                self.isBusy = false
+                self.captureInProgress = false
                 self.recorder = nil
                 self.recordingState = .idle
                 self.hideRecordingDecorations()
@@ -1427,13 +1305,11 @@ final class CaptureCoordinator {
     // MARK: - Colour picker
 
     func startColorPicker() {
-        guard colorPicker == nil else {
+        guard colorPicker == nil, ocrTask == nil else {
             DebugLog.log("color picker: ignored, already presenting")
             return
         }
-        if !ScreenCapture.hasScreenRecordingPermission {
-            ScreenCapture.requestScreenRecordingPermission()
-        }
+        guard ensureScreenAccess() else { return }
         let controller = ColorPickerController(format: settings.colorPickFormat)
         controller.onPick = { [weak self] color, text in
             guard let self else { return }
@@ -1492,7 +1368,8 @@ final class CaptureCoordinator {
         autoConfirmAsBeautify: Bool = false,
         startsInWindowPick: Bool = false,
         windowPickEnabled: Bool = true,
-        panelsForTestingOn testScreen: NSScreen? = nil
+        panelsForTestingOn testScreen: NSScreen? = nil,
+        testSnapshot: CapturedScreenshot? = nil
     ) -> CaptureOverlayController {
         let controller = CaptureOverlayController(
             mode: mode,
@@ -1509,13 +1386,10 @@ final class CaptureCoordinator {
             windowPickEnabled: windowPickEnabled
         )
 
-        controller.onRegionConfirmed = { [weak self] rect, annotations, toolbarAction in
-            guard let self else { return }
-            self.overlay = nil
+        controller.onRegionConfirmed = { [weak self, weak controller] rect, annotations, toolbarAction, snapshot in
+            guard let self, let controller, self.overlay === controller else { return }
             self.stopKeyDisplaySession()
-            // `.record` never reaches this closure: it keeps the overlay open
-            // and arrives through `onRecordingStarted` instead.
-            self.handleRegion(rect, annotations: annotations, action: toolbarAction)
+            self.handleRegion(rect, annotations: annotations, action: toolbarAction, snapshot: snapshot, from: controller)
         }
         controller.onRecordingStarted = { [weak self] rect, _ in
             guard let self else { return }
@@ -1568,16 +1442,18 @@ final class CaptureCoordinator {
         controller.onScrollRegionCommitted = { [weak self] rect, _ in
             guard let self, let controller = self.scrollController,
                   controller.isRunning else { return }
+            self.scrollRegion = rect
             controller.updateRegion(rect)
         }
+        controller.onScrollControlWheel = { [weak self] event in self?.scrollController?.forwardControlWheel(event) }
         controller.onScrollWheel = { [weak self] event in
             self?.scrollController?.forwardWheel(event)
         }
-        controller.onBeautifyRegionConfirmed = { [weak self] rect in
+        controller.onBeautifyRegionConfirmed = { [weak self] rect, snapshot in
             guard let self else { return }
             self.overlay = nil
             self.stopKeyDisplaySession()
-            self.beginBeautify(rect)
+            self.beginBeautify(rect, snapshot: snapshot)
         }
         controller.onCancelled = { [weak self] in
             guard let self else { return }
@@ -1588,9 +1464,6 @@ final class CaptureCoordinator {
             self.scrollController = nil
             self.scrollOverlayView = nil
             self.scrollRegion = nil
-            self.scrollScreen = nil
-            self.scrollLiveShot = nil
-            self.scrollFinalShot = nil
             self.scrollFinalRaw = nil
             self.scrollPendingAction = nil
             self.overlay = nil
@@ -1607,12 +1480,22 @@ final class CaptureCoordinator {
         if let testScreen {
             // Real panels, real view, real callbacks — only the ScreenCaptureKit
             // backdrop is skipped (the harness has no window server snapshot).
-            controller.presentPanelsForTesting(on: testScreen)
+            controller.presentPanelsForTesting(on: testScreen, snapshot: testSnapshot)
         } else {
             controller.present()
         }
         return controller
     }
+
+    /// Drives the standard selection toolbar over a known fixture without a full-display snapshot.
+    func presentRegionOverlayForTesting(
+        on screen: NSScreen, prefill: CGRect?, windowMode: Bool = false, snapshot: CapturedScreenshot? = nil
+    ) -> CaptureOverlayController {
+        presentOverlay(mode: .region, prefill: prefill, screen: screen,
+                       startsInWindowPick: windowMode, panelsForTestingOn: screen, testSnapshot: snapshot)
+    }
+
+    var scrollSessionForTesting: ScrollCaptureController? { scrollController }
 
     /// Self-test hook: the shipping region-recording entry point with its real
     /// panels and every production callback, for the end-to-end 录制中 test.
@@ -1642,8 +1525,12 @@ final class CaptureCoordinator {
             report(CaptureError.shareableContentUnavailable("无法取得选区的像素"))
             return
         }
-        let flattened = shot.flattened(annotations: annotations)
+        guard let flattened = shot.flattened(annotations: annotations) else {
+            report(AnnotationRenderError())
+            return
+        }
         copyToPasteboard(decorated(flattened))
+        lastErrorMessage = nil
         lastMessage = "已拷贝并保留（可继续编辑）"
         playCaptureSoundIfEnabled()
         DebugLog.log(
@@ -1654,14 +1541,10 @@ final class CaptureCoordinator {
     private func handleRegion(
         _ rect: CGRect,
         annotations: [Annotation],
-        action: CaptureToolbarAction
+        action: CaptureToolbarAction,
+        snapshot: CapturedScreenshot?,
+        from surface: CaptureOverlayController
     ) {
-        guard action != .cancel, !action.keepsOverlayOpen else { return }
-        guard let screen = Self.screen(containing: rect) else {
-            report(CaptureError.noDisplay)
-            return
-        }
-
         let delivery: CaptureDelivery
         switch action {
         case .copyClosing: delivery = .copy
@@ -1672,59 +1555,49 @@ final class CaptureCoordinator {
         // `.record` belongs to the recording overlay and is intercepted before
         // this funnel. Reaching here would mean a recording action on a
         // screenshot path, which must capture nothing rather than copy a box.
-        case .record, .copyKeeping, .cancel: return
+        case .record, .scroll, .copyKeeping, .cancel:
+            surface.restoreRegionEditing()
+            return
         }
 
         DebugLog.log(
             "capture: region \(NSStringFromRect(rect)) action=\(action.rawValue) "
             + "annotations=\(annotations.count)"
         )
-        captureArea(rect, on: screen, delivery: delivery, annotations: annotations)
-    }
-
-    // MARK: - Pixel acquisition
-
-    private func captureArea(
-        _ rect: CGRect,
-        on screen: NSScreen,
-        delivery: CaptureDelivery,
-        annotations: [Annotation]
-    ) {
-        isBusy = true
+        captureInProgress = true
         Task { @MainActor in
-            defer { isBusy = false }
+            defer { captureInProgress = false }
+            guard overlay === surface else { return }
             do {
-                // Let the overlay panels actually leave the screen before the
-                // compositor samples it, otherwise they appear in the shot.
-                try await Task.sleep(nanoseconds: 140_000_000)
-                let shot = try await ScreenCapture.captureArea(
-                    rect,
-                    on: screen,
-                    includeCursor: settings.captureCursor
-                )
+                let shot = try await surface.pixelsForRegionDelivery(rect, snapshot: snapshot)
+                guard overlay === surface else { return }
                 // P1a: annotations are baked into the pixels for copy, save and
                 // pin alike. The normalised geometry is resolved against the
                 // image's pixel size here, so Retina needs no special case.
-                // The window corner (P6) is cut out of the delivered pixels:
-                // the veil's rounding is a preview, this is the file.
-                let flattened = shot.flattened(annotations: annotations)
-                let cornered = CapturedScreenshot(
-                    image: CaptureCorner.clipped(flattened.image, scale: flattened.scale),
-                    scale: flattened.scale
-                )
-                try deliver(cornered, as: delivery, pinFrame: rect)
+                guard let flattened = shot.flattened(annotations: annotations) else {
+                    throw AnnotationRenderError()
+                }
+                try deliver(flattened, as: delivery, pinFrame: rect)
+                guard overlay === surface else { return }
+                surface.close()
+                overlay = nil
                 // OCR is the one delivery that can keep the session alive for
                 // its result card; the card hands focus back when it closes.
-                if delivery != .ocr || ocrWindow == nil {
+                if delivery != .ocr {
                     restoreFocusAfterCapture()
                 }
             } catch is SavePanelCancelled {
-                lastMessage = "已取消保存"
+                guard overlay === surface else { return }
+                lastMessage = "已取消保存，可继续编辑"
                 lastErrorMessage = nil
-                restoreFocusAfterCapture()
+                surface.restoreRegionEditing()
+                startKeyDisplaySessionIfEnabled()
             } catch {
+                guard overlay === surface else { return }
                 report(error)
-                restoreFocusAfterCapture()
+                guard overlay === surface else { return }
+                surface.restoreRegionEditing()
+                startKeyDisplaySessionIfEnabled()
             }
         }
     }
@@ -1745,9 +1618,9 @@ final class CaptureCoordinator {
             report(CaptureError.noDisplay)
             return
         }
-        isBusy = true
+        captureInProgress = true
         Task { @MainActor in
-            defer { isBusy = false }
+            defer { captureInProgress = false }
             do {
                 let shot = try await ScreenCapture.captureFullScreen(
                     screen,
@@ -1766,9 +1639,9 @@ final class CaptureCoordinator {
     /// exactly like a region shot (copy + close) and never opens an editor: the
     /// click itself was the confirmation, so there is nothing left to confirm.
     private func capturePickedWindowNow(_ windowID: CGWindowID) {
-        isBusy = true
+        captureInProgress = true
         Task { @MainActor in
-            defer { isBusy = false }
+            defer { captureInProgress = false }
             do {
                 // Long enough for the closing overlay to stop being the key
                 // window; the window's own pixels do not depend on it, but its
@@ -1794,41 +1667,21 @@ final class CaptureCoordinator {
     /// whatever is stacked above them.
     private func captureWindowsNow(_ selection: [(CGWindowID, CGRect)]) {
         guard !selection.isEmpty else { return }
-        isBusy = true
+        captureInProgress = true
         Task { @MainActor in
-            defer { isBusy = false }
+            defer { captureInProgress = false }
             do {
                 // Let the overlay panels leave the compositor first.
                 try await Task.sleep(nanoseconds: 140_000_000)
 
-                var pieces: [MultiWindowComposer.Piece] = []
-                for (windowID, frame) in selection {
-                    do {
-                        let shot = try await ScreenCapture.captureWindow(windowID)
-                        pieces.append(MultiWindowComposer.Piece(image: shot.image, frame: frame))
-                    } catch {
-                        DebugLog.log(
-                            "multi-window: window \(windowID) failed: \(error.localizedDescription)"
-                        )
-                    }
-                }
-                guard !pieces.isEmpty else { throw CaptureError.windowNotFound }
-                guard let union = MultiWindowComposer.boundingRect(of: pieces.map(\.frame)) else {
-                    throw CaptureError.encodingFailed
-                }
-                let scale = Self.screen(containing: union)?.backingScaleFactor ?? 2
-                guard let composed = MultiWindowComposer.compose(pieces: pieces, scale: scale) else {
-                    throw CaptureError.encodingFailed
+                let result = try await MultiWindowComposer.capture(selection) { windowID in
+                    try await ScreenCapture.captureWindow(windowID)
                 }
                 DebugLog.log(
-                    "multi-window: composed \(pieces.count)/\(selection.count) "
-                    + "window(s) \(composed.width)×\(composed.height) px"
+                    "multi-window: composed \(selection.count) window(s) "
+                        + "\(result.shot.image.width)×\(result.shot.image.height) px"
                 )
-                try deliver(
-                    CapturedScreenshot(image: composed, scale: scale),
-                    as: .copy,
-                    pinFrame: union
-                )
+                try deliver(result.shot, as: .copy, pinFrame: result.frame)
                 restoreFocusAfterCapture()
             } catch {
                 report(error)
@@ -1894,31 +1747,18 @@ final class CaptureCoordinator {
     private func deliver(
         _ shot: CapturedScreenshot,
         as delivery: CaptureDelivery,
-        pinFrame: CGRect?,
-        alsoSave: Bool = false
+        pinFrame: CGRect?
     ) throws {
         // 截图 → 保存 & 动作 → 截图圆角 / 截图阴影. Only the export deliveries
         // get the decoration: the overlay already showed the raw pixels, and
         // OCR must keep reading the undecorated text.
-        var shouldPlayCaptureSound = true
+        lastErrorMessage = nil
 
         switch delivery {
         case .copy:
             copyToPasteboard(decorated(shot))
             let size = "\(Int(shot.pointSize.width.rounded())) × \(Int(shot.pointSize.height.rounded()))"
-            if alsoSave {
-                do {
-                    let url = try writeToDisk(
-                        decorated(shot, opaqueBackground: exportBackground)
-                    )
-                    lastMessage = "已拷贝并保存为 \(url.lastPathComponent)（\(size)）"
-                } catch {
-                    lastMessage = "已拷贝 \(size)，保存失败：\(error.localizedDescription)"
-                    DebugLog.log("capture: save after copy failed: \(error.localizedDescription)")
-                }
-            } else {
-                lastMessage = "已拷贝 \(size)"
-            }
+            lastMessage = "已拷贝 \(size)"
 
         case .save:
             let url = try writeToDisk(decorated(shot, opaqueBackground: exportBackground))
@@ -1939,35 +1779,66 @@ final class CaptureCoordinator {
             lastMessage = "已钉在屏幕上"
 
         case .ocr:
-            // The empty case already beeps; the capture sound would double up.
-            shouldPlayCaptureSound = presentOCR(for: shot)
+            presentOCR(for: shot)
+            return
         }
 
-        if shouldPlayCaptureSound {
-            playCaptureSoundIfEnabled()
-        }
+        playCaptureSoundIfEnabled()
         DebugLog.log("capture: delivered \(String(describing: delivery)) \(lastMessage ?? "")")
     }
 
-    /// Recognise text and barcodes, then either show the result card or give a
-    /// lightweight nudge. An empty result is not an error worth a modal alert.
-    /// Returns whether anything was recognised.
-    @discardableResult
-    private func presentOCR(for shot: CapturedScreenshot) -> Bool {
-        let items = TextRecognition.recognize(in: shot.nsImage)
+    /// The region/scroll delivery finishes synchronously. Recognition has its
+    /// own lifetime so the capture's defer cannot release a later OCR job.
+    private func presentOCR(for shot: CapturedScreenshot) {
+        ocrTask?.cancel()
+        ocrWindow?.onClose = nil
+        ocrWindow?.close()
+        ocrWindow = nil
+        let autoCopy = settings.ocrAutoCopy
+        let originalFrontmostPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        let languages = TextRecognition.languages(for: settings.ocrLanguage)
+        let barcodes = settings.ocrDetectBarcodes
+        let image = shot.image
+        lastMessage = "正在识别文字…"
+        let worker = Task.detached(priority: .userInitiated) {
+            TextRecognition.recognize(in: image, languages: languages, detectsBarcodes: barcodes)
+        }
+        ocrTask = Task { [weak self] in
+            let items = await withTaskCancellationHandler {
+                await worker.value
+            } onCancel: {
+                worker.cancel()
+            }
+            // A cancelled (or replaced) job owns neither the new task slot,
+            // clipboard nor focus. Even an already-running Vision request may
+            // finish after its capture was cancelled.
+            guard !Task.isCancelled, let self else { return }
+            self.ocrTask = nil
+            let frontmost = NSWorkspace.shared.frontmostApplication?.processIdentifier
+            let shouldActivate = OverlayActivation.isFrontmost || (frontmost != nil && frontmost == originalFrontmostPID)
+            self.finishOCR(items, autoCopy: autoCopy, activating: shouldActivate)
+        }
+    }
+
+    func recognizeForTesting(_ shot: CapturedScreenshot) -> Task<Void, Never>? {
+        presentOCR(for: shot)
+        return ocrTask
+    }
+
+    private func finishOCR(_ items: [RecognizedItem], autoCopy: Bool, activating: Bool) {
         guard !items.isEmpty else {
             lastMessage = "没有识别到文字或二维码"
             NSSound.beep()
             DebugLog.log("ocr: no results")
             // Nothing stays on screen: the capture is over.
             restoreFocusAfterCapture()
-            return false
+            return
         }
 
         let model = OCRResultModel(items: items)
 
         // 设置 → OCR → 识别后直接复制并关闭: skip the card entirely.
-        if settings.ocrAutoCopy {
+        if autoCopy {
             let pasteboard = NSPasteboard.general
             pasteboard.clearContents()
             pasteboard.setString(model.text, forType: .string)
@@ -1979,35 +1850,30 @@ final class CaptureCoordinator {
             // No result card is going to stay on screen, so hand the keyboard
             // back now instead of leaving the app active with no front window.
             restoreFocusAfterCapture()
-            return true
+            playCaptureSoundIfEnabled()
+            return
         }
 
-        // A second OCR run replaces the first card instead of stacking panels.
-        ocrWindow?.close()
-        ocrWindow = nil
-
         let controller = OCRResultWindowController(items: items)
-        controller.onClose = { [weak self] in
-            self?.ocrWindow = nil
+        controller.onClose = { [weak self, weak controller] in
+            guard let self, let controller, self.ocrWindow === controller else { return }
+            self.ocrWindow = nil
             DebugLog.log("ocr: result window closed")
             // The card kept the capture's activation session alive; closing it
             // is the end of the capture for focus purposes.
-            self?.restoreFocusAfterCapture()
+            self.restoreFocusAfterCapture()
         }
         ocrWindow = controller
-        controller.show()
-        // `show()` activates for the card; keep the app's background windows
-        // behind the application that was in front before the capture.
-        OverlayActivation.activate()
+        // Recognition can outlast an app switch. Keep another application's
+        // keyboard focus if the user moved on while Vision was running.
+        controller.show(activating: activating)
+        if activating { OverlayActivation.activate() }
 
         let barcodes = items.filter { $0.kind == .barcode }.count
         let texts = items.count - barcodes
         lastMessage = "识别到 \(texts) 段文字" + (barcodes > 0 ? " · \(barcodes) 个条码" : "")
-        DebugLog.log(
-            "ocr: \(items.count) item(s) text=\(texts) barcode=\(barcodes) "
-            + "first=\(items.first?.text.prefix(40) ?? "-")"
-        )
-        return true
+        DebugLog.log("ocr: \(items.count) item(s) text=\(texts) barcode=\(barcodes)")
+        playCaptureSoundIfEnabled()
     }
 
     /// Shared by "copy and close" and "copy and keep".
@@ -2019,7 +1885,7 @@ final class CaptureCoordinator {
     /// an 800×600 pt box lands as a 2× image everywhere instead of a 72 dpi
     /// bitmap that some destinations rasterise at one pixel per point.
     private func copyToPasteboard(_ shot: CapturedScreenshot) {
-        let pasteboard = NSPasteboard.general
+        let pasteboard = capturePasteboard
         pasteboard.clearContents()
         let item = NSPasteboardItem()
         var hasData = false
@@ -2055,6 +1921,7 @@ final class CaptureCoordinator {
 
     /// The blocking half: panel configuration plus `runModal`.
     private func askForSaveURL() -> URL? {
+        if let saveDestinationForTesting { return saveDestinationForTesting() }
         let isJPEG = settings.captureFormat.lowercased() == "jpg"
         let fileExtension = isJPEG ? "jpg" : "png"
 
@@ -2072,21 +1939,40 @@ final class CaptureCoordinator {
         return panel.url
     }
 
+    private struct AnnotationRenderError: LocalizedError {
+        var errorDescription: String? { "无法将标注合成到图片。请释放一些内存后重试。" }
+    }
+
     private struct SavePanelCancelled: LocalizedError {
         var errorDescription: String? { "已取消保存。" }
     }
 
     private func writeToDisk(_ shot: CapturedScreenshot) throws -> URL {
-        let directory = settings.captureDirectory
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try Self.saveNewScreenshot(shot, in: settings.captureDirectory, format: settings.captureFormat)
+    }
 
-        let isJPEG = settings.captureFormat.lowercased() == "jpg"
-        let fileExtension = isJPEG ? "jpg" : "png"
-        let url = directory.appendingPathComponent(
-            "截图-\(fileNameTimestamp()).\(fileExtension)"
-        )
-        try Self.writeScreenshot(shot, to: url, format: settings.captureFormat)
-        return url
+    static func saveNewScreenshot(
+        _ shot: CapturedScreenshot, in directory: URL, format: String, timestamp: String = fileNameTimestamp()
+    ) throws -> URL {
+        let manager = FileManager.default
+        try manager.createDirectory(at: directory, withIntermediateDirectories: true)
+        let ext = format.lowercased() == "jpg" ? "jpg" : "png"
+        let temporary = directory.appendingPathComponent(".\(UUID().uuidString).tmp")
+        defer { try? manager.removeItem(at: temporary) }
+        try encodedData(for: shot, format: format).write(to: temporary)
+        // Publish the finished image once. A second capture in the same second
+        // (including from another process) gets a new name.
+        var number = 1
+        while true {
+            let suffix = number == 1 ? "" : "-\(number)"
+            let url = directory.appendingPathComponent("截图-\(timestamp)\(suffix).\(ext)")
+            do {
+                try manager.moveItem(at: temporary, to: url)
+                return url
+            } catch let error as CocoaError where error.code == .fileWriteFileExists {
+                number += 1
+            }
+        }
     }
 
     /// The file-writing half of both "存储" and "保存至…".
@@ -2125,7 +2011,7 @@ final class CaptureCoordinator {
         if isJPEG {
             data = representation.representation(
                 using: .jpeg,
-                properties: [.compressionFactor: 0.9]
+                properties: [.compressionFactor: 0.9, .fallbackBackgroundColor: NSColor.white]
             )
         } else {
             data = representation.representation(using: .png, properties: [:])
@@ -2145,11 +2031,23 @@ final class CaptureCoordinator {
 
     // MARK: - Errors
 
+    private func ensureScreenAccess() -> Bool {
+        guard ScreenCapture.hasScreenRecordingPermission || ScreenCapture.requestScreenRecordingPermission() else {
+            report(CaptureError.screenRecordingDenied)
+            return false
+        }
+        return true
+    }
+
     private func report(_ error: Error, title: String = "截图失败") {
         let message = error.localizedDescription
         lastErrorMessage = message
         lastMessage = nil
         DebugLog.log("capture: error \(message)")
+        if let errorPresenterForTesting {
+            errorPresenterForTesting(error)
+            return
+        }
 
         let alert = NSAlert()
         alert.alertStyle = .warning

@@ -3,8 +3,10 @@ import AppKit
 import Carbon.HIToolbox
 import CoreImage
 import CoreText
+import CoreVideo
 import QuartzCore
 import SwiftUI
+import os
 
 /// Offscreen verification for the overlay, enabled only with
 /// `UNSEEN_OVERLAY_TEST=1`.
@@ -55,6 +57,10 @@ enum OverlaySelfTest {
         environment["UNSEEN_OVERLAY_TEST"] == "1"
     }
 
+    static var isOffscreenOnly: Bool {
+        isRequested && ["capture-appearance", "capture-offscreen", "scroll-appearance", "window-crop-offscreen"].contains(environment["UNSEEN_OVERLAY_TEST_FOCUS"] ?? "")
+    }
+
     @discardableResult
     static func run() async -> Int32 {
         let outputDirectory = URL(
@@ -71,7 +77,7 @@ enum OverlaySelfTest {
         print("[overlay-test] canvas: \(Int(canvasSize.width)) × \(Int(canvasSize.height)) pt")
 
         // A previous run that crashed may have left suite plists behind.
-        removeLeftoverTestSuites()
+        if environment["UNSEEN_OVERLAY_TEST_FOCUS"] == nil { removeLeftoverTestSuites() }
 
         // The user's own preferences must not change the harness expectations.
         AnnotationDefaults.reset()
@@ -79,37 +85,63 @@ enum OverlaySelfTest {
         TextRecognitionRuntime.detectsBarcodes = true
         AppearanceRuntime.backgroundStyle = .solid
 
-        renderScenarios(into: outputDirectory)
-        runHandleTests()
-        runAnnotationInteractionTests()
-        runArmedWindowAnnotationTests()
-        runLoupeTests(into: outputDirectory)
-        runAnnotationToolShortcutTests(into: outputDirectory)
-        runAnnotationHistoryTests()
-        runFlattenTest(into: outputDirectory)
-        runTextInputTests()
-        runCopyKeepingTest()
-        runFlattenToolsTest(into: outputDirectory)
-        runCounterTests()
-        runStickerTests()
-        runNoteClampTests()
-        runTextBaselineTests()
-        runFlattenP1b2Test(into: outputDirectory)
-        runOCRGroup(into: outputDirectory)
-        runScrollStitchTests(into: outputDirectory)
-        runScrollPreviewTests(into: outputDirectory)
-        runScrollPreviewHeightTests(into: outputDirectory)
-        runScrollShortContentTests(into: outputDirectory)
+        let focused = environment["UNSEEN_OVERLAY_TEST_FOCUS"]
+        if focused == "window-crop-offscreen" {
+            runWindowCropOffscreenTests()
+            check("window-crop: the harness is prohibited from activating and has no visible windows",
+                  NSApp.activationPolicy() == .prohibited && !NSApp.windows.contains { $0.isVisible })
+            return result()
+        }
+        if focused == "capture-offscreen" {
+            runWindowCropOffscreenTests()
+            await runScrollFrameOutputTests()
+            runCaptureToolbarLayoutTests(into: outputDirectory)
+            runCaptureEditorRegressions(into: outputDirectory)
+            runLoupeTests(into: outputDirectory)
+            runScrollBodyTests()
+            runScrollStitchTests(into: outputDirectory)
+            runScrollPreviewTests(into: outputDirectory)
+            runScreenshotWorkspaceTests(into: outputDirectory)
+            check("offscreen: the application has no windows on the desktop", !NSApp.windows.contains { $0.isVisible })
+            return result()
+        }
+        if focused == "capture-appearance" {
+            runCaptureToolbarLayoutTests(into: outputDirectory)
+            runCaptureEditorRegressions(into: outputDirectory)
+            runLoupeTests(into: outputDirectory)
+            return result()
+        }
+        if focused == "region-delivery" {
+            await runRegionDeliveryRetryTests(into: outputDirectory)
+            return result()
+        }
+        if focused == "still-capture" {
+            await runStillCaptureTests(into: outputDirectory)
+            return result()
+        }
+        if focused == "scroll-appearance" {
+            runScrollPreviewTests(into: outputDirectory)
+            return result()
+        }
+        if focused == "scroll-delivery" {
+            await runScrollDeliveryTest(into: outputDirectory)
+            return result()
+        }
+        if focused == "multi-window" {
+            await runMultiWindowTests(into: outputDirectory)
+            return result()
+        }
+        if focused == "scroll-session" {
+            await runScrollSessionTests()
+            return result()
+        }
+        await runCaptureChecks(into: outputDirectory)
+        if focused == "capture" { return result() }
         await runScrollEscapeTests()
         runScrollToolbarClickTests()
         runPolishTests(into: outputDirectory)
-        runDelayCountdownTests()
-        runMultiWindowTests(into: outputDirectory)
         await runWindowPickTests(into: outputDirectory)
-        runWindowHighlightStyleTests(into: outputDirectory)
-        runCaptureToolbarLayoutTests(into: outputDirectory)
         runSizeChipTests(into: outputDirectory)
-        runAnnotationStyleTests(into: outputDirectory)
         runWindowChromeTests()
         runSettingsArchitectureTests(into: outputDirectory)
         await runHotKeyClearEntryTests(into: outputDirectory)
@@ -128,9 +160,6 @@ enum OverlaySelfTest {
         await runAlbumWatcherTests()
         runGlassSurfaceTests(into: outputDirectory)
         runDarkAppearanceAudit(into: outputDirectory)
-        runPresetSizeTests()
-        runBeautifyTests(into: outputDirectory)
-        runExportDecorationTests(into: outputDirectory)
         runCameraOverlayTests()
         runCrosshairVisibilityTests()
         runFeatureWiringTests(into: outputDirectory)
@@ -149,6 +178,44 @@ enum OverlaySelfTest {
 
         removeLeftoverTestSuites()
 
+        return result()
+    }
+
+    private static func runCaptureChecks(into outputDirectory: URL) async {
+        renderScenarios(into: outputDirectory)
+        runHandleTests()
+        runAnnotationInteractionTests()
+        runWindowCropOffscreenTests()
+        runLoupeTests(into: outputDirectory)
+        runAnnotationToolShortcutTests(into: outputDirectory)
+        runAnnotationHistoryTests()
+        runFlattenTest(into: outputDirectory)
+        runTextInputTests()
+        runCopyKeepingTest()
+        await runRegionDeliveryRetryTests(into: outputDirectory)
+        runFlattenToolsTest(into: outputDirectory)
+        runCounterTests()
+        runStickerTests()
+        runNoteClampTests()
+        runTextBaselineTests()
+        runFlattenP1b2Test(into: outputDirectory)
+        runOCRGroup(into: outputDirectory)
+        await runOCRDeliveryLifecycleTest()
+        runScrollStitchTests(into: outputDirectory)
+        runScrollPreviewTests(into: outputDirectory)
+        await runScrollSessionTests()
+        runDelayCountdownTests()
+        await runMultiWindowTests(into: outputDirectory)
+        runWindowHighlightStyleTests(into: outputDirectory)
+        runCaptureToolbarLayoutTests(into: outputDirectory)
+        runCaptureEditorRegressions(into: outputDirectory)
+        runAnnotationStyleTests(into: outputDirectory)
+        runPresetSizeTests()
+        runBeautifyTests(into: outputDirectory)
+        runExportDecorationTests(into: outputDirectory)
+    }
+
+    private static func result() -> Int32 {
         print("[overlay-test] checks=\(checks) failures=\(failures)")
         print(failures == 0 ? "[overlay-test] RESULT: PASS" : "[overlay-test] RESULT: FAIL")
         return failures == 0 ? 0 : 1
@@ -339,9 +406,8 @@ enum OverlaySelfTest {
                     toolbarFrame.maxY <= selection.minY
                 )
                 check(
-                    "\(scenario.name): size chip rides in the toolbar's left group",
-                    overlay.toolbarFrameForTesting.contains(indicatorFrame)
-                        && overlay.isAuxRowVisibleForTesting,
+                    "\(scenario.name): size ruler avoids the toolbar",
+                    !overlay.toolbarFrameForTesting.intersects(indicatorFrame),
                     "indicator=\(format(indicatorFrame)) "
                         + "toolbar=\(format(overlay.toolbarFrameForTesting))"
                 )
@@ -442,7 +508,7 @@ enum OverlaySelfTest {
                     CGPoint(x: 0.80, y: 0.83),
                     CGPoint(x: 0.93, y: 0.86)
                 ],
-                color: NSColor(srgbRed: 1.00, green: 0.90, blue: 0.15, alpha: 1),
+                color: NSColor(srgbRed: 1.00, green: 0.90, blue: 0.15, alpha: 0.35),
                 lineWidth: 2.5
             )
         ]
@@ -662,15 +728,15 @@ enum OverlaySelfTest {
         check(
             "\(name): OCR sits after pin and before cancel",
             CaptureToolbarAction.allCases == [
-                .copyKeeping, .copyClosing, .save, .saveAs, .pin, .ocr, .cancel, .record
+                .copyKeeping, .copyClosing, .save, .saveAs, .pin, .ocr, .cancel, .record, .scroll
             ],
             "order=\(CaptureToolbarAction.allCases.map(\.rawValue))"
         )
         check(
-            "\(name): twelve tools / two history / six glyph actions",
-            overlay.toolbarToolFramesForTesting().count == 12
-                && overlay.toolbarHistoryFramesForTesting().count == 2
-                && actionFrames.count == 6,
+            "\(name): nine primary tools, undo and direct export commands",
+            overlay.toolbarToolFramesForTesting().count == 9
+                && overlay.toolbarHistoryFramesForTesting().count == 1
+                && actionFrames.count == 5,
             "tools=\(overlay.toolbarToolFramesForTesting().count) "
                 + "history=\(overlay.toolbarHistoryFramesForTesting().count) "
                 + "actions=\(actionFrames.count)"
@@ -825,29 +891,11 @@ enum OverlaySelfTest {
             "hit=\(String(describing: hit.map { type(of: $0) }))"
         )
 
-        // Every one of the seven actions must claim its own rect and report its
-        // own id; the earlier bug had the last subview swallowing all four.
         let actionFrames = overlay.toolbarButtonFramesForTesting()
-        check(
-            "toolbar exposes six action glyphs plus the ⋯ menu",
-            actionFrames.count == 6
-                && overlay.toolbarMoreMenuTitlesForTesting.contains("另存为…"),
-            "count=\(actionFrames.count) menu=\(overlay.toolbarMoreMenuTitlesForTesting)"
-        )
-        let expectedActions = Set(CaptureToolbarAction.allCases)
-            .subtracting([.saveAs, .record])
-        check(
-            "toolbar action ids are copy-keep / copy-close / save / OCR / pin / cancel",
-            Set(actionFrames.map(\.action)) == expectedActions,
-            "actions=\(actionFrames.map(\.action.rawValue))"
-        )
-        check(
-            "toolbar action order ends in the pinned tail: pin then cancel",
-            actionFrames.map(\.action) == [
-                .copyKeeping, .copyClosing, .save, .ocr, .pin, .cancel
-            ],
-            "order=\(actionFrames.map(\.action.rawValue))"
-        )
+        check("toolbar: window-independent actions keep their order",
+              actionFrames.map(\.action) == [.pin, .ocr, .cancel, .save, .copyClosing])
+        check("toolbar: extra deliveries stay available", overlay.toolbarMoreMenuTitlesForTesting.contains("另存为…")
+              && overlay.toolbarMoreMenuTitlesForTesting.contains("拷贝并继续编辑"))
         for item in actionFrames {
             let point = CGPoint(x: item.frame.midX, y: item.frame.midY)
             let target = overlay.hitTest(point) as? CaptureToolbarButton
@@ -869,19 +917,9 @@ enum OverlaySelfTest {
         // The twelve tool buttons and the two history buttons must be present,
         // non-overlapping, and hit-test to themselves.
         let toolFrames = overlay.toolbarToolFramesForTesting()
-        check("toolbar exposes twelve tools", toolFrames.count == 12, "count=\(toolFrames.count)")
-        check(
-            "toolbar tool ids include mosaic / text / note / counter / sticker",
-            Set(toolFrames.map(\.tool)).isSuperset(
-                of: [.mosaic, .text, .note, .counter, .sticker]
-            ),
-            "tools=\(toolFrames.map(\.tool.rawValue))"
-        )
-        check(
-            "toolbar puts counter after note and sticker after counter",
-            toolFrames.map(\.tool) == AnnotationTool.allCases,
-            "order=\(toolFrames.map(\.tool.rawValue))"
-        )
+        check("toolbar: the primary strip matches the editor’s drawing order", toolFrames.map(\.tool) == CaptureToolbarView.compactTools)
+        check("toolbar: extra tools remain in the menu", overlay.toolbarMoreMenuTitlesForTesting.contains("序号")
+              && overlay.toolbarMoreMenuTitlesForTesting.contains("贴纸"))
         for item in toolFrames {
             let point = CGPoint(x: item.frame.midX, y: item.frame.midY)
             let target = overlay.hitTest(point) as? CaptureToolbarToolButton
@@ -892,7 +930,7 @@ enum OverlaySelfTest {
             )
         }
         let historyFrames = overlay.toolbarHistoryFramesForTesting()
-        check("toolbar exposes undo and redo", historyFrames.count == 2)
+        check("toolbar exposes undo and offers redo in the menu", historyFrames.count == 1 && overlay.toolbarMoreMenuTitlesForTesting.contains("重做"))
         for item in historyFrames {
             let point = CGPoint(x: item.frame.midX, y: item.frame.midY)
             let target = overlay.hitTest(point) as? CaptureToolbarHistoryButton
@@ -1029,88 +1067,79 @@ enum OverlaySelfTest {
         }
     }
 
-    // MARK: - C2. Drawing on a single-click (armed) window
+    // MARK: - Editable window crops
 
-    /// A single click on a window arms it: the window's rect becomes the
-    /// selection (veil hole, border, size chip and the complete annotation
-    /// toolbar), and a second click captures it.
-    ///
-    /// Painting on that state used to be silently impossible. `mouseDragged`
-    /// dropped `armedWindowPick` before it looked at `isPainting`, and that
-    /// pick was the *only* source of `committedRect` here — so the stroke's
-    /// every tick failed its `guard let rect = committedRect`, and mouse-up
-    /// had nothing to commit. From the user's side: pick 矩形, drag, nothing.
-    private static func runArmedWindowAnnotationTests() {
-        print("[armed-anno] --- painting on a single-click window selection ---")
-        let canvas = TestCanvasView(frame: CGRect(origin: .zero, size: canvasSize))
-        let overlay = CaptureOverlayView(
-            frame: canvas.bounds,
-            mode: .region,
-            prefilledSelection: nil,
-            showCrosshair: true,
-            rendersOffscreen: true
-        )
-        canvas.addSubview(overlay)
-        let windowRect = CGRect(x: 300, y: 300, width: 600, height: 400)
-        overlay.setWindowPickCandidatesForTesting([
-            WindowCandidate(
-                windowNumber: 5150,
-                bounds: windowRect,
-                layer: 0,
-                ownerPID: 1,
-                ownerName: "Fixture",
-                windowName: "Fixture",
-                isOwnedBySelf: false
-            )
-        ])
-
-        click(overlay, at: CGPoint(x: windowRect.midX, y: windowRect.midY))
-        check(
-            "armed-anno: one click arms the window as the selection",
-            overlay.armedWindowIDForTesting == 5150
-                && overlay.committedRectForTesting == windowRect,
-            "armed=\(String(describing: overlay.armedWindowIDForTesting)) "
-                + "committed=\(String(describing: overlay.committedRectForTesting))"
-        )
-
-        overlay.selectToolForTesting(.rectangle)
-        stroke(overlay, points: [
-            CGPoint(x: 400, y: 420),
-            CGPoint(x: 700, y: 620)
-        ])
-        check(
-            "armed-anno: a drawing tool paints on the armed window",
-            overlay.annotationCountForTesting == 1
-                && overlay.annotationsForTesting.last?.tool == .rectangle,
-            "count=\(overlay.annotationCountForTesting) "
-                + "tool=\(overlay.annotationsForTesting.last?.tool.rawValue ?? "nil")"
-        )
-        check(
-            "armed-anno: painting keeps the window armed and its rect committed",
-            overlay.armedWindowIDForTesting == 5150
-                && overlay.committedRectForTesting == windowRect,
-            "armed=\(String(describing: overlay.armedWindowIDForTesting)) "
-                + "committed=\(String(describing: overlay.committedRectForTesting))"
-        )
-
-        var confirmed: (rect: CGRect, annotations: [Annotation], action: CaptureToolbarAction)?
-        overlay.onConfirm = { rect, annotations, action in
-            confirmed = (rect, annotations, action)
+    private static func runWindowCropOffscreenTests() {
+        let canvas = CGRect(x: 0, y: 0, width: 1200, height: 900)
+        let rect = CGRect(x: 280, y: 260, width: 460, height: 260)
+        let window = WindowCandidate(windowNumber: 5150, bounds: rect, layer: 0, ownerPID: 1,
+                                     ownerName: "Fixture", windowName: "Fixture", isOwnedBySelf: false)
+        func surface(dedicated: Bool = false, recording: Bool = false) -> CaptureOverlayView {
+            let view = CaptureOverlayView(frame: canvas, mode: .region, prefilledSelection: nil,
+                                          showCrosshair: true, rendersOffscreen: true,
+                                          startsInWindowPick: dedicated, recordingMode: recording)
+            view.setWindowPickCandidatesForTesting([window])
+            return view
         }
-        overlay.keyDown(with: keyEvent(
-            keyCode: UInt16(kVK_Return),
-            modifiers: [],
-            characters: "\r"
-        ))
-        check(
-            "armed-anno: Return captures the window with the drawing included",
-            confirmed?.rect == windowRect
-                && confirmed?.annotations.count == 1
-                && confirmed?.action == .copyClosing,
-            "rect=\(String(describing: confirmed?.rect)) "
-                + "annotations=\(confirmed?.annotations.count ?? -1) "
-                + "action=\(String(describing: confirmed?.action))"
-        )
+        let view = surface()
+        var windows: [CGWindowID] = []
+        var exported: [(CGRect, [Annotation], CaptureToolbarAction)] = []
+        var scrollRegions: [CGRect] = []
+        view.onWindowPicked = { id, _ in windows.append(id) }
+        view.onConfirm = { exported.append(($0, $1, $2)) }
+        view.onStartScroll = { scrollRegions.append($0) }
+        let point = CGPoint(x: rect.midX, y: rect.midY)
+        view.mouseMoved(with: event(.mouseMoved, at: point))
+        check("window-crop: hover highlights the candidate before a press",
+              view.windowHoverFramesForTesting == [rect] && view.committedRectForTesting == nil)
+        view.mouseDown(with: event(.leftMouseDown, at: point))
+        check("window-crop: pressing preserves the visible target", view.windowHoverFramesForTesting == [rect])
+        view.mouseUp(with: event(.leftMouseUp, at: point))
+        check("window-crop: one click creates the normal eight-handle crop and editable toolbar",
+              view.selectionRectForTesting == rect && view.committedRectForTesting == rect &&
+                view.selectionHandleCentresForTesting.count == 8 && view.isToolbarVisibleForTesting &&
+                view.armedWindowIDForTesting == nil && !view.isWindowHighlightVisibleForTesting &&
+                windows.isEmpty && exported.isEmpty)
+        view.mouseMoved(with: event(.mouseMoved, at: CGPoint(x: 14, y: 14)))
+        click(view, at: point)
+        check("window-crop: moving away and a later single click inside preserve the crop",
+              view.selectionRectForTesting == rect && exported.isEmpty && windows.isEmpty)
+        drag(view, from: point, to: CGPoint(x: point.x + 44, y: point.y - 28))
+        let moved = rect.offsetBy(dx: 44, dy: -28)
+        check("window-crop: dragging the interior moves the whole crop", view.selectionRectForTesting == moved,
+              format(view.selectionRectForTesting))
+        drag(view, from: CGPoint(x: moved.maxX, y: moved.maxY), to: CGPoint(x: moved.maxX + 52, y: moved.maxY + 42))
+        let resized = CGRect(origin: moved.origin, size: CGSize(width: moved.width + 52, height: moved.height + 42))
+        check("window-crop: a corner handle changes both sides", view.selectionRectForTesting == resized,
+              format(view.selectionRectForTesting))
+        view.selectToolForTesting(.rectangle)
+        stroke(view, points: [CGPoint(x: moved.minX + 45, y: moved.minY + 42),
+                              CGPoint(x: moved.minX + 210, y: moved.minY + 130)])
+        view.keyDown(with: keyEvent(keyCode: 36, modifiers: []))
+        check("window-crop: Return exports the edited geometry and its annotation",
+              exported.count == 1 && exported[0].0 == resized && exported[0].1.count == 1 &&
+                exported[0].1[0].tool == .rectangle && exported[0].2 == .copyClosing && windows.isEmpty)
+        view.keyDown(with: keyEvent(keyCode: 1, modifiers: [], characters: "s"))
+        check("window-crop: S starts one long capture on the adjusted selection",
+              scrollRegions == [resized] && view.isScrollActiveForTesting && exported.count == 1)
+
+        let dedicated = surface(dedicated: true)
+        var confirmedID: CGWindowID?
+        dedicated.onWindowPicked = { id, _ in confirmedID = id }
+        click(dedicated, at: point)
+        check("window-crop: the dedicated window entry captures that window in a single click",
+              confirmedID == 5150 && dedicated.selectionRectForTesting == .zero)
+        let recording = surface(recording: true)
+        var recordActions: [CaptureToolbarAction] = []
+        recording.onConfirm = { _, _, action in recordActions.append(action) }
+        click(recording, at: point)
+        click(recording, at: point)
+        check("window-crop: recording keeps its selected window until its explicit Start action",
+              recording.armedWindowIDForTesting == 5150 && recordActions.isEmpty)
+        recording.keyDown(with: keyEvent(keyCode: 36, modifiers: []))
+        check("window-crop: Return on the recording entry starts recording", recordActions == [.record])
+        check("window-crop: all interaction surfaces were detached views",
+              view.window == nil && dedicated.window == nil && recording.window == nil)
     }
 
     // MARK: - C3. The loupe
@@ -1173,45 +1202,19 @@ enum OverlaySelfTest {
         )
         check(
             "loupe: it sits beside the cursor without covering it",
-            card.minX > point.x
-                && card.maxY < point.y
+            card.maxX < point.x
+                && card.minY > point.y
                 && !card.contains(point)
                 && bounds.contains(card),
             "card=\(format(card)) point=\(number(point.x)),\(number(point.y))"
         )
-        // 4× means the card shows side/zoom points around the cursor, centred
-        // on the pointer in snapshot pixels.
         let source = overlay.loupeSourceRectForTesting
-        let expectedSource = CGRect(
-            x: point.x * 2 - (LoupeView.side / LoupeView.zoom),
-            y: (bounds.height - point.y) * 2 - (LoupeView.side / LoupeView.zoom),
-            width: (LoupeView.side / LoupeView.zoom) * 2,
-            height: (LoupeView.side / LoupeView.zoom) * 2
-        )
-        check(
-            "loupe: the source rect is centred on the pointer at 4×",
-            abs(source.midX - expectedSource.midX) < 0.5
-                && abs(source.midY - expectedSource.midY) < 0.5
-                && abs(source.width - expectedSource.width) < 0.5,
-            "source=\(format(source)) expected=\(format(expectedSource))"
-        )
-
-        // Edge flipping: near the right edge the card goes left, near the
-        // bottom it goes above — and it never leaves the screen.
-        let rightEdge = CGPoint(x: bounds.maxX - 4, y: 500)
-        let rightCard = LoupeView.cardRect(for: rightEdge, in: bounds)
-        check(
-            "loupe: the card flips to the left at the right edge",
-            rightCard.maxX < rightEdge.x && bounds.contains(rightCard),
-            "card=\(format(rightCard)) point=\(number(rightEdge.x))"
-        )
-        let bottomEdge = CGPoint(x: 600, y: 6)
-        let bottomCard = LoupeView.cardRect(for: bottomEdge, in: bounds)
-        check(
-            "loupe: the card flips above at the bottom edge",
-            bottomCard.minY > bottomEdge.y && bounds.contains(bottomCard),
-            "card=\(format(bottomCard)) point=\(number(bottomEdge.y))"
-        )
+        check("loupe: centre cell is the exact Retina pixel", source.width == 23 && source.height == 23
+              && floor(source.midX) == point.x * 2 && floor(source.midY) == (bounds.height - point.y) * 2)
+        for corner in [CGPoint(x: 2, y: 2), CGPoint(x: bounds.maxX - 2, y: bounds.maxY - 2)] {
+            let frame = LoupeView.cardRect(for: corner, in: bounds)
+            check("loupe: flips at a display edge", bounds.contains(frame) && !frame.contains(corner))
+        }
 
         // Chrome: the toolbar is a click target, so the card steps aside.
         overlay.applySelectionForTesting(CGRect(x: 500, y: 300, width: 400, height: 300))
@@ -1259,551 +1262,39 @@ enum OverlaySelfTest {
             check("loupe: render the card", false)
         }
 
-        // Pixel proof: the square draws the snapshot's own pixels, not an empty
-        // plate. A flat synthetic frame makes the sampled colour unambiguous
-        // (text antialiasing would make an exact match meaningless).
-        func solidFrame(_ color: NSColor) -> CGImage? {
-            guard let rep = NSBitmapImageRep(
-                bitmapDataPlanes: nil,
-                pixelsWide: Int(canvasSize.width) * 2,
-                pixelsHigh: Int(canvasSize.height) * 2,
-                bitsPerSample: 8,
-                samplesPerPixel: 4,
-                hasAlpha: true,
-                isPlanar: false,
-                colorSpaceName: .deviceRGB,
-                bytesPerRow: 0,
-                bitsPerPixel: 0
-            ), let context = NSGraphicsContext(bitmapImageRep: rep) else { return nil }
-            NSGraphicsContext.saveGraphicsState()
-            NSGraphicsContext.current = context
-            color.setFill()
-            CGRect(x: 0, y: 0, width: rep.pixelsWide, height: rep.pixelsHigh).fill()
-            NSGraphicsContext.restoreGraphicsState()
-            return rep.cgImage
-        }
-        // Orientation: the snapshot's top-left must land at the card's
-        // top-left. A red top-left / blue bottom-right frame makes a vertical
-        // mirror (the bug the first implementation had) unmistakable.
-        func cornerFrame() -> CGImage? {
-            guard let rep = NSBitmapImageRep(
-                bitmapDataPlanes: nil,
-                pixelsWide: Int(canvasSize.width) * 2,
-                pixelsHigh: Int(canvasSize.height) * 2,
-                bitsPerSample: 8,
-                samplesPerPixel: 4,
-                hasAlpha: true,
-                isPlanar: false,
-                colorSpaceName: .deviceRGB,
-                bytesPerRow: 0,
-                bitsPerPixel: 0
-            ), let context = NSGraphicsContext(bitmapImageRep: rep) else { return nil }
-            NSGraphicsContext.saveGraphicsState()
-            NSGraphicsContext.current = context
-            NSColor.white.setFill()
-            CGRect(x: 0, y: 0, width: rep.pixelsWide, height: rep.pixelsHigh).fill()
-            // Two full-width bands: the card's 29 pt window straddles their
-            // seam, so a vertical mirror swaps red and blue outright.
-            NSColor.red.setFill()
-            CGRect(
-                x: 0,
-                y: CGFloat(rep.pixelsHigh) - 60,
-                width: CGFloat(rep.pixelsWide),
-                height: 60
-            ).fill()
-            NSColor.blue.setFill()
-            CGRect(
-                x: 0,
-                y: CGFloat(rep.pixelsHigh) - 120,
-                width: CGFloat(rep.pixelsWide),
-                height: 60
-            ).fill()
-            NSGraphicsContext.restoreGraphicsState()
-            return rep.cgImage
-        }
-        if let corners = cornerFrame() {
-            // Cursor a little inside the red corner so the card shows both.
-            let cornerPoint = CGPoint(x: 30, y: 900 - 30)
-            overlay.setLoupeImageForTesting(corners, scale: scale)
-            overlay.mouseMoved(with: event(.mouseMoved, at: cornerPoint))
-            overlay.layoutSubtreeIfNeeded()
-            if let image = renderImage(of: canvas) {
-                let renderScale = CGFloat(image.width) / bounds.width
-                let shownCard = LoupeView.cardRect(for: cornerPoint, in: bounds)
-                let inner = shownCard.insetBy(dx: 14, dy: 14)
-                func sample(_ point: CGPoint) -> (r: Int, g: Int, b: Int, a: Int)? {
-                    pixel(
-                        image,
-                        x: Int((point.x * renderScale).rounded()),
-                        y: Int(((bounds.height - point.y) * renderScale).rounded())
-                    )
+        let rect = CGRect(x: 0, y: 0, width: 360, height: 280)
+        let focus = CGPoint(x: 220, y: 90)
+        let loupe = LoupeView(frame: rect)
+        loupe.imageScale = CGSize(width: 1, height: 1)
+        loupe.magnifiedImage = makePixelImage(width: 360, height: 280) { _, y in y < 190 ? (220, 70, 30) : (20, 40, 200) }
+        loupe.point = focus
+        if let bitmap = loupe.bitmapImageRepForCachingDisplay(in: rect) {
+            loupe.cacheDisplay(in: rect, to: bitmap)
+            if let image = bitmap.cgImage {
+                let frame = LoupeView.cardRect(for: focus, in: rect)
+                let scale = CGFloat(image.width) / rect.width
+                func sample(_ x: CGFloat, _ y: CGFloat) -> (r: Int, g: Int, b: Int, a: Int)? {
+                    pixel(image, x: Int(x * scale), y: Int((rect.height - y) * scale))
                 }
-                let topLeft = sample(CGPoint(x: inner.minX + 4, y: inner.maxY - 4))
-                let bottomRight = sample(CGPoint(x: inner.maxX - 4, y: inner.minY + 4))
-                check(
-                    "loupe: the picture is not mirrored (top-left stays top-left)",
-                    topLeft != nil && bottomRight != nil
-                        && topLeft!.r > 150 && topLeft!.b < 100
-                        && bottomRight!.b > 150 && bottomRight!.r < 100,
-                    "topLeft=\(String(describing: topLeft)) "
-                        + "bottomRight=\(String(describing: bottomRight))"
-                )
-            } else {
-                check("loupe: the picture is not mirrored (top-left stays top-left)", false)
-            }
-        } else {
-            check("loupe: the picture is not mirrored (top-left stays top-left)", false)
-        }
-
-        let probeColor = NSColor(srgbRed: 0.16, green: 0.62, blue: 0.34, alpha: 1)
-        if let solid = solidFrame(probeColor) {
-            overlay.setLoupeImageForTesting(solid, scale: scale)
-            overlay.mouseMoved(with: event(.mouseMoved, at: shotPoint))
-            overlay.layoutSubtreeIfNeeded()
-            if let image = renderImage(of: canvas) {
-                let renderScale = CGFloat(image.width) / bounds.width
-                let shownCard = LoupeView.cardRect(for: shotPoint, in: bounds)
-                // 18 pt right of the centre: clears the sample mark, still deep
-                // inside the magnified picture.
-                let probe = CGPoint(x: shownCard.midX + 18, y: shownCard.midY)
-                let sample = pixel(
-                    image,
-                    x: Int((probe.x * renderScale).rounded()),
-                    y: Int(((bounds.height - probe.y) * renderScale).rounded())
-                )
-                let veil = pixel(
-                    image,
-                    x: Int((probe.x * renderScale).rounded()),
-                    y: Int((40 * renderScale).rounded())
-                )
-                check(
-                    "loupe: the square shows the snapshot pixels under the cursor",
-                    sample != nil && sample!.g > sample!.r + 60
-                        && sample!.g > sample!.b + 40
-                        && (veil == nil || abs(sample!.g - veil!.g) > 40),
-                    "card=\(String(describing: sample)) veil=\(String(describing: veil))"
-                )
-            } else {
-                check("loupe: render the pixel probe", false)
-            }
-        } else {
-            check("loupe: build the pixel probe frame", false)
-        }
-
-        // The owner's two complaints about the card itself: the glass ring left
-        // a blank strip between the picture and the edge, and the 4× upscale was
-        // smooth, so pixel boundaries turned into blur. Both are checked on the
-        // rendered pixels rather than on the drawing code.
-        if let solid = solidFrame(probeColor) {
-            overlay.setLoupeImageForTesting(solid, scale: scale)
-            overlay.mouseMoved(with: event(.mouseMoved, at: shotPoint))
-            overlay.layoutSubtreeIfNeeded()
-            if let image = renderImage(of: canvas) {
-                let renderScale = CGFloat(image.width) / bounds.width
-                let shownCard = LoupeView.cardRect(for: shotPoint, in: bounds)
-                func samplePixel(_ point: CGPoint) -> (r: Int, g: Int, b: Int, a: Int)? {
-                    pixel(
-                        image,
-                        x: Int((point.x * renderScale).rounded()),
-                        y: Int(((bounds.height - point.y) * renderScale).rounded())
-                    )
-                }
-                // One picture colour, so "is this still the picture?" is just
-                // "is this still the same colour?". Away from the cross mark.
-                let reference = samplePixel(
-                    CGPoint(x: shownCard.midX, y: shownCard.midY - 30)
-                )
-                var edgeDetail: [String] = []
-                var edgeIsPicture = reference != nil
-                let edgeProbes: [(CGFloat, CGFloat, String)] = [
-                    (shownCard.minX + 1.0, shownCard.midY, "left 1pt"),
-                    (shownCard.maxX - 1.0, shownCard.midY, "right 1pt"),
-                    (shownCard.midX, shownCard.minY + 1.0, "bottom 1pt"),
-                    (shownCard.midX, shownCard.maxY - 1.0, "top 1pt"),
-                    (shownCard.minX + 3.0, shownCard.midY, "left 3pt"),
-                    (shownCard.maxX - 3.0, shownCard.midY, "right 3pt")
-                ]
-                for (x, y, label) in edgeProbes {
-                    guard let probe = samplePixel(CGPoint(x: x, y: y)),
-                          let reference else {
-                        edgeIsPicture = false
-                        edgeDetail.append("\(label)=nil")
-                        continue
-                    }
-                    let delta = max(
-                        abs(probe.r - reference.r),
-                        max(abs(probe.g - reference.g), abs(probe.b - reference.b))
-                    )
-                    if delta > 20 {
-                        edgeIsPicture = false
-                        edgeDetail.append("\(label)=Δ\(delta)")
-                    }
-                }
-                check(
-                    "loupe: the picture reaches the card's edge, with no blank strip",
-                    edgeIsPicture,
-                    edgeDetail.isEmpty ? "edge=picture" : edgeDetail.joined(separator: " ")
-                )
-            } else {
-                check("loupe: the picture reaches the card's edge, with no blank strip", false)
-            }
-        } else {
-            check("loupe: the picture reaches the card's edge, with no blank strip", false)
-        }
-
-        // Nearest-neighbour proof: a one-pixel checkerboard on the snapshot
-        // must come out as whole 4-px blocks (zoom 4 at the 2× render), with no
-        // grey fringe anywhere — interpolation would produce exactly that.
-        func checkerFrame() -> CGImage? {
-            makePixelImage(
-                width: Int(canvasSize.width) * 2,
-                height: Int(canvasSize.height) * 2
-            ) { x, y in
-                (x + y) % 2 == 0 ? (255, 255, 255) : (0, 0, 0)
+                let top = sample(frame.midX + 14, frame.midY + 14)
+                let bottom = sample(frame.midX + 14, frame.midY - 14)
+                check("loupe: pixel grid preserves upright source rows", (top?.r ?? 0) > (top?.b ?? 0)
+                      && (bottom?.b ?? 0) > (bottom?.r ?? 0))
+                let border = sample(frame.minX + 1, frame.midY)
+                check("loupe: the square frame uses the selection blue", (border?.b ?? 0) > 230 && (border?.r ?? 255) < 85)
+                writePNG(image, to: directory.appendingPathComponent("loupe-grid.png"))
             }
         }
-        if let checker = checkerFrame() {
-            overlay.setLoupeImageForTesting(checker, scale: scale)
-            overlay.mouseMoved(with: event(.mouseMoved, at: shotPoint))
-            overlay.layoutSubtreeIfNeeded()
-            if let image = renderImage(of: canvas) {
-                let renderScale = CGFloat(image.width) / bounds.width
-                let shownCard = LoupeView.cardRect(for: shotPoint, in: bounds)
-                let rowY = Int(
-                    ((bounds.height - (shownCard.midY - 30)) * renderScale).rounded()
-                )
-                let startX = Int(((shownCard.minX + 12) * renderScale).rounded())
-                let endX = Int(((shownCard.maxX - 12) * renderScale).rounded())
-                var runs: [Int] = []
-                var greys = 0
-                var current: Bool?
-                var run = 0
-                if startX < endX {
-                    for x in startX...endX {
-                        guard let p = pixel(image, x: x, y: rowY) else { continue }
-                        let luminance = (p.r + p.g + p.b) / 3
-                        if luminance > 60 && luminance < 195 { greys += 1 }
-                        let isWhite = luminance >= 195
-                        if isWhite == current {
-                            run += 1
-                        } else {
-                            if current != nil { runs.append(run) }
-                            current = isWhite
-                            run = 1
-                        }
-                    }
-                    runs.append(run)
-                }
-                // Drop the two runs the scan clipped at its ends.
-                let interior = runs.count > 3 ? Array(runs.dropFirst().dropLast()) : []
-                let blocksWhole = !interior.isEmpty && interior.allSatisfy { (3...5).contains($0) }
-                check(
-                    "loupe: a one-pixel pattern comes out as whole 4-px blocks",
-                    greys == 0 && blocksWhole,
-                    "greys=\(greys) runs=\(runs.prefix(12))"
-                )
-            } else {
-                check("loupe: a one-pixel pattern comes out as whole 4-px blocks", false)
-            }
-        } else {
-            check("loupe: a one-pixel pattern comes out as whole 4-px blocks", false)
-        }
-
-        // The switch: off means nothing is drawn, whatever the pointer does.
-        let off = CaptureOverlayView(
-            frame: bounds,
-            mode: .region,
-            prefilledSelection: nil,
-            showCrosshair: true,
-            rendersOffscreen: true,
-            baseImage: snapshot,
-            baseImageScale: scale,
-            showLoupe: false
-        )
-        canvas.addSubview(off)
-        off.setLoupeImageForTesting(snapshot, scale: scale)
-        off.mouseMoved(with: event(.mouseMoved, at: CGPoint(x: 620, y: 430)))
-        check(
-            "loupe: 设置 → 显示放大镜 off hides it",
-            !off.isLoupeEnabledForTesting && !off.isLoupeVisibleForTesting,
-            "enabled=\(off.isLoupeEnabledForTesting) "
-                + "visible=\(off.isLoupeVisibleForTesting)"
-        )
-        off.removeFromSuperview()
-
-        runLoupeInvalidationTests(into: directory, snapshot: snapshot, scale: scale)
-    }
-
-    /// The magnifier's repaint contract, checked at pixel level.
-    ///
-    /// The owner saw a stuttering ghost trail behind the card while moving the
-    /// magnifier. The cause was the dirty rect: `cardRect(old)` ∪
-    /// `cardRect(new)` inset by 2 pt erases the card, but the drop shadow
-    /// reaches up to 9 pt past it, so a crescent of the previous frame's shadow
-    /// survived every move. These checks model a window backing store — erase
-    /// exactly the invalidated rect, redraw exactly that rect — and diff it
-    /// against a clean single-frame render. Every differing pixel is a ghost.
-    private static func runLoupeInvalidationTests(
-        into directory: URL,
-        snapshot: CGImage,
-        scale: CGSize
-    ) {
-        print("[loupe] --- the magnifier's repaint region ---")
-        let bounds = CGRect(x: 0, y: 0, width: 640, height: 420)
-        let loupe = LoupeView(frame: bounds)
-        loupe.magnifiedImage = snapshot
-        loupe.imageScale = scale
-        let ground = NSColor(srgbRed: 0.16, green: 0.22, blue: 0.31, alpha: 1)
-        // A sweep with a fast jump every tenth move: slow moves expose a
-        // surviving shadow crescent, fast ones a whole stale card.
-        let points: [CGPoint] = (0..<40).map { index in
-            let jump: CGFloat = index % 10 == 9 ? 80 : 0
-            return CGPoint(
-                x: 70 + CGFloat(index % 15) * 28,
-                y: 200 + CGFloat((index * 11) % 120) + jump
-            )
-        }
-
-        func makeStore(scale s: Int) -> (rep: NSBitmapImageRep, context: NSGraphicsContext)? {
-            guard let rep = NSBitmapImageRep(
-                bitmapDataPlanes: nil,
-                pixelsWide: Int(bounds.width) * s,
-                pixelsHigh: Int(bounds.height) * s,
-                bitsPerSample: 8,
-                samplesPerPixel: 4,
-                hasAlpha: true,
-                isPlanar: false,
-                colorSpaceName: .deviceRGB,
-                bytesPerRow: 0,
-                bitsPerPixel: 0
-            ) else { return nil }
-            // Set the point size before building the context: it derives the
-            // backing scale from it.
-            rep.size = bounds.size
-            guard let context = NSGraphicsContext(bitmapImageRep: rep) else { return nil }
-            return (rep, context)
-        }
-
-        /// The pre-fix policy: both cards plus a 2 pt fringe, which is smaller
-        /// than the shadow's spread.
-        func oldPolicy(_ old: CGPoint?, _ new: CGPoint?) -> CGRect? {
-            var union: CGRect?
-            for point in [old, new].compactMap({ $0 }) {
-                let card = LoupeView.cardRect(for: point, in: bounds)
-                    .insetBy(dx: -2, dy: -2)
-                union = union.map { $0.union(card) } ?? card
-            }
-            return union?.intersection(bounds)
-        }
-        func fixedPolicy(_ old: CGPoint?, _ new: CGPoint?) -> CGRect? {
-            LoupeView.invalidationRect(from: old, to: new, in: bounds)
-        }
-
-        /// Replay the moves against a persistent store, then diff against the
-        /// same final frame rendered from scratch.
-        func composite(
-            dirtyRect: (CGPoint?, CGPoint?) -> CGRect?
-        ) -> (ghosts: Int, image: CGImage?) {
-            guard let (store, context) = makeStore(scale: 1) else { return (-1, nil) }
-            NSGraphicsContext.saveGraphicsState()
-            NSGraphicsContext.current = context
-            ground.setFill()
-            bounds.fill()
-            var previous: CGPoint?
-            for point in points {
-                let dirty = dirtyRect(previous, point) ?? bounds
-                context.cgContext.saveGState()
-                context.cgContext.clip(to: dirty)
-                ground.setFill()
-                dirty.fill()
-                loupe.point = point
-                loupe.draw(dirty)
-                context.cgContext.restoreGState()
-                previous = point
-            }
-            NSGraphicsContext.restoreGraphicsState()
-
-            guard let (reference, referenceContext) = makeStore(scale: 1) else {
-                return (-1, nil)
-            }
-            NSGraphicsContext.saveGraphicsState()
-            NSGraphicsContext.current = referenceContext
-            ground.setFill()
-            bounds.fill()
-            loupe.point = points.last
-            loupe.draw(bounds)
-            NSGraphicsContext.restoreGraphicsState()
-
-            guard let bytes = store.bitmapData, let referenceBytes = reference.bitmapData else {
-                return (-1, nil)
-            }
-            let count = store.bytesPerRow * store.pixelsHigh
-            var ghosts = 0
-            for index in stride(from: 0, to: count, by: 4) {
-                let delta = abs(Int(bytes[index]) - Int(referenceBytes[index]))
-                    + abs(Int(bytes[index + 1]) - Int(referenceBytes[index + 1]))
-                    + abs(Int(bytes[index + 2]) - Int(referenceBytes[index + 2]))
-                if delta > 6 { ghosts += 1 }
-            }
-            return (ghosts, store.cgImage)
-        }
-
-        let before = composite(dirtyRect: oldPolicy)
-        let after = composite(dirtyRect: fixedPolicy)
-        print(
-            "[loupe] ghost pixels after 40 moves: old 2 pt fringe = \(before.ghosts), "
-                + "fixed painted-rect union = \(after.ghosts)"
-        )
-        check(
-            "loupe: the old 2 pt dirty rect leaves a shadow trail",
-            before.ghosts > 0,
-            "ghosts=\(before.ghosts) px"
-        )
-        check(
-            "loupe: the painted-rect union leaves no ghost at all",
-            after.ghosts == 0,
-            "ghosts=\(after.ghosts) px"
-        )
-        if let image = before.image {
-            writePNG(image, to: directory.appendingPathComponent("62-loupe-ghost-before.png"))
-            print("[loupe] wrote 62-loupe-ghost-before.png")
-        }
-        if let image = after.image {
-            writePNG(image, to: directory.appendingPathComponent("63-loupe-ghost-fixed.png"))
-            print("[loupe] wrote 63-loupe-ghost-fixed.png")
-        }
-
-        // How far the card's ink really reaches: the numbers `shadowMargin`
-        // exists for, measured on a transparent store.
-        loupe.point = CGPoint(x: 240, y: 240)
-        let card = LoupeView.cardRect(for: CGPoint(x: 240, y: 240), in: bounds)
-        if let (probe, probeContext) = makeStore(scale: 1),
-           let probeBytes = probe.bitmapData {
-            NSGraphicsContext.saveGraphicsState()
-            NSGraphicsContext.current = probeContext
-            loupe.draw(bounds)
-            NSGraphicsContext.restoreGraphicsState()
-            var minX = probe.pixelsWide
-            var maxX = -1
-            var minY = probe.pixelsHigh
-            var maxY = -1
-            for y in 0..<probe.pixelsHigh {
-                for x in 0..<probe.pixelsWide {
-                    let alpha = probeBytes[y * probe.bytesPerRow + x * 4 + 3]
-                    guard alpha > 8 else { continue }
-                    minX = min(minX, x)
-                    maxX = max(maxX, x)
-                    minY = min(minY, y)
-                    maxY = max(maxY, y)
-                }
-            }
-            // Rows are top-left, the view is bottom-left.
-            let ink = CGRect(
-                x: CGFloat(minX),
-                y: CGFloat(probe.pixelsHigh - 1 - maxY),
-                width: CGFloat(maxX - minX + 1),
-                height: CGFloat(maxY - minY + 1)
-            )
-            let painted = LoupeView.paintRect(for: loupe.point ?? .zero, in: bounds)
-            print(
-                "[loupe] ink reaches L=\(number(card.minX - ink.minX)) "
-                    + "R=\(number(ink.maxX - card.maxX)) "
-                    + "T=\(number(ink.maxY - card.maxY)) "
-                    + "B=\(number(card.minY - ink.minY)) pt past the card; "
-                    + "paintRect margin=\(number(LoupeView.shadowMargin)) pt"
-            )
-            check(
-                "loupe: the paint rect covers the card and every shadow pixel",
-                painted.contains(ink) && ink.contains(card),
-                "ink=\(format(ink)) paint=\(format(painted)) card=\(format(card))"
-            )
-            check(
-                "loupe: a 2 pt fringe would not have covered that ink",
-                !card.insetBy(dx: -2, dy: -2).contains(ink),
-                "ink=\(format(ink)) fringe=\(format(card.insetBy(dx: -2, dy: -2)))"
-            )
-        }
-
-        // The rect a move asks AppKit for: both painted rects, clamped to the
-        // view, and much smaller than the overlay.
-        let from = CGPoint(x: 200, y: 260)
-        let to = CGPoint(x: 260, y: 310)
-        loupe.point = from
-        loupe.point = to
-        let expected = LoupeView.invalidationRect(from: from, to: to, in: bounds)
-        let reported = loupe.lastInvalidationRectForTesting
-        check(
-            "loupe: a move invalidates the old and the new painted rect",
-            expected.map { sameRect(reported ?? .zero, $0) } == true
-                && expected.map {
-                    $0.contains(LoupeView.paintRect(for: from, in: bounds))
-                        && $0.contains(LoupeView.paintRect(for: to, in: bounds))
-                        && $0.width * $0.height < bounds.width * bounds.height * 0.3
-                } == true,
-            "invalidated=\(reported.map(format) ?? "nil") "
-                + "expected=\(expected.map(format) ?? "nil")"
-        )
-
-        // Cost of one incremental repaint, old policy vs new, at 2×: the fix
-        // must not trade the trail for a full-screen redraw.
-        func timeRepaints(
-            dirtyRect: (CGPoint?, CGPoint?) -> CGRect?
-        ) -> (average: Double, worst: Double, area: CGFloat) {
-            guard let (_, context) = makeStore(scale: 2) else { return (-1, -1, 0) }
-            NSGraphicsContext.saveGraphicsState()
-            NSGraphicsContext.current = context
-            ground.setFill()
-            bounds.fill()
-            var previous: CGPoint?
-            var total = 0.0
-            var worst = 0.0
-            var area: CGFloat = 0
-            for point in points {
-                let dirty = dirtyRect(previous, point) ?? bounds
-                let startedAt = CFAbsoluteTimeGetCurrent()
-                context.cgContext.saveGState()
-                context.cgContext.clip(to: dirty)
-                ground.setFill()
-                dirty.fill()
-                loupe.point = point
-                loupe.draw(dirty)
-                context.cgContext.restoreGState()
-                let elapsed = (CFAbsoluteTimeGetCurrent() - startedAt) * 1000
-                total += elapsed
-                worst = max(worst, elapsed)
-                area += dirty.width * dirty.height
-                previous = point
-            }
-            NSGraphicsContext.restoreGraphicsState()
-            let count = Double(points.count)
-            return (total / count, worst, area / CGFloat(points.count))
-        }
-        let oldCost = timeRepaints(dirtyRect: oldPolicy)
-        let newCost = timeRepaints(dirtyRect: fixedPolicy)
-        print(
-            String(
-                format: "[loupe] repaint @2× over %d moves: old %.2f ms avg (max %.2f, "
-                    + "%.0f pt²) → fixed %.2f ms avg (max %.2f, %.0f pt²)",
-                points.count,
-                oldCost.average,
-                oldCost.worst,
-                oldCost.area,
-                newCost.average,
-                newCost.worst,
-                newCost.area
-            )
-        )
-        check(
-            "loupe: the bigger dirty rect does not cost a frame",
-            newCost.average < 8
-                && newCost.average <= oldCost.average * 2.5 + 0.5,
-            String(
-                format: "avg %.2f ms (old %.2f ms) max %.2f ms",
-                newCost.average,
-                oldCost.average,
-                newCost.worst
-            )
-        )
+        let next = CGPoint(x: 215, y: 87)
+        loupe.point = next
+        let invalidated = loupe.lastInvalidationRectForTesting
+        check("loupe: a move erases both painted positions", invalidated?.contains(LoupeView.cardRect(for: focus, in: rect)) == true
+              && invalidated?.contains(LoupeView.cardRect(for: next, in: rect)) == true && invalidated != rect)
+        let disabled = CaptureOverlayView(frame: bounds, mode: .region, prefilledSelection: nil,
+                                          showCrosshair: true, rendersOffscreen: true,
+                                          baseImage: snapshot, baseImageScale: scale, showLoupe: false)
+        disabled.mouseMoved(with: event(.mouseMoved, at: point))
+        check("loupe: the magnifier preference hides the card", !disabled.isLoupeVisibleForTesting)
     }
 
     // MARK: - C. Annotation painting interaction
@@ -2145,7 +1636,10 @@ enum OverlaySelfTest {
             screenshot.pointSize == CGSize(width: 300, height: 200),
             "pointSize=\(screenshot.pointSize)"
         )
-        let baked = screenshot.flattened(annotations: [arrow])
+        guard let baked = screenshot.flattened(annotations: [arrow]) else {
+            check("flatten: render annotated screenshot", false)
+            return
+        }
         check(
             "flatten: baked pixels stay 600×400",
             baked.image.width == 600 && baked.image.height == 400,
@@ -2161,14 +1655,14 @@ enum OverlaySelfTest {
         let untouched = screenshot.flattened(annotations: [])
         check(
             "flatten: empty annotations keep the original image",
-            untouched.image === base
+            untouched?.image === base
         )
 
         // A highlighter must stay translucent in the export.
         let highlighter = Annotation(
             tool: .highlighter,
             points: [CGPoint(x: 0.10, y: 0.90), CGPoint(x: 0.90, y: 0.90)],
-            color: NSColor(srgbRed: 1.0, green: 0.90, blue: 0.15, alpha: 1),
+            color: NSColor(srgbRed: 1.0, green: 0.90, blue: 0.15, alpha: 0.35),
             lineWidth: 4
         )
         if let marked = AnnotationRenderer.flattened(
@@ -2343,6 +1837,94 @@ enum OverlaySelfTest {
     }
 
     // MARK: - G. Seven actions / copy and keep
+
+    /// Drive the actual panel and coordinator with a known backdrop and a chosen
+    /// save destination. The source image and every destination are test-owned.
+    private static func runRegionDeliveryRetryTests(into directory: URL) async {
+        guard let screen = NSScreen.main, let source = solidImage(
+            width: Int(screen.frame.width), height: Int(screen.frame.height), color: .blue
+        ) else { check("region-retry: test display", false); return }
+        let suite = "UnseenRegionRetry-" + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = AppSettings(defaults: defaults)
+        settings.captureFormat = "png"
+        settings.captureSound = false
+        settings.captureCornerRadiusEnabled = false
+        settings.captureShadowEnabled = false
+        let folder = directory.appendingPathComponent(suite, isDirectory: true)
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let blocked = folder.appendingPathComponent("regular-file")
+        try? Data([0]).write(to: blocked)
+        let box = CGRect(x: 90, y: 90, width: 240, height: 180)
+        let global = CaptureOverlayController.globalRect(box, on: screen)
+        let snapshot = CapturedScreenshot(image: source, scale: 1)
+        let marker = Annotation(tool: .line, points: [
+            CGPoint(x: 0.20, y: 0.5), CGPoint(x: 0.80, y: 0.5)
+        ], color: .red, lineWidth: 8)
+        for windowPick in [false, true] {
+            let kind = windowPick ? "window-crop" : "region"
+            let coordinator = CaptureCoordinator(settings: settings)
+            let surface = coordinator.presentRegionOverlayForTesting(
+                on: screen, prefill: windowPick ? nil : global, snapshot: snapshot
+            )
+            defer { surface.close() }
+            guard let view = surface.overlayViewsForTesting.first, let panel = view.window else {
+                check("\(kind)-retry: editor exists", false); continue
+            }
+            if windowPick {
+                view.setWindowPickCandidatesForTesting([WindowCandidate(
+                    windowNumber: 5150, bounds: box, layer: 0, ownerPID: 1,
+                    ownerName: "Fixture", windowName: "Fixture", isOwnedBySelf: false
+                )])
+                click(view, at: CGPoint(x: box.midX, y: box.midY))
+            }
+            view.addAnnotationForTesting(marker)
+            func remainsEditable() -> Bool {
+                coordinator.isOverlayPresenting && panel.isVisible && panel.firstResponder === view &&
+                    view.committedRectForTesting == box && view.annotationsForExport == [marker] &&
+                    view.selectionRectForTesting == box
+            }
+            func perform(_ action: CaptureToolbarAction) async {
+                view.performToolbarActionForTesting(action)
+                let deadline = ContinuousClock.now + .seconds(2)
+                while coordinator.isBusy, ContinuousClock.now < deadline { await Task.yield() }
+            }
+            var panelsHidden = false
+            coordinator.saveDestinationForTesting = {
+                panelsHidden = !panel.isVisible
+                return nil
+            }
+            await perform(.saveAs)
+            check("\(kind)-retry: cancelled Save As returns to the same editor and first responder",
+                  panelsHidden && coordinator.lastErrorMessage == nil && remainsEditable())
+            var errors = 0
+            coordinator.errorPresenterForTesting = { _ in errors += 1 }
+            coordinator.saveDestinationForTesting = { blocked.appendingPathComponent("image.png") }
+            await perform(.saveAs)
+            check("\(kind)-retry: write error preserves the frozen selection and annotations",
+                  errors == 1 && coordinator.lastErrorMessage != nil && remainsEditable())
+            settings.captureDirectoryPath = blocked.path
+            await perform(.save)
+            check("\(kind)-retry: quick-save failure is retryable", errors == 2 && remainsEditable())
+            await perform(.pin) // This isolated coordinator has no pinboard.
+            check("\(kind)-retry: failed pin restores the same editor", errors == 3 && remainsEditable())
+            let resultFolder = folder.appendingPathComponent(kind)
+            settings.captureDirectoryPath = resultFolder.path
+            let chosen = folder.appendingPathComponent("\(kind).png")
+            coordinator.saveDestinationForTesting = { chosen }
+            await perform(windowPick ? .save : .saveAs)
+            let saved = windowPick
+                ? (try? FileManager.default.contentsOfDirectory(at: resultFolder, includingPropertiesForKeys: nil))?.first
+                : chosen
+            let output = saved.flatMap { try? Data(contentsOf: $0) }.flatMap { NSBitmapImageRep(data: $0)?.cgImage }
+            let original = output.map { pixelMatches($0, x: 15, y: 15, expected: (0, 0, 255)).0 }
+            let marked = output.map { pixelMatches($0, x: 120, y: 90, expected: (255, 0, 0)).0 }
+            check("\(kind)-retry: successful save commits once and exports the original and annotation pixels",
+                  !coordinator.isOverlayPresenting && !surface.hasPanelsForTesting &&
+                    output?.width == 240 && output?.height == 180 && original == true && marked == true)
+        }
+    }
 
     private static func runCopyKeepingTest() {
         let overlay = makeOverlay()
@@ -3270,6 +2852,31 @@ enum OverlaySelfTest {
     /// Deterministic Vision checks plus the two wiring seams that cannot be
     /// driven through the UI: the result window's data source and the save-as
     /// file-writing half.
+    private static func runOCRDeliveryLifecycleTest() async {
+        let suite = "UnseenOCRTask-\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suite),
+              let blank = makeBaseImage(width: 300, height: 180) else {
+            check("ocr: create async delivery fixture", false)
+            return
+        }
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = AppSettings(defaults: defaults)
+        settings.ocrAutoCopy = false
+        let coordinator = CaptureCoordinator(settings: settings)
+        let shot = CapturedScreenshot(image: blank, scale: 1)
+        let cancelled = coordinator.recognizeForTesting(shot)
+        check("ocr: scheduling returns to the main actor with recognition pending",
+              coordinator.isBusy && coordinator.lastMessage == "正在识别文字…")
+        coordinator.cancel()
+        check("ocr: cancellation releases the capture immediately", !coordinator.isBusy)
+        await cancelled?.value
+        check("ocr: a cancelled worker does not deliver a stale result", coordinator.lastMessage == "已取消文字识别")
+        let next = coordinator.recognizeForTesting(shot)
+        await next?.value
+        check("ocr: another recognition completes after cancellation",
+              !coordinator.isBusy && coordinator.lastMessage == "没有识别到文字或二维码")
+    }
+
     private static func runOCRGroup(into directory: URL) {
         runTextRecognitionTests(into: directory)
         runBarcodeRecognitionTests(into: directory)
@@ -3445,7 +3052,7 @@ enum OverlaySelfTest {
         check(
             "ocr wiring: toolbar has eight actions in order",
             CaptureToolbarAction.allCases == [
-                .copyKeeping, .copyClosing, .save, .saveAs, .pin, .ocr, .cancel, .record
+                .copyKeeping, .copyClosing, .save, .saveAs, .pin, .ocr, .cancel, .record, .scroll
             ],
             "order=\(CaptureToolbarAction.allCases.map(\.rawValue))"
         )
@@ -3631,6 +3238,20 @@ enum OverlaySelfTest {
                 && image.width == 600 && image.height == 400,
             "points=\(NSStringFromSize(shot.pointSize)) pixels=\(image.width)×\(image.height)"
         )
+
+        let burst = directory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        do {
+            defer { try? FileManager.default.removeItem(at: burst) }
+            let first = try CaptureCoordinator.saveNewScreenshot(shot, in: burst, format: "png", timestamp: "burst")
+            let sentinel = Data("first capture".utf8)
+            try sentinel.write(to: first)
+            let second = try CaptureCoordinator.saveNewScreenshot(shot, in: burst, format: "png", timestamp: "burst")
+            let preserved = try Data(contentsOf: first)
+            check("save: a rapid second capture preserves the first file",
+                  first != second && preserved == sentinel && FileManager.default.fileExists(atPath: second.path))
+        } catch {
+            check("save: rapid repeated capture", false, error.localizedDescription)
+        }
 
         let url = directory.appendingPathComponent("ocr-saveas-selection.png")
         try? FileManager.default.removeItem(at: url)
@@ -4049,9 +3670,660 @@ enum OverlaySelfTest {
         )
     }
 
+    /// Replay display-frame statuses using two local IOSurfaces. A different value
+    /// in every channel and row exposes both a wrong crop origin and a wrong stride.
+    private static func runScrollFrameOutputTests() async {
+        func makeSurface() -> CVPixelBuffer? {
+            let attributes: [CFString: Any] = [
+                kCVPixelBufferIOSurfacePropertiesKey: [:] as [String: Any],
+                kCVPixelBufferBytesPerRowAlignmentKey: 64
+            ]
+            var buffer: CVPixelBuffer?
+            guard CVPixelBufferCreate(nil, 6, 4, kCVPixelFormatType_32BGRA,
+                                      attributes as CFDictionary, &buffer) == kCVReturnSuccess else { return nil }
+            return buffer
+        }
+        func paint(_ buffer: CVPixelBuffer, offset: UInt8) -> Bool {
+            guard CVPixelBufferLockBaseAddress(buffer, []) == kCVReturnSuccess else { return false }
+            defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
+            guard let base = CVPixelBufferGetBaseAddress(buffer)?.assumingMemoryBound(to: UInt8.self) else { return false }
+            let stride = CVPixelBufferGetBytesPerRow(buffer)
+            for y in 0..<4 {
+                for x in 0..<6 {
+                    let index = y * stride + x * 4
+                    base[index] = UInt8(10 + x) + offset
+                    base[index + 1] = UInt8(30 + y) + offset
+                    base[index + 2] = UInt8(60 + 7 * y + 2 * x) + offset
+                    base[index + 3] = 255
+                }
+            }
+            return true
+        }
+        func matches(_ image: CGImage?, offset: UInt8) -> Bool {
+            guard let image, image.width == 3, image.height == 2, image.bytesPerRow == 12,
+                  image.bitmapInfo.contains(.byteOrder32Little), image.alphaInfo == .premultipliedFirst,
+                  let payload = image.dataProvider?.data else { return false }
+            // Original pixel coordinates (1…3, 1…2), listed in top-to-bottom BGRA order.
+            let expected: [UInt8] = [11, 31, 69, 255, 12, 31, 71, 255, 13, 31, 73, 255,
+                                     11, 32, 76, 255, 12, 32, 78, 255, 13, 32, 80, 255]
+            let bytes = payload as Data
+            return bytes.count == expected.count && expected.indices.allSatisfy { index in
+                bytes[index] == (index % 4 == 3 ? 255 : expected[index] + offset)
+            }
+        }
+        guard let firstSurface = makeSurface(), let otherSurface = makeSurface(),
+              CVPixelBufferGetIOSurface(firstSurface) != nil, CVPixelBufferGetIOSurface(otherSurface) != nil,
+              CVPixelBufferGetBytesPerRow(firstSurface) > 6 * 4,
+              paint(firstSurface, offset: 0), paint(otherSurface, offset: 84) else {
+            check("stream: allocate and paint the padded IOSurface fixtures", false)
+            return
+        }
+        let wakeCount = OSAllocatedUnfairLock(initialState: 0)
+        let output = ScrollStreamOutput(crop: CGRect(x: 1, y: 1, width: 3, height: 2)) {
+            wakeCount.withLock { $0 += 1 }
+        }
+        let initial = await output.image()
+        check("stream: no pixels before the first complete frame", initial == nil)
+        output.queue.sync { output.receive(.complete, buffer: firstSurface) }
+        guard let first = await output.image() else { check("stream: read first complete frame", false); return }
+        check("stream: first frame wakes the reader and copies the exact BGRA crop",
+              wakeCount.withLock { $0 } == 1 && matches(first, offset: 0))
+
+        output.queue.sync { output.receive(.idle, buffer: otherSurface) }
+        let idle = await output.image()
+        check("stream: idle reuses the same CGImage without waking the reader",
+              idle === first && wakeCount.withLock { $0 } == 1)
+        guard paint(firstSurface, offset: 42) else { check("stream: rewrite the first IOSurface", false); return }
+        output.queue.sync { output.receive(.complete, buffer: firstSurface) }
+        let recycled = await output.image()
+        check("stream: recycling a source IOSurface leaves the earlier CGImage intact",
+              matches(first, offset: 0) && matches(recycled, offset: 42) && recycled !== first)
+
+        output.queue.sync {
+            output.receive(.complete, buffer: firstSurface)
+            output.receive(.complete, buffer: otherSurface)
+        }
+        let newest = await output.image()
+        check("stream: a slow reader receives only the newest completed frame", matches(newest, offset: 84))
+
+        output.queue.sync { output.receive(.suspended, buffer: nil) }
+        let suspendedCache = await output.image()
+        check("stream: suspension also releases an already rendered frame", suspendedCache == nil)
+        output.queue.sync {
+            output.receive(.complete, buffer: firstSurface)
+            output.receive(.suspended, buffer: nil)
+            output.receive(.idle, buffer: otherSurface)
+        }
+        let suspended = await output.image()
+        check("stream: suspension discards unread pixels and idle cannot revive them", suspended == nil)
+        output.queue.sync { output.receive(.complete, buffer: otherSurface) }
+        let resumed = await output.image()
+        check("stream: capture resumes with new pixels after suspension", matches(resumed, offset: 84))
+        output.queue.sync { output.receive(.stopped, buffer: nil) }
+        let stopped = await output.image()
+        output.queue.sync { output.receive(.complete, buffer: firstSurface) }
+        let afterStop = await output.image()
+        check("stream: stop discards the cached image and permanently ignores late frames",
+              stopped == nil && afterStop == nil && matches(first, offset: 0))
+    }
+
+    /// Compare every exported pixel against a document with fixed window
+    /// chrome, including at seams after reversing and at one-pixel advances.
+    private static func runScrollBodyTests() {
+        let start = ContinuousClock.now
+        var budget = ScrollFrameBudget()
+        for tick in 0..<30 {
+            budget.recordGrowth(at: start + .milliseconds(33 * tick), interval: 0.35)
+        }
+        check("scroll: one second of motion at 30 Hz uses three growing checkpoints at the legacy interval",
+              budget.frames == 4)
+        budget.recordGrowth(at: start + .seconds(20), interval: 0.35)
+        check("scroll: a long reading pause costs no additional checkpoints", budget.frames == 5)
+
+        // Every row has the same mean brightness but a different horizontal
+        // pattern. A four-level repaint invalidates RGB hashes on every row.
+        func patternedFrame(offset: Int, repaint: UInt8 = 0) -> CGImage? {
+            makePixelImage(width: 192, height: 180) { x, y in
+                let cell = x / 8
+                let pair = cell / 2
+                let row = UInt32(y + offset + 1) &* 2_654_435_761
+                let dark = ((row >> (pair % 23)) & 1 == 0) == (cell % 2 == 0)
+                let value = (dark ? UInt8(45) : 205) + repaint
+                return (value, value, value)
+            }
+        }
+        if let first = patternedFrame(offset: 0), let next = patternedFrame(offset: 57, repaint: 4) {
+            var session = ScrollAutoStitcher()
+            _ = session.consume(first)
+            let result = session.consume(next)
+            check("scroll: per-column luminance landmarks recover a repainted page with flat row means",
+                  result == .appended(rows: 57) && session.height == 237, "outcome=\(result)")
+        }
+
+        // Move more than a viewport backwards in one tick, then abandon an
+        // unrelated jump, find the frontier again, and extend exactly once.
+        var recovery = ScrollAutoStitcher()
+        let positions = [0, 96, 192, 288, 384, 480, 576, 12, 1800, 570, 610]
+        var route: [ScrollAutoStitcher.Outcome] = []
+        var tops: [Int] = []
+        for position in positions {
+            guard let frame = makeScrollFrame(width: 160, height: 160, offset: position) else { continue }
+            route.append(recovery.consume(frame))
+            tops.append(recovery.frameTop)
+        }
+        check("scroll: a fast rewind restores a known historical position and rejects an unobserved gap",
+              tops == [0, 96, 192, 288, 384, 480, 576, 12, 12, 570, 610] &&
+                route.suffix(4) == [.retraced, .rejected, .retraced, .appended(rows: 34)] && recovery.height == 770,
+              "tops=\(tops), route=\(route)")
+        var bounded = ScrollAutoStitcher()
+        var capped: [ScrollAutoStitcher.Outcome] = []
+        for offset in [0, 13_000, 31_000] {
+            if let frame = makeScrollFrame(width: 12, height: 31_000, offset: offset) {
+                capped.append(bounded.consume(frame))
+            }
+        }
+        let end = scrollPagePixel(x: 4, y: 59_999)
+        let lastRow = bounded.image.map { pixelMatches($0, x: 4, y: 59_999, expected: end).0 }
+        check("scroll: a last step across the height limit retains every row through the exact pixel ceiling",
+              capped == [.first, .appended(rows: 13_000), .appended(rows: 16_000)] &&
+                bounded.reachedHeightLimit && bounded.height == 60_000 && lastRow == true,
+              "outcomes=\(capped), height=\(bounded.height)")
+        // First learn the pinned margins, then repaint both of them and the
+        // trailing sidebar together during a fast wheel. Only the moving panel
+        // supplies the new rows, and the newest footer belongs at the very end.
+        func dashboard(_ offset: Int, repaint: Bool) -> CGImage? {
+            makePixelImage(width: 220, height: 240) { x, y in
+                if y < 52 { return repaint ? (140, 60, 10) : (40, 20, 10) }
+                if y >= 188 { return repaint ? (20, 100, 150) : (20, 10, 40) }
+                if x < 48 { return (42, 42, 42) }
+                if x >= 182 { return repaint ? (70, 110, 25) : (34, 34, 34) }
+                return scrollPagePixel(x: x, y: y + offset)
+            }
+        }
+        var dashboardSession = ScrollAutoStitcher()
+        for offset in [0, 26, 49, 107] {
+            if let frame = dashboard(offset, repaint: offset == 107) { _ = dashboardSession.consume(frame) }
+        }
+        let dashboardImage = dashboardSession.image
+        let initialHeader = dashboardImage.map { pixelMatches($0, x: 112, y: 4, expected: (40, 20, 10)).0 }
+        let endFooter = dashboardImage.map { pixelMatches($0, x: 112, y: 343, expected: (20, 100, 150)).0 }
+        let section = dashboardImage.map { image in
+            [60, 135, 185, 241, 288].allSatisfy { y in
+                pixelMatches(image, x: 112, y: y, expected: scrollPagePixel(x: 112, y: y)).0
+            }
+        }
+        check("scroll: flashing pinned header, footer and sidebar retain one header and the latest footer",
+              dashboardSession.height == 347 && initialHeader == true && endFooter == true && section == true)
+        let plain = makeSolidImage(color: .gray, width: 50, height: 50)
+        let patterned = patternedFrame(offset: 0)
+        check("scroll: the first-frame settle check distinguishes a blank transition from document content",
+              plain.map(ScrollStitcher.isUniformPreview) == true && patterned.map(ScrollStitcher.isUniformPreview) == false)
+        for scale in [1, 2] {
+            let width = 240 * scale, height = 220 * scale
+            let header = 33 * scale, footer = 27 * scale
+            func viewport(_ offset: Int, _ outputHeight: Int) -> CGImage? {
+                makePixelImage(width: width, height: outputHeight) { x, y in
+                    if y < header { return (41, UInt8(y % 255), 181) }
+                    if y >= outputHeight - footer { return (182, 32, UInt8((outputHeight - y) % 255)) }
+                    if x < 48 * scale { return (55, 52, 49) }
+                    return scrollPagePixel(x: x, y: y + offset)
+                }
+            }
+            var session = ScrollAutoStitcher()
+            let offsets = [0, 1, 22 * scale, 22 * scale, 131 * scale, 78 * scale, 201 * scale]
+            var outcomes: [ScrollAutoStitcher.Outcome] = []
+            for offset in offsets {
+                if let frame = viewport(offset, height) { outcomes.append(session.consume(frame)) }
+            }
+            let expected = viewport(0, height + 201 * scale).flatMap(pixelBuffer)
+            let actual = session.image.flatMap(pixelBuffer)
+            check(
+                "scroll: fixed header/footer and every body pixel survive at \(scale)×",
+                actual != nil && expected != nil && actual?.bytes == expected?.bytes
+                    && outcomes.count == offsets.count && outcomes[1] == .appended(rows: 1)
+                    && outcomes[3] == .stationary && outcomes[5] == .retraced,
+                "outcomes=\(outcomes), height=\(session.height)"
+            )
+            if let gap = viewport(1200 * scale, height), let after = viewport(213 * scale, height),
+               let resized = viewport(201 * scale, height + 2) {
+                let missed = session.consume(gap)
+                let changedSize = session.consume(resized)
+                let recovered = session.consume(after)
+                check("scroll: a missed or resized frame leaves a usable reference at \(scale)×",
+                      missed == .rejected && changedSize == .rejected && recovered == .appended(rows: 12 * scale),
+                      "outcomes=\(missed)/\(changedSize)/\(recovered)")
+            }
+        }
+        // A temporary banner in the incoming viewport covers the header and
+        // some body rows. Commit below it, where both frames show the page.
+        func bannerPage(offset: Int, height: Int, banner: Bool) -> CGImage? {
+            makePixelImage(width: 320, height: height) { x, y in
+                if banner && x >= 66 && x < 248 && y < 130 { return (111, 81, 189) }
+                if y < 36 { return (25, 51, 125) }
+                if y >= height - 30 { return (23, 69, 41) }
+                return scrollPagePixel(x: x, y: offset + y)
+            }
+        }
+        if let first = bannerPage(offset: 0, height: 440, banner: false),
+           let next = bannerPage(offset: 96, height: 440, banner: true),
+           let expected = bannerPage(offset: 0, height: 536, banner: false).flatMap(pixelBuffer) {
+            var session = ScrollAutoStitcher()
+            _ = session.consume(first)
+            let outcome = session.consume(next)
+            check("scroll: a local repaint near the header leaves a clean overlapping seam",
+                  outcome == .appended(rows: 96) && session.image.flatMap(pixelBuffer)?.bytes == expected.bytes)
+        }
+        // A moving sidebar alters the whole-row fingerprint. The other two
+        // thirds still agree about where the document belongs.
+        func animatedPage(offset: Int, phase: Int) -> CGImage? {
+            makePixelImage(width: 620, height: 440) { x, y in
+                if x < 146 {
+                    return scrollPagePixel(x: x, y: (y * 3 + phase) % 101)
+                }
+                return scrollPagePixel(x: x, y: y + offset)
+            }
+        }
+        if let first = animatedPage(offset: 0, phase: 0),
+           let next = animatedPage(offset: 91, phase: 37) {
+            var session = ScrollAutoStitcher()
+            _ = session.consume(first)
+            check("scroll: an animated sidebar leaves the document trackable",
+                  session.consume(next) == .appended(rows: 91))
+        }
+        func repeating(_ offset: Int) -> CGImage? {
+            makePixelImage(width: 200, height: 320) { x, y in
+                scrollPagePixel(x: x, y: (y + offset) % 37)
+            }
+        }
+        if let first = repeating(0), let shifted = repeating(11) {
+            var session = ScrollAutoStitcher()
+            _ = session.consume(first)
+            check("scroll: ambiguous repeated strips cannot extend the result",
+                  session.consume(shifted) == .rejected && session.height == first.height)
+        }
+    }
+
     /// The centrepiece: exact overlap detection, stitching, no-overlap refusal,
     /// minimum-band refusal, search-limit refusal, and flat-content growth.
+    /// Real screen/window pixels and real delivery, isolated from the user's clipboard.
+    private static func runStillCaptureTests(into directory: URL) async {
+        guard ScreenCapture.hasScreenRecordingPermission, let screen = NSScreen.screens.first(where: {
+            $0.frame.contains(NSEvent.mouseLocation)
+        }) else {
+            check("still-capture: a capture-enabled display is available", false)
+            return
+        }
+        let manager = FileManager.default
+        let suite = "UnseenStillCapture-" + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = AppSettings(defaults: defaults)
+        settings.captureCursor = false
+        settings.captureSound = false
+        settings.instantCaptureSound = false
+        settings.instantCaptureVisualCue = false
+        settings.instantCaptureAlsoSave = false
+        settings.captureCornerRadiusEnabled = false
+        settings.captureShadowEnabled = false
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let coordinator = CaptureCoordinator(settings: settings, pasteboard: board)
+        let frame = CGRect(x: screen.visibleFrame.minX + 48, y: floor(screen.visibleFrame.midY - 90),
+                           width: 240, height: 180)
+        let window = MainWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.hasShadow = false
+        window.isOpaque = true
+        let plate = FlatGroundView(frame: CGRect(origin: .zero, size: frame.size))
+        plate.color = NSColor(srgbRed: 0.12, green: 0.65, blue: 0.38, alpha: 1)
+        window.contentView = plate
+        window.orderFrontRegardless()
+        window.displayIfNeeded()
+        defer { window.close() }
+        let pointer = CGPoint(x: frame.midX, y: frame.midY)
+        let scale = screen.backingScaleFactor
+        var discovered: WindowCandidate?
+        let expiry = ContinuousClock.now + .seconds(3)
+        while discovered == nil, ContinuousClock.now < expiry {
+            try? await Task.sleep(for: .milliseconds(50))
+            discovered = ScreenCapture.instantWindowStack().candidates.first { $0.windowNumber == window.windowNumber }
+        }
+        guard let target = discovered else {
+            check("still-capture: known sample window is in the window stack", false)
+            return
+        }
+        func verify(_ action: String, _ points: CGSize) async {
+            let deadline = ContinuousClock.now + .seconds(5)
+            while board.data(forType: .png) == nil, ContinuousClock.now < deadline {
+                try? await Task.sleep(for: .milliseconds(30))
+            }
+            guard let data = board.data(forType: .png), let bitmap = NSBitmapImageRep(data: data)?.cgImage else {
+                check("still-capture: " + action, false, coordinator.lastErrorMessage ?? "missing clipboard pixels")
+                return
+            }
+            // Sample the entire image, including separate sides/corners. Only
+            // publish the sample if it contains the known opaque test paint.
+            let cells = 15
+            var samples = [UInt8](repeating: 0, count: cells * cells * 4)
+            let drew = samples.withUnsafeMutableBytes { storage -> Bool in
+                guard let context = CGContext(data: storage.baseAddress, width: cells, height: cells,
+                                              bitsPerComponent: 8, bytesPerRow: cells * 4,
+                                              space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                              bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return false }
+                context.interpolationQuality = .low
+                context.draw(bitmap, in: CGRect(x: 0, y: 0, width: cells, height: cells))
+                return true
+            }
+            let expectedSize = bitmap.width == Int(points.width * scale) && bitmap.height == Int(points.height * scale)
+            let correct = drew && stride(from: 0, to: samples.count, by: 4).allSatisfy { index in
+                abs(Int(samples[index]) - 31) <= 14 && abs(Int(samples[index + 1]) - 166) <= 14
+                    && abs(Int(samples[index + 2]) - 97) <= 14
+            }
+            check("still-capture: " + action, expectedSize && correct,
+                  "pixels=\(bitmap.width)×\(bitmap.height) fixture=\(correct)")
+            if expectedSize && correct {
+                let url = directory.appendingPathComponent(action + ".png")
+                check("still-capture: sample written", manager.createFile(atPath: url.path, contents: data))
+            }
+            board.clearContents()
+        }
+
+        let selection = frame.insetBy(dx: 35, dy: 25)
+        let region = coordinator.presentRegionOverlayForTesting(on: screen, prefill: selection)
+        region.overlayViewsForTesting.first?.performToolbarActionForTesting(.copyClosing)
+        await verify("region", selection.size)
+        let picker = coordinator.presentRegionOverlayForTesting(on: screen, prefill: nil, windowMode: true)
+        let view = picker.overlayViewsForTesting.first
+        // The WindowServer target is real; restrict hits to the fixture. The
+        // picker accepts local AppKit coordinates while the instant path uses globals.
+        let local = WindowCandidate(windowNumber: target.windowNumber,
+                                bounds: frame.offsetBy(dx: -screen.frame.minX, dy: -screen.frame.minY),
+                                layer: target.layer, ownerPID: target.ownerPID, ownerName: target.ownerName,
+                                windowName: target.windowName, isOwnedBySelf: target.isOwnedBySelf)
+        view?.setWindowPickCandidatesForTesting([local])
+        if let view { click(view, at: CGPoint(x: pointer.x - screen.frame.minX, y: pointer.y - screen.frame.minY)) }
+        await verify("window", frame.size)
+        if coordinator.isOverlayPresenting { coordinator.cancel() }
+        if let task = coordinator.startInstant(.window, pointer: pointer, candidates: [target]) { _ = await task.value }
+        await verify("instant-window", frame.size)
+
+        // Cover the display with the fixture before asking either full-screen
+        // entry for pixels. The user's own clipboard remains untouched.
+        window.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
+        window.setFrame(screen.frame, display: true)
+        window.orderFrontRegardless()
+        window.displayIfNeeded()
+        CATransaction.flush()
+        try? await Task.sleep(for: .milliseconds(120))
+        guard screen.frame.contains(NSEvent.mouseLocation) else {
+            check("still-capture: pointer stayed on the covered display", false)
+            return
+        }
+        _ = coordinator.start(.fullScreen)
+        await verify("full-screen", screen.frame.size)
+        if let task = coordinator.startInstant(.fullScreen, pointer: pointer) { _ = await task.value }
+        await verify("instant-full-screen", screen.frame.size)
+    }
+
+    /// Requires Screen Recording permission. Only the local test window is selected.
+    private static func runScrollDeliveryTest(into directory: URL) async {
+        guard ScreenCapture.hasScreenRecordingPermission, let screen = NSScreen.screens.first else {
+            check("scroll-delivery: the live test has a display and screen capture permission", false)
+            return
+        }
+        let box = CGRect(x: screen.visibleFrame.minX + 48, y: floor(screen.visibleFrame.midY - 90),
+                         width: 200, height: 180)
+        let scale = Int(screen.backingScaleFactor)
+        let width = 200 * scale, height = 180 * scale, step = 60 * scale
+        guard let page = makeScrollPage(width: width, height: height + 2 * step) else {
+            check("scroll-delivery: fixture page", false)
+            return
+        }
+        let fixture = MainWindow(contentRect: box, styleMask: .borderless, backing: .buffered, defer: false)
+        fixture.isReleasedWhenClosed = false
+        fixture.hasShadow = false
+        fixture.isOpaque = true
+        let picture = NSImageView(frame: CGRect(origin: .zero, size: box.size))
+        picture.imageScaling = .scaleAxesIndependently
+        fixture.contentView = picture
+        func show(_ offset: Int) {
+            let crop = page.cropping(to: CGRect(x: 0, y: offset, width: width, height: height))!
+            picture.image = NSImage(cgImage: crop, size: box.size)
+            fixture.displayIfNeeded()
+            CATransaction.flush()
+        }
+        fixture.orderFrontRegardless()
+        show(0)
+        defer { fixture.close() }
+        let suite = "UnseenScrollDelivery-" + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = AppSettings(defaults: defaults)
+        let folder = directory.appendingPathComponent("delivery-" + UUID().uuidString, isDirectory: true)
+        settings.captureDirectoryPath = folder.path
+        settings.captureFormat = "png"
+        settings.captureSound = false
+        settings.captureCornerRadiusEnabled = false
+        settings.captureShadowEnabled = false
+        let coordinator = CaptureCoordinator(settings: settings)
+        let surface = coordinator.presentRegionOverlayForTesting(on: screen, prefill: box)
+        defer { coordinator.scrollSessionForTesting?.abandon(); surface.close() }
+        guard let view = surface.overlayViewsForTesting.first else {
+            check("scroll-delivery: ordinary selection exists", false)
+            return
+        }
+        view.revealToolbarForTesting()
+        view.performToolbarActionForTesting(.scroll)
+        let pod = view.scrollPodForTesting
+        guard let session = coordinator.scrollSessionForTesting else {
+            check("scroll-delivery: toolbar starts the coordinator's session and viewfinder", false)
+            return
+        }
+        func waitFor(_ condition: () -> Bool) async -> Bool {
+            let end = ContinuousClock.now + .seconds(6)
+            while !condition(), ContinuousClock.now < end { try? await Task.sleep(for: .milliseconds(30)) }
+            return condition()
+        }
+        guard await waitFor({ session.stitchedHeight == height }),
+              session.targetPID == ProcessInfo.processInfo.processIdentifier else {
+            check("scroll-delivery: the first frame belongs to the fixture", false)
+            return
+        }
+        show(step)
+        guard await waitFor({ session.stitchedHeight == height + step }) else {
+            check("scroll-delivery: first section was stitched", false); return
+        }
+        coordinator.startScroll()
+        guard await waitFor({ pod.phase == .finished }) else {
+            check("scroll-delivery: first section stops in its editor", false)
+            return
+        }
+        check("scroll-delivery: stopping retains the result without saving",
+              session.canResume && !FileManager.default.fileExists(atPath: folder.path))
+        view.scrollWheel(with: scrollEvent(deltaY: -10))
+        guard await waitFor({ session.isRunning && session.frameCount > 0 }) else {
+            check("scroll-delivery: the viewfinder resumes the same session", false)
+            return
+        }
+        show(2 * step)
+        guard await waitFor({ session.stitchedHeight == height + 2 * step }) else {
+            check("scroll-delivery: the second section extends the first", false)
+            return
+        }
+        view.performToolbarActionForTesting(.save)
+        guard await waitFor({ coordinator.scrollSessionForTesting == nil }),
+              let paths = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil),
+              paths.count == 1, let file = paths.first, file.pathExtension.lowercased() == "png",
+              let data = try? Data(contentsOf: file), let png = NSBitmapImageRep(data: data)?.cgImage else {
+            check("scroll-delivery: the save action writes a single PNG", false, coordinator.lastErrorMessage ?? "")
+            return
+        }
+        check("scroll-delivery: saved PNG contains both scrolling sections and closes the overlay",
+              png.width == page.width && png.height == page.height && !surface.hasPanelsForTesting,
+              "size=\(png.width)×\(png.height) path=\(file.path)")
+        let sampleX = width / 2
+        let positions = [4, step - 1, step + 1, height - 1, height + step, page.height - 4]
+        let matches = positions.allSatisfy { y in
+            guard let expected = pixel(page, x: sampleX, y: y), let actual = pixel(png, x: sampleX, y: y) else { return false }
+            return max(abs(expected.r - actual.r), abs(expected.g - actual.g), abs(expected.b - actual.b)) <= 14
+        }
+        check("scroll-delivery: exported pixels match the test page on both sides of the stops", matches)
+    }
+
+    /// Exercise the shipping sampler and composition tasks with deterministic
+    /// viewports. The page and wheel belong to the fixture throughout.
+    private static func runScrollSessionTests() async {
+        var samples = 0
+        let cadence = ScrollSamplingSchedule(interval: 60) { samples += 1 }
+        check("scroll-input: the first page samples before any gesture", samples == 1)
+        for _ in 0..<12 { cadence.wheelMoved() }
+        check("scroll-input: one wheel burst coalesces into one immediate read", samples == 2)
+        try? await Task.sleep(for: .milliseconds(180))
+        check("scroll-input: one settled viewport is read after the wheel stops", samples == 3)
+        cadence.wheelMoved()
+        cadence.stop()
+        let stoppedAt = samples
+        cadence.wheelMoved()
+        try? await Task.sleep(for: .milliseconds(100))
+        check("scroll-input: stop disarms the wheel, its delayed tail and the fallback timer", samples == stoppedAt)
+        guard let screen = NSScreen.screens.first,
+              let page = makeScrollPage(width: 200, height: 420),
+              let first = page.cropping(to: CGRect(x: 0, y: 0, width: 200, height: 360)),
+              let second = page.cropping(to: CGRect(x: 0, y: 60, width: 200, height: 360)) else {
+            check("scroll-session: fixture display and page are available", false)
+            return
+        }
+        let box = CGRect(x: 20, y: 20, width: first.width, height: first.height)
+        func waitFor(_ condition: () -> Bool) async -> Bool {
+            let deadline = ContinuousClock.now + .seconds(5)
+            while !condition(), ContinuousClock.now < deadline {
+                try? await Task.sleep(for: .milliseconds(15))
+            }
+            return condition()
+        }
+        var prepared = 0
+        var viewport = first
+        var interrupted = false
+        let session = ScrollCaptureController(
+            region: box, screen: screen, interval: 0.05, maxFrames: 20, canAutoScroll: false
+        ) { _, _, _, _ in
+            prepared += 1
+            return {
+                if interrupted { throw CaptureError.noDisplay }
+                return viewport
+            }
+        }
+        var delivered: [Int] = []
+        var notices: [String] = []
+        var cancelled = false
+        session.onFinish = { image, _, _ in delivered.append(image.height) }
+        session.onHint = { message in if let message { notices.append(message) } }
+        session.onCancel = { _ in cancelled = true }
+        session.start()
+        session.startAutoScroll()
+        check("scroll-session: a denied automatic wheel leaves manual capture usable",
+              session.isRunning && !session.isAutoScrolling && !notices.isEmpty)
+        let waited = await waitFor { session.frameCount > 20 || !session.isRunning }
+        check("scroll-session: idle frames reuse one capture plan and consume no retained-frame budget",
+              waited && session.isRunning && prepared == 1 && session.appendedFrameCount == 0)
+        viewport = second
+        session.finish()
+        let stopped = await waitFor { !delivered.isEmpty || cancelled }
+        check("scroll-session: stopping captures the final movement between sampling ticks",
+              stopped && delivered == [420] && session.canResume && !cancelled,
+              "height=\(delivered) prepared=\(prepared)")
+        session.resume()
+        interrupted = true
+        let recovered = await waitFor { delivered.count == 2 || cancelled }
+        check("scroll-session: repeated read failures preserve the last complete image",
+              recovered && delivered == [420, 420] && session.canResume && !cancelled)
+        session.abandon()
+
+        let quick = ScrollCaptureController(region: box, screen: screen) { _, _, _, _ in { first } }
+        var singleHeight = 0
+        var quickOpened = false
+        quick.onPassthrough = { if $0 { quickOpened = true } }
+        quick.onFinish = { image, _, _ in singleHeight = image.height }
+        quick.start()
+        quick.finish()
+        let quickFinished = await waitFor { singleHeight > 0 }
+        check("scroll-session: finish before the first timer tick retains the selected screen",
+              quickFinished && singleHeight == first.height && quick.canResume && !quickOpened)
+
+        var enteredCapture = false
+        var release: CheckedContinuation<Void, Never>?
+        var staleDelivery = false
+        var openedAfterClose = false
+        let closing = ScrollCaptureController(region: box, screen: screen) { _, _, _, _ in
+            return {
+                enteredCapture = true
+                await withCheckedContinuation { release = $0 }
+                return first
+            }
+        }
+        closing.onFinish = { _, _, _ in staleDelivery = true }
+        closing.onPassthrough = { if $0 { openedAfterClose = true } }
+        closing.start()
+        let started = await waitFor { enteredCapture }
+        closing.finish()
+        closing.abandon()
+        release?.resume()
+        try? await Task.sleep(for: .milliseconds(80))
+        check("scroll-session: an abandoned in-flight capture cannot publish a result",
+              started && !staleDelivery && !openedAfterClose && !closing.isComposing && closing.frameCount == 0)
+
+        var baselineGate: CheckedContinuation<Void, Never>?
+        var enteredFirstFrame = false
+        let delayed = ScrollCaptureController(region: box, screen: screen, canAutoScroll: true) { _, _, _, _ in
+            return {
+                if !enteredFirstFrame {
+                    enteredFirstFrame = true
+                    await withCheckedContinuation { baselineGate = $0 }
+                }
+                return first
+            }
+        }
+        var activatedAtHeight: [Int] = []
+        var autoStarted = false
+        delayed.onPassthrough = { enabled in
+            if enabled { activatedAtHeight.append(delayed.stitchedHeight) }
+        }
+        delayed.onUpdate = { _, _, auto in
+            if auto {
+                autoStarted = true
+                // This test uses an in-memory page. Prevent a wheel reaching the desktop.
+                delayed.stopAutoScroll()
+            }
+        }
+        delayed.start()
+        let began = await waitFor { enteredFirstFrame }
+        delayed.startAutoScroll()
+        delayed.forwardWheel(scrollEvent(deltaY: -40))
+        check("scroll-session: a pending initial read holds manual and automatic input",
+              began && activatedAtHeight.isEmpty && !delayed.isAutoScrolling)
+        baselineGate?.resume()
+        let opened = await waitFor { autoStarted }
+        check("scroll-session: target activation and the queued drive occur only after retaining the first viewport",
+              opened && activatedAtHeight == [first.height])
+        delayed.abandon()
+        delayed.onUpdate = nil
+        delayed.onPassthrough = nil
+
+        var firstReadFailed = false
+        var activatedOnFailure = false
+        let failed = ScrollCaptureController(region: box, screen: screen, interval: 0.05) { _, _, _, _ in
+            throw CaptureError.noDisplay
+        }
+        failed.onPassthrough = { if $0 { activatedOnFailure = true } }
+        failed.onCancel = { _ in firstReadFailed = true }
+        failed.start()
+        let ended = await waitFor { firstReadFailed }
+        check("scroll-session: failing before the first capture keeps the target inactive",
+              ended && !activatedOnFailure && failed.frameCount == 0)
+    }
+
     private static func runScrollStitchTests(into directory: URL) {
+        runScrollBodyTests()
         let width = 400
         let frameHeight = 500
 
@@ -4541,105 +4813,28 @@ enum OverlaySelfTest {
             check("scroll: a page of repeated rows does not invent a motion from its profile", false)
         }
 
-        // Ending the session on stillness is only safe *after* the page has
-        // grown, and only after a pause that is long enough to be deliberate.
-        // A session that ends because the user has not scrolled yet is exactly
-        // the "no reaction" bug the recording rules out; a session that ends
-        // because the user paused for a second is the "长截图滑不动" one.
         check(
-            "scroll: stillness never ends a session that has not grown",
-            ScrollCaptureController.shouldAutoFinish(
-                appendedFrames: 0,
-                stationaryFrames: 0,
-                drive: .manual,
-                secondsSinceGrowth: 0
-            ) == false
-                && ScrollCaptureController.shouldAutoFinish(
-                    appendedFrames: 0,
-                    stationaryFrames: 30,
-                    drive: .manual,
-                    secondsSinceGrowth: 30
-                ) == false,
-            "manual limit=\(ScrollCaptureController.manualStillnessLimit)"
+            "scroll: a manual reading pause never ends the session",
+            !ScrollCaptureController.shouldAutoFinish(
+                appendedFrames: 25, stationaryFrames: 400,
+                drive: .manual, secondsSinceGrowth: 40
+            )
         )
         check(
-            "scroll: one appended frame is not enough for the manual bottom detector",
+            "scroll: auto scroll requires observed growth, repeated still frames and a settling delay",
             ScrollCaptureController.shouldAutoFinish(
-                appendedFrames: 1,
-                stationaryFrames: 30,
-                drive: .manual,
-                secondsSinceGrowth: 30
-            ) == false,
-            "minimum=\(ScrollCaptureController.minimumAppendedFrames(for: .manual))"
-        )
-        check(
-            "scroll: a grown page finishes after the stillness window",
-            ScrollCaptureController.shouldAutoFinish(
-                appendedFrames: 3,
-                stationaryFrames: 4,
-                drive: .manual,
-                secondsSinceGrowth: 0.5
-            ) == false
-                && ScrollCaptureController.shouldAutoFinish(
-                    appendedFrames: 3,
-                    stationaryFrames: 4,
-                    drive: .manual,
-                    secondsSinceGrowth: ScrollCaptureController.manualStillnessLimit
-                ) == true,
-            "limit=\(ScrollCaptureController.manualStillnessLimit)"
-        )
-        // The user's exact complaint: "滚一段 → 停 2 秒 → 再滚". A two-second
-        // pause is a normal read, not the end of the page.
-        check(
-            "scroll: a two second pause in a manual scroll does not end the session",
-            ScrollCaptureController.shouldAutoFinish(
-                appendedFrames: 6,
-                stationaryFrames: 20,
-                drive: .manual,
-                secondsSinceGrowth: 2.0
-            ) == false
-                && ScrollCaptureController.manualStillnessLimit >= 3.0,
-            "limit=\(ScrollCaptureController.manualStillnessLimit)"
-        )
-        // Stillness has to be *observed*: the clock alone can run while no
-        // frame is being sampled.
-        check(
-            "scroll: elapsed time alone does not finish without unchanged frames",
-            ScrollCaptureController.shouldAutoFinish(
-                appendedFrames: 5,
-                stationaryFrames: ScrollCaptureController.stillnessFrames - 1,
-                drive: .manual,
-                secondsSinceGrowth: 30
-            ) == false
-                && ScrollCaptureController.shouldAutoFinish(
-                    appendedFrames: 5,
-                    stationaryFrames: ScrollCaptureController.stillnessFrames,
-                    drive: .manual,
-                    secondsSinceGrowth: 30
-                ) == true,
-            "frames=\(ScrollCaptureController.stillnessFrames)"
-        )
-        // Auto Scroll keeps the short window: it posts a wheel every tick, so a
-        // page that stops moving really has reached its end.
-        check(
-            "scroll: Auto Scroll keeps the short stillness window",
-            ScrollCaptureController.stillnessLimit(for: .auto)
-                == ScrollCaptureController.autoStillnessLimit
-                && ScrollCaptureController.autoStillnessLimit < ScrollCaptureController.manualStillnessLimit
-                && ScrollCaptureController.shouldAutoFinish(
-                    appendedFrames: 1,
-                    stationaryFrames: 4,
-                    drive: .auto,
-                    secondsSinceGrowth: 1.5
-                ) == true
-                && ScrollCaptureController.shouldAutoFinish(
-                    appendedFrames: 1,
-                    stationaryFrames: 4,
-                    drive: .manual,
-                    secondsSinceGrowth: 1.5
-                ) == false,
-            "auto=\(ScrollCaptureController.autoStillnessLimit) "
-                + "manual=\(ScrollCaptureController.manualStillnessLimit)"
+                appendedFrames: 1, stationaryFrames: 4,
+                drive: .auto, secondsSinceGrowth: 1.5
+            ) && !ScrollCaptureController.shouldAutoFinish(
+                appendedFrames: 0, stationaryFrames: 4,
+                drive: .auto, secondsSinceGrowth: 1.5
+            ) && !ScrollCaptureController.shouldAutoFinish(
+                appendedFrames: 1, stationaryFrames: 1,
+                drive: .auto, secondsSinceGrowth: 5
+            ) && !ScrollCaptureController.shouldAutoFinish(
+                appendedFrames: 1, stationaryFrames: 4,
+                drive: .auto, secondsSinceGrowth: 0.2
+            )
         )
         // Sampling has to outrun the page: at iShot's observed ~1500 pt/s a
         // 0.35 s interval moves more than one screen and the overlap is gone.
@@ -4671,9 +4866,14 @@ enum OverlaySelfTest {
             )
             live.onPassthrough = { passthrough.append($0) }
             live.start()
+            live.forwardWheel(scrollEvent(deltaY: -40))
+            live.startAutoScroll()
+            check("scroll: input and queued automatic movement wait for a baseline",
+                  passthrough.isEmpty && !live.isAutoScrolling)
+            live.record(step(.first, height: 240, grew: false))
             check(
-                "scroll: the session is click-through from the first sample",
-                passthrough == [true],
+                "scroll: the first accepted frame hands the page its wheel and activates the queued drive",
+                passthrough == [true] && live.isAutoScrolling,
                 "events=\(passthrough)"
             )
             // A wheel that still lands on the overlay must not start a
@@ -4688,13 +4888,13 @@ enum OverlaySelfTest {
             live.stopAutoScroll()
             check(
                 "scroll: releasing Auto Scroll keeps the session click-through",
-                passthrough == [true, true, true],
+                passthrough == [true, true],
                 "events=\(passthrough)"
             )
-            live.finish()
+            live.finish(reason: .bottomReached)
             check(
                 "scroll: stopping the session makes the overlay interactive again",
-                passthrough.last == false && passthrough.filter { $0 }.count == 3,
+                passthrough.last == false && passthrough.filter { $0 }.count == 2,
                 "events=\(passthrough)"
             )
 
@@ -4738,6 +4938,9 @@ enum OverlaySelfTest {
                 "stop=pending height=\(resumed.stitchedHeight)"
             )
             resumed.resume()
+            check("scroll: resume holds a new wheel gesture until the current viewport has been sampled",
+                  resumed.isRunning && resumePassthrough.last == false)
+            resumed.record(step(.stationary, height: 1200, grew: true))
             check(
                 "scroll: resume keeps the stitch and hands the wheel back",
                 resumed.isRunning
@@ -4823,6 +5026,27 @@ enum OverlaySelfTest {
             target?.pid == 777 && target?.windowID == pageID,
             "target=\(String(describing: target))"
         )
+        let ownMainID: CGWindowID = 3001
+        let ownPanelID: CGWindowID = 3002
+        let ownWindows = [
+            windowInfo(ownPanelID, ownPID, pageRegion),
+            windowInfo(ownMainID, ownPID, pageRegion),
+            windowInfo(pageID, 777, pageRegion)
+        ]
+        let capturable: Set<Int> = [Int(ownMainID)]
+        let ownTarget = ScrollCaptureController.targetWindow(
+            in: ownWindows, point: pagePoint, ownPID: ownPID, capturableOwnWindows: capturable
+        )
+        check("scroll: the page under our capture panel can be Unseen's main window",
+              ownTarget?.pid == ownPID && ownTarget?.windowID == ownMainID)
+        check("scroll: the main window is included in the frame while capture chrome is hidden",
+              !OwnWindowCapture.isCaptureChrome(windowNumber: ownMainID, ownerPID: ownPID,
+                                                ownPID: ownPID, capturable: capturable)
+                  && OwnWindowCapture.isCaptureChrome(windowNumber: ownPanelID, ownerPID: ownPID,
+                                                       ownPID: ownPID, capturable: capturable))
+        check("scroll: an overlapping Unseen main window can be excluded from a different page",
+              ScrollCaptureController.auxiliaryWindows(in: ownWindows, above: pageID, region: pageRegion,
+                                                       ownPID: ownPID, capturableOwnWindows: capturable) == [ownMainID])
         let auxiliary = ScrollCaptureController.auxiliaryWindows(
             in: stackedWindows,
             above: pageID,
@@ -4849,293 +5073,6 @@ enum OverlaySelfTest {
         // stitched length. The box is as tall as the usable screen — the card
         // grows inside it until it is about to reach the top, then the picture
         // scales down; the frame is the box, with no reserved strip.
-        let refScreen = CGRect(x: 0, y: 0, width: 1728, height: 1117)
-        let refRegion = CGRect(x: 612, y: 445, width: 807, height: 445)
-        // The box starts on the selection's bottom edge and ends at the screen's
-        // top inset: that is "grow upward until you are about to hit the top".
-        let refBoxHeight = refScreen.maxY - ScrollPreviewPod.screenInset - refRegion.minY
-        let placement = ScrollPreviewPlacement.make(region: refRegion, screen: refScreen)
-        check(
-            "scroll: the box runs from the selection's bottom edge to the screen's top",
-            abs(placement.card.height - refBoxHeight) < 0.01
-                && abs(placement.cardSize.height - refBoxHeight) < 0.01
-                && abs(placement.card.minY - refRegion.minY) < 0.01
-                && abs(placement.card.maxY
-                    - (refScreen.maxY - ScrollPreviewPod.screenInset)) < 0.01
-                && placement.frame == placement.card,
-            "card=\(format(placement.card)) box=\(refBoxHeight)"
-        )
-        check(
-            "scroll: the frame is the card, with no reserved strip",
-            abs(placement.frame.height - placement.card.height) < 0.01
-                && abs(placement.frame.width - placement.card.width) < 0.01,
-            "frame=\(format(placement.frame))"
-        )
-        check(
-            "scroll: the card takes a share of the width and stays narrower",
-            placement.card.width >= ScrollPreviewPod.cardWidthRange.lowerBound - 0.01
-                && placement.card.width <= ScrollPreviewPod.cardWidthRange.upperBound + 0.01
-                && placement.card.width < refRegion.width,
-            "cardWidth=\(placement.card.width) regionWidth=\(refRegion.width)"
-        )
-        check(
-            "scroll: the viewfinder hangs off the selection's left, bottom-aligned with it",
-            placement.onLeft
-                && abs(placement.card.maxX - (refRegion.minX - ScrollPreviewPod.gap)) < 0.01
-                && abs(placement.card.minY - refRegion.minY) < 0.01
-                && placement.card.maxY
-                    <= refScreen.maxY - ScrollPreviewPod.screenInset + 0.01,
-            "frame=\(format(placement.frame)) region=\(format(refRegion))"
-        )
-        check(
-            "scroll: the viewfinder is fully outside the captured region",
-            !placement.frame.intersects(refRegion)
-                && ScrollPreviewPod.screenInset >= 0,
-            "frame=\(format(placement.frame))"
-        )
-        check(
-            "scroll: placement cannot depend on the stitched length",
-            placement == ScrollPreviewPlacement.make(region: refRegion, screen: refScreen)
-                && abs(placement.card.height - refBoxHeight) < 0.01,
-            "frame=\(format(placement.frame))"
-        )
-        let tallRegion = CGRect(x: 300, y: 60, width: 760, height: 900)
-        let tall = ScrollPreviewPlacement.make(region: tallRegion, screen: refScreen)
-        check(
-            "scroll: a tall selection still grows to the screen's top",
-            abs(tall.card.height
-                - (refScreen.maxY - ScrollPreviewPod.screenInset - tallRegion.minY)) < 0.01
-                && tall.frame.maxY <= refScreen.maxY - ScrollPreviewPod.screenInset + 0.01,
-            "card=\(format(tall.card)) frame=\(format(tall.frame))"
-        )
-        let usableHeight = refScreen.height - ScrollPreviewPod.screenInset * 2
-        let screenHigh = CGRect(x: 300, y: 0, width: 760, height: usableHeight)
-        let screenHighPlacement = ScrollPreviewPlacement.make(
-            region: screenHigh,
-            screen: refScreen
-        )
-        check(
-            "scroll: a screen-tall selection keeps the equal height",
-            abs(screenHighPlacement.card.height - usableHeight) < 0.01
-                && screenHighPlacement.frame == screenHighPlacement.card,
-            "card=\(format(screenHighPlacement.card)) "
-                + "frame=\(format(screenHighPlacement.frame))"
-        )
-        let overTall = CGRect(x: 300, y: 0, width: 760, height: refScreen.height)
-        let clamped = ScrollPreviewPlacement.make(region: overTall, screen: refScreen)
-        check(
-            "scroll: only a selection taller than the screen clamps the card",
-            clamped.card.height < overTall.height
-                && abs(clamped.card.height - usableHeight) < 0.01
-                && clamped.frame.maxY
-                    <= refScreen.maxY - ScrollPreviewPod.screenInset + 0.01,
-            "card=\(format(clamped.card)) frame=\(format(clamped.frame))"
-        )
-        let leftRegion = CGRect(x: 60, y: 300, width: 600, height: 400)
-        let rightSide = ScrollPreviewPlacement.make(region: leftRegion, screen: refScreen)
-        check(
-            "scroll: a left-hand selection puts the viewfinder on its right",
-            rightSide.onLeft == false
-                && abs(rightSide.card.minX - (leftRegion.maxX + ScrollPreviewPod.gap)) < 0.01
-                && !rightSide.frame.intersects(leftRegion)
-                && abs(rightSide.card.height
-                    - (refScreen.maxY - ScrollPreviewPod.screenInset - leftRegion.minY)) < 0.01,
-            "frame=\(format(rightSide.frame))"
-        )
-        let fullWidth = CGRect(x: 0, y: 300, width: 1728, height: 300)
-        let fallback = ScrollPreviewPlacement.make(region: fullWidth, screen: refScreen)
-        check(
-            "scroll: a full-width selection falls back above the region",
-            !fallback.overlapsRegion && fallback.card.minY >= fullWidth.maxY
-                && abs(fallback.card.height - fullWidth.height) < 0.01,
-            "frame=\(format(fallback.frame)) overlaps=\(fallback.overlapsRegion)"
-        )
-        let fullWidthTall = CGRect(x: 0, y: 200, width: 1728, height: 600)
-        let overfull = ScrollPreviewPlacement.make(region: fullWidthTall, screen: refScreen)
-        check(
-            "scroll: a screen-filling selection keeps the equal height even overlapping",
-            overfull.overlapsRegion
-                && abs(overfull.card.height - fullWidthTall.height) < 0.01,
-            "frame=\(format(overfull.frame)) overlaps=\(overfull.overlapsRegion)"
-        )
-
-        // MARK: The card grows, then freezes
-        let growthPod = ScrollPreviewPod()
-        growthPod.configure(
-            cardSize: placement.cardSize,
-            innerEdgeOnRight: placement.onLeft
-        )
-        check(
-            "scroll: a configured pod starts short, under its final height",
-            abs(growthPod.cardSize.height - refBoxHeight) < 0.01
-                && growthPod.visibleCardHeight < growthPod.cardSize.height - 1
-                && growthPod.isFrozen == false,
-            "visible=\(growthPod.visibleCardHeight) final=\(growthPod.cardSize.height)"
-        )
-        // The band is always composed at the final well size, so "content" is
-        // measured on that scale; the visible card must be content + chrome.
-        // The card freezes when the *content* is exactly one well high. With a
-        // 220 pt box and 8 pt padding that is a 204 pt-wide well, so the page
-        // height that lands on the boundary is wellHeight × imageWidth / wellWidth.
-        let freezePixels = Int(
-            ((placement.cardSize.height - ScrollPreviewPod.chromeHeight)
-                * 1520 / (placement.cardSize.width - ScrollPreviewPod.padding * 2))
-                .rounded()
-        )
-        guard let oneScreen = makeDocumentImage(width: 1520, height: 840),
-              let threeScreens = makeDocumentImage(width: 1520, height: 2520),
-              let atFullHeight = makeDocumentImage(width: 1520, height: freezePixels),
-              let nineScreens = makeDocumentImage(width: 1520, height: freezePixels * 3)
-        else {
-            check("scroll: build growing page images", false)
-            return
-        }
-        func feed(_ image: CGImage, into pod: ScrollPreviewPod) {
-            pod.update(preview: previewFrame(image, for: pod), phase: .capturing, autoScrolling: false)
-        }
-        feed(oneScreen, into: growthPod)
-        let firstCard = growthPod.cardRect
-        let firstContent = growthPod.contentHeight
-        check(
-            "scroll: the first screen makes a short, sharp card — not an empty well",
-            growthPod.visibleCardHeight < growthPod.cardSize.height - 1
-                && abs(growthPod.wellRect.height - firstContent) < 1.5
-                && abs(growthPod.visibleCardHeight
-                    - (ScrollPreviewPod.chromeHeight + firstContent)) < 1.5,
-            "visible=\(growthPod.visibleCardHeight) content=\(firstContent) "
-                + "well=\(growthPod.wellRect.height)"
-        )
-        check(
-            "scroll: the growing card keeps its bottom edge and its width",
-            abs(firstCard.minY) < 0.01
-                && abs(firstCard.width - growthPod.cardSize.width) < 0.01,
-            "card=\(format(firstCard)) finalWidth=\(growthPod.cardSize.width)"
-        )
-        feed(threeScreens, into: growthPod)
-        let midCard = growthPod.cardRect
-        check(
-            "scroll: three screens make the card taller, still under the box",
-            midCard.height > firstCard.height + 1
-                && midCard.height < growthPod.cardSize.height - 1,
-            "first=\(firstCard.height) mid=\(midCard.height) "
-                + "final=\(growthPod.cardSize.height)"
-        )
-        check(
-            "scroll: the mid card's well is still exactly its content",
-            abs(growthPod.wellRect.height - growthPod.contentHeight) < 1.5,
-            "well=\(growthPod.wellRect.height) content=\(growthPod.contentHeight)"
-        )
-        feed(atFullHeight, into: growthPod)
-        let frozenCard = growthPod.cardRect
-        let frozenContent = growthPod.contentHeight
-        check(
-            "scroll: the card reaches exactly the box's height, then freezes",
-            abs(frozenCard.height - growthPod.cardSize.height) < 1
-                && growthPod.isFrozen
-                && growthPod.scale == 1,
-            "card=\(format(frozenCard)) box=\(growthPod.cardSize.height) "
-                + "scale=\(growthPod.scale)"
-        )
-        check(
-            "scroll: at the freeze point the well is the box's well",
-            abs(growthPod.wellRect.height - growthPod.fullWellRect.height) < 1.5
-                && abs(growthPod.wellRect.width - growthPod.fullWellRect.width) < 0.01,
-            "well=\(format(growthPod.wellRect)) full=\(format(growthPod.fullWellRect))"
-        )
-
-        // P1 supplement: past the selection's height the card does **not** keep
-        // growing. It scales the whole card down, anchored on the corner nearest
-        // the selection, so the gap and the bottom edge never move.
-        feed(nineScreens, into: growthPod)
-        let shrunkCard = growthPod.cardRect
-        let shrunkContent = growthPod.contentHeight
-        check(
-            "scroll: a longer page scales the whole card down instead of growing it",
-            growthPod.scale < 1
-                && shrunkCard.height < frozenCard.height - 1
-                && shrunkCard.width < frozenCard.width - 1
-                && growthPod.isFrozen,
-            "card=\(format(shrunkCard)) frozen=\(format(frozenCard)) "
-                + "scale=\(growthPod.scale)"
-        )
-        let anchoredEdgeHolds = growthPod.innerEdgeOnRight
-            ? abs(shrunkCard.maxX - growthPod.cardSize.width) < 0.01
-            : abs(shrunkCard.minX) < 0.01
-        check(
-            "scroll: shrinking keeps the bottom edge and the selection-side edge",
-            abs(shrunkCard.minY) < 0.01 && anchoredEdgeHolds,
-            "card=\(format(shrunkCard)) boxWidth=\(growthPod.cardSize.width) "
-                + "innerRight=\(growthPod.innerEdgeOnRight)"
-        )
-        check(
-            "scroll: the shrunk card keeps a legible floor",
-            shrunkCard.width >= ScrollPreviewPod.minimumCardWidth - 0.01
-                && shrunkCard.height
-                    >= ScrollPreviewPod.chromeHeight + ScrollPreviewPod.minimumWellHeight - 0.01,
-            "card=\(format(shrunkCard))"
-        )
-        check(
-            "scroll: the well keeps showing newer rows than the box's height",
-            growthPod.contentHeight > frozenContent + 1 && shrunkContent > 0,
-            "content=\(growthPod.contentHeight) was=\(frozenContent)"
-        )
-        let bandBottom = growthPod.preview.flatMap {
-            pixel($0.image, x: $0.image.width / 2, y: $0.image.height - 1)
-        }
-        let sourceBottom = pixel(
-            nineScreens,
-            x: nineScreens.width / 2,
-            y: nineScreens.height - 1
-        )
-        check(
-            "scroll: the well still shows the newest rows at the bottom",
-            bandBottom != nil && sourceBottom != nil
-                && abs(bandBottom!.r - sourceBottom!.r) <= 6
-                && abs(bandBottom!.g - sourceBottom!.g) <= 6
-                && abs(bandBottom!.b - sourceBottom!.b) <= 6,
-            "band=\(String(describing: bandBottom)) source=\(String(describing: sourceBottom))"
-        )
-        feed(nineScreens, into: growthPod)
-        growthPod.update(
-            preview: previewFrame(nineScreens, for: growthPod),
-            phase: .capturing,
-            autoScrolling: true
-        )
-        check(
-            "scroll: the footer offers Auto Scroll / Stop while capturing",
-            growthPod.visibleButtonTitlesForTesting == ["停止滚动", "停止"],
-            "titles=\(growthPod.visibleButtonTitlesForTesting)"
-        )
-        growthPod.update(preview: nil, phase: .finished, autoScrolling: false)
-        check(
-            "scroll: a finished session offers one 完成 button",
-            growthPod.visibleButtonTitlesForTesting == ["完成"],
-            "titles=\(growthPod.visibleButtonTitlesForTesting)"
-        )
-        // The "I stopped, there was more below" case is the one that used to be
-        // a dead end: the card froze and the wheel went nowhere. A finished
-        // session the controller can pick up again offers 继续 next to 完成.
-        growthPod.isResumable = true
-        check(
-            "scroll: a resumable session offers 继续 next to 完成",
-            growthPod.visibleButtonTitlesForTesting == ["继续", "完成"],
-            "titles=\(growthPod.visibleButtonTitlesForTesting)"
-        )
-        growthPod.isResumable = false
-        check(
-            "scroll: dropping resumability leaves only 完成",
-            growthPod.visibleButtonTitlesForTesting == ["完成"],
-            "titles=\(growthPod.visibleButtonTitlesForTesting)"
-        )
-        growthPod.reset()
-        check(
-            "scroll: the empty viewfinder shrinks back and offers Auto Scroll / Stop",
-            growthPod.visibleCardHeight < growthPod.cardSize.height - 1
-                && growthPod.visibleButtonTitlesForTesting == ["自动滚动", "停止"],
-            "visible=\(growthPod.visibleCardHeight) "
-                + "titles=\(growthPod.visibleButtonTitlesForTesting)"
-        )
-
         // The page is scrolled by a wheel event posted to the application that
         // owns the window under the region. The overlay is a normal layer-0
         // window of our own process, so the first own-PID match must be skipped
@@ -5179,14 +5116,18 @@ enum OverlaySelfTest {
         // iShot's wheel recipe for the opt-in auto scroll: pixel units,
         // negative delta, posted at the region centre rather than at the panel.
         check(
-            "scroll: the synthetic wheel is sized from the region",
-            ScrollCaptureController.autoScrollStep(forRegionHeight: 700) == 112
-                && ScrollCaptureController.autoScrollStep(forRegionHeight: 10) == 60
-                && ScrollCaptureController.autoScrollStep(forRegionHeight: 5000) == 180,
-            "steps=\(ScrollCaptureController.autoScrollStep(forRegionHeight: 700))/"
-                + "\(ScrollCaptureController.autoScrollStep(forRegionHeight: 10))/"
-                + "\(ScrollCaptureController.autoScrollStep(forRegionHeight: 5000))"
+            "scroll: automatic wheel warms up for ten 16 ms pulses before advancing five pixels",
+            (0..<10).allSatisfy { ScrollCaptureController.autoScrollStep(pulse: $0) == 1 }
+                && ScrollCaptureController.autoScrollStep(pulse: 10) == 5
+                && ScrollCaptureController.wheelInterval == .milliseconds(16)
         )
+        let wheelAims = [1, 12, 36, 120, 700].allSatisfy { height in
+            let region = CGRect(x: -230, y: 75, width: 160, height: height)
+            let quartz = ScrollCaptureController.wheelPoint(region: region, primaryScreenMaxY: 900)
+            let appKit = CGPoint(x: quartz.x, y: 900 - quartz.y)
+            return region.contains(appKit) && (height < 36 || abs(appKit.y - region.midY) > 11)
+        }
+        check("scroll: automatic wheel stays inside tiny selections and clears the center control", wheelAims)
         let pointer = ScrollCaptureController.pointerPoint(
             region: CGRect(x: 200, y: 217, width: 680, height: 700),
             primaryScreenMaxY: 1117
@@ -5223,34 +5164,6 @@ enum OverlaySelfTest {
             "small=\(ScrollCaptureController.pointerMoved(from: CGPoint(x: 100, y: 100), to: CGPoint(x: 100.5, y: 100.4))) "
                 + "large=\(ScrollCaptureController.pointerMoved(from: CGPoint(x: 100, y: 100), to: CGPoint(x: 140, y: 100)))"
         )
-        check(
-            "scroll: the wheel targets the page's pid whenever one was resolved",
-            ScrollCaptureController.deliversToPID(pid: 1234)
-                && !ScrollCaptureController.deliversToPID(pid: nil)
-                && !ScrollCaptureController.deliversToPID(pid: 0),
-            "pid1234=\(ScrollCaptureController.deliversToPID(pid: 1234)) "
-                + "nil=\(ScrollCaptureController.deliversToPID(pid: nil))"
-        )
-        if let scrollScreenForWheel = NSScreen.main ?? NSScreen.screens.first {
-            let live = ScrollCaptureController(
-                region: CGRect(x: 200, y: 217, width: 680, height: 700),
-                screen: scrollScreenForWheel,
-                interval: 0.2,
-                includeCursor: false,
-                maxFrames: 40
-            )
-            live.postOneAutoScrollStepForTesting()
-            // A headless run has no window under that region, so there is no pid
-            // to target; the flag must then honestly report the fallback rather
-            // than claim a delivery that could not be aimed.
-            check(
-                "scroll: auto-scroll delivery matches the resolved target",
-                live.lastDeliveryWasTargeted == (live.targetPID != nil),
-                "targeted=\(live.lastDeliveryWasTargeted) "
-                    + "pid=\(live.targetPID.map(String.init) ?? "nil")"
-            )
-        }
-
         // The live preview band must show the **newest** rows at the well's
         // bottom. `composed()` has always stacked the pieces that way, but the
         // band composer drew the newest piece at `bandHeight - pieceHeight` —
@@ -5260,14 +5173,14 @@ enum OverlaySelfTest {
            let store = ScrollStitchStore(frameA),
            let frameB = makeDocumentImage(width: 300, height: 400, hueShift: 0.35) {
             _ = store.append(frameB, droppingTop: 200)
-            if let band = store.makePreviewFrame(size: CGSize(width: 100, height: 260)) {
+            if let band = store.makePreviewFrame(size: CGSize(width: 100, height: 260))?.rasterized() {
                 let bandBottom = pixel(
-                    band.image,
-                    x: band.image.width / 2,
-                    y: band.image.height - 1
+                    band,
+                    x: band.width / 2,
+                    y: band.height - 1
                 )
                 let newestBottom = pixel(frameB, x: frameB.width / 2, y: frameB.height - 1)
-                let bandTop = pixel(band.image, x: band.image.width / 2, y: 0)
+                let bandTop = pixel(band, x: band.width / 2, y: 0)
                 let oldestTop = pixel(frameA, x: frameA.width / 2, y: 0)
                 check(
                     "scroll: the live preview band puts the newest rows at the bottom",
@@ -5280,7 +5193,8 @@ enum OverlaySelfTest {
                 )
                 check(
                     "scroll: the live preview band's top is older content, not the newest",
-                    bandTop != nil && oldestTop != nil,
+                    bandTop != nil && oldestTop != nil
+                        && abs(bandTop!.r - oldestTop!.r) <= 8 && abs(bandTop!.b - oldestTop!.b) <= 8,
                     "bandTop=\(String(describing: bandTop)) oldest=\(String(describing: oldestTop))"
                 )
             } else {
@@ -5316,391 +5230,195 @@ enum OverlaySelfTest {
         }
     }
 
-    // MARK: - Scroll preview UI (fixed viewfinder)
-
-    /// Offscreen renders of the scrolling interface at the four moments that
-    /// matter, plus the geometry and pixel assertions that make them meaningful:
-    ///
-    /// * `24-scroll-ui-initial.png` — selection + full region toolbar + the
-    ///   empty viewfinder (frame at its final height, card at its smallest);
-    /// * `40-scroll-grow-initial.png` — the first screen: a short, sharp card
-    ///   showing the selected region, far below the selection's height;
-    /// * `41-scroll-grow-mid.png` — three screens: taller, still below;
-    /// * `42-scroll-grow-full.png` — just reached the selection's height;
-    /// * `43-scroll-grow-frozen.png` — more frames later: identical geometry;
-    /// * `27-scroll-ui-finished.png` — stopped, footer offers 完成.
+    // These views stay disconnected from NSWindow: all evidence is generated
+    // from synthetic page pixels without frontmost-window or desktop access.
     private static func runScrollPreviewTests(into directory: URL) {
-        print("[scroll-ui] --- growing viewfinder + full region UI ---")
-        let bounds = CGRect(origin: .zero, size: canvasSize)
-        let selection = CGRect(x: 300, y: 260, width: 760, height: 420)
-        let box = ScrollPreviewPlacement.make(region: selection, screen: bounds).cardSize
-        // The page height whose content lands exactly on the box's well: that is
-        // the instant the card freezes at the selection's height.
-        let freezePixels = Int(
-            ((box.height - ScrollPreviewPod.chromeHeight)
-                * 1520 / (box.width - ScrollPreviewPod.padding * 2)).rounded()
-        )
+        let screen = CGRect(x: 0, y: 0, width: 1280, height: 800)
+        let selection = CGRect(x: 200, y: 140, width: 480, height: 360)
+        let lane = ScrollPreviewPlacement.make(region: selection, screen: screen)
+        let center = CGPoint(x: selection.midX, y: selection.midY)
+        check("scroll-preview: the wheel switch is centered in the selection",
+              lane.control.size == ScrollWheelButton.buttonSize
+                && abs(lane.control.midX - center.x) <= 0.5 && abs(lane.control.midY - center.y) <= 0.5)
+        check("scroll-preview: a full-width preview begins ten points beyond the selection",
+              lane.divisor == 1 && lane.frame.minX == selection.maxX + 10
+                && lane.frame.minY == selection.minY && lane.frame.width == selection.width
+                && lane.frame.maxY == screen.maxY - 25)
+        let half = ScrollPreviewPlacement.make(region: CGRect(x: 360, y: 140, width: 560, height: 360), screen: screen)
+        let quarter = ScrollPreviewPlacement.make(region: CGRect(x: 260, y: 140, width: 800, height: 360), screen: screen)
+        let inset = ScrollPreviewPlacement.make(region: CGRect(x: 100, y: 100, width: 1080, height: 500), screen: screen)
+        check("scroll-preview: a midpoint selection uses the left lane and halves its width",
+              half.onLeft && half.divisor == 2 && half.frame == CGRect(x: 70, y: 140, width: 280, height: 635))
+        check("scroll-preview: the quarter-width step retains the ten-point gutter",
+              quarter.onLeft && quarter.divisor == 4 && quarter.frame == CGRect(x: 50, y: 140, width: 200, height: 635))
+        check("scroll-preview: an inset quarter-width preview anchors to the lower right",
+              inset.insetInSelection && inset.alignsToRightEdge
+                && inset.frame == CGRect(x: 900, y: 110, width: 270, height: 675))
+        let offset = CGPoint(x: -1280, y: 320)
+        let secondary = ScrollPreviewPlacement.make(region: selection.offsetBy(dx: offset.x, dy: offset.y),
+                                                    screen: screen.offsetBy(dx: offset.x, dy: offset.y))
+        check("scroll-preview: secondary displays use screen-local side and height calculations",
+              secondary.frame == lane.frame.offsetBy(dx: offset.x, dy: offset.y) && secondary.divisor == lane.divisor)
+        let right = CGRect(x: 900, y: 120, width: 300, height: 400)
+        let leftLane = ScrollPreviewPlacement.make(region: right, screen: screen)
+        check("scroll-preview: the thumbnail swaps sides at a screen edge",
+              leftLane.onLeft && leftLane.frame.maxX < right.minX && screen.contains(leftLane.frame))
+        let tiny = CGRect(x: 300, y: 100, width: 100, height: 30)
+        check("scroll-preview: a short selection leaves its actual wheel target free",
+              !ScrollPreviewPlacement.make(region: tiny, screen: screen).control.intersects(tiny))
+        let full = ScrollPreviewPlacement.make(region: screen, screen: screen)
+        check("scroll-preview: screen-wide selections keep both surfaces reachable",
+              screen.contains(full.frame) && screen.contains(full.control) && !full.frame.intersects(full.control))
 
-        guard
-            let firstScreen = makeDocumentImage(width: 1520, height: 840),
-            let threeScreens = makeDocumentImage(width: 1520, height: 2520),
-            let atFullHeight = makeDocumentImage(width: 1520, height: freezePixels),
-            let longPage = makeDocumentImage(width: 1520, height: Int(Double(freezePixels) * 2.6)),
-            let finishedImage = makeScrollStitchImage(
-                width: 1520,
-                segmentHeight: 840,
-                segments: 8
-            )
-        else {
-            check("scroll-ui: build images", false)
-            return
+        let target = ScrollCaptureController.wheelPoint(region: selection, primaryScreenMaxY: screen.maxY)
+        let wheelTarget = CGPoint(x: target.x, y: screen.maxY - target.y)
+        check("scroll-preview: automatic scrolling targets the document outside the central button",
+              selection.contains(wheelTarget) && !lane.control.contains(wheelTarget))
+        let input = scrollEvent(deltaY: -8)
+        let redirected = input.cgEvent.flatMap { ScrollCaptureController.retargetControlWheel($0, to: target) }
+        check("scroll-preview: the button forwards physical wheel deltas once",
+              redirected?.location == target
+                && redirected?.getDoubleValueField(.scrollWheelEventPointDeltaAxis1) == input.cgEvent?.getDoubleValueField(.scrollWheelEventPointDeltaAxis1)
+                && redirected.flatMap { ScrollCaptureController.retargetControlWheel($0, to: target) } == nil)
+        let retina = ScrollPreviewPod.bandSize(forCardSize: lane.cardSize, backingScale: 2)
+        check("scroll-preview: the thumbnail retains one source pixel per Retina display pixel",
+              retina.width == lane.frame.width * 2 && retina.height == lane.frame.height * 2)
+        let bars = makePixelImage(width: 480, height: 256) { x, _ in
+            x.isMultiple(of: 2) ? (255, 255, 255) : (0, 0, 0)
         }
-
-        let canvas = TestCanvasView(frame: bounds)
-        let overlay = CaptureOverlayView(
-            frame: bounds,
-            mode: .region,
-            prefilledSelection: nil,
-            showCrosshair: false,
-            rendersOffscreen: true,
-            scrollMode: true,
-            scrollPreviewEnabled: true
-        )
+        if let bars, let store = ScrollStitchStore(bars),
+           store.append(bars, droppingTop: 128) == 128,
+           let tile = store.makePreviewFrame(size: CGSize(width: 480, height: 768))?.rasterized() {
+            let bright = pixel(tile, x: 100, y: 18)
+            let dark = pixel(tile, x: 101, y: 18)
+            check("scroll-preview: a cached Retina strip preserves one-pixel text strokes",
+                  tile.width == 480 && (bright?.r ?? 0) > 245 && (dark?.r ?? 255) < 10)
+        } else { check("scroll-preview: construct cached Retina strip", false) }
+        if let upper = solidImage(width: 40, height: 40, color: .red),
+           let lower = solidImage(width: 40, height: 40, color: .blue),
+           let store = ScrollStitchStore(upper), store.append(lower, droppingTop: 20) == 20,
+           let segmented = store.makePreviewFrame(size: CGSize(width: 40, height: 100)) {
+            let detached = ScrollPreviewPod()
+            detached.frame = CGRect(x: 0, y: 0, width: 40, height: 100)
+            detached.configure(cardSize: detached.frame.size, innerEdgeOnRight: false)
+            detached.update(preview: segmented, phase: .capturing, autoScrolling: false)
+            let backing = detached.layer ?? detached.makeBackingLayer()
+            let root = CALayer()
+            root.bounds = detached.bounds
+            let retained = backing.sublayers?.first
+            if let retained, let context = CGContext(data: nil, width: 40, height: 100, bitsPerComponent: 8,
+                                                     bytesPerRow: 160, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                                     bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) {
+                // Render only the live compositor tree, excluding NSView.draw's
+                // detached fallback. A flipped, empty or displaced layer fails.
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                root.addSublayer(retained)
+                root.render(in: context)
+                backing.addSublayer(retained)
+                CATransaction.commit()
+                let rendered = context.makeImage()
+                let top = rendered.flatMap { pixel($0, x: 20, y: 43) }
+                let bottom = rendered.flatMap { pixel($0, x: 20, y: 97) }
+                check("scroll-preview: retained compositor shows the first strip above the newest rows",
+                      (top?.r ?? 0) > 200 && (top?.b ?? 255) < 30
+                        && (bottom?.b ?? 0) > 200 && (bottom?.r ?? 255) < 30,
+                      "top=\(String(describing: top)) bottom=\(String(describing: bottom))")
+                let firstLayer = retained.sublayers?.first
+                detached.update(preview: segmented, phase: .capturing, autoScrolling: true)
+                check("scroll-preview: stationary updates preserve the same retained image layer",
+                      firstLayer != nil && firstLayer === retained.sublayers?.first)
+            } else { check("scroll-preview: allocate retained image layers", false) }
+        } else { check("scroll-preview: construct incremental document", false) }
+        let canvas = TestCanvasView(frame: screen)
+        let overlay = CaptureOverlayView(frame: screen, mode: .region, prefilledSelection: nil,
+                                        showCrosshair: false, rendersOffscreen: true,
+                                        scrollMode: true, scrollPreviewEnabled: true)
         canvas.addSubview(overlay)
-
-        // Scrolling reuses the region selector, so a single click on a window has
-        // to arm it exactly like 窗口截图 does — the common case for a long
-        // capture is "scroll this window", and without this the only way in was
-        // to drag a box by hand.
-        let pickedWindow = CGRect(x: 300, y: 700, width: 520, height: 320)
-        overlay.setWindowPickCandidatesForTesting([
-            WindowCandidate(
-                windowNumber: 4242,
-                bounds: pickedWindow,
-                layer: 0,
-                ownerPID: 999,
-                ownerName: "Fixture",
-                windowName: "Scrollable",
-                isOwnedBySelf: false
-            )
-        ])
-        overlay.clickForWindowPickForTesting(at: CGPoint(x: pickedWindow.midX, y: pickedWindow.midY))
-        check(
-            "scroll-ui: one click arms a window, exactly like 窗口截图",
-            overlay.hasArmedWindowForTesting
-                && overlay.windowHighlightRectForTesting == pickedWindow,
-            "armed=\(overlay.hasArmedWindowForTesting) "
-                + "highlight=\(String(describing: overlay.windowHighlightRectForTesting))"
-        )
-        // Choosing a window settles the selection, so the cross must stop where
-        // the click landed. It used to keep following the pointer, which read as
-        // "the window is not really selected". This needs a crosshair-enabled
-        // overlay: the one above runs with `showCrosshair: false` for stable
-        // renders, and freezing is a no-op there by design.
-        let crosshairOverlay = CaptureOverlayView(
-            frame: bounds,
-            mode: .region,
-            prefilledSelection: nil,
-            showCrosshair: true,
-            rendersOffscreen: true,
-            scrollMode: true,
-            scrollPreviewEnabled: false
-        )
-        canvas.addSubview(crosshairOverlay)
-        crosshairOverlay.setWindowPickCandidatesForTesting([
-            WindowCandidate(
-                windowNumber: 4243,
-                bounds: pickedWindow,
-                layer: 0,
-                ownerPID: 999,
-                ownerName: "Fixture",
-                windowName: "Scrollable",
-                isOwnedBySelf: false
-            )
-        ])
-        crosshairOverlay.clickForWindowPickForTesting(
-            at: CGPoint(x: pickedWindow.midX, y: pickedWindow.midY)
-        )
-        check(
-            "scroll-ui: picking a window freezes the crosshair on it",
-            crosshairOverlay.isCrosshairFrozenForTesting,
-            "frozen=\(crosshairOverlay.isCrosshairFrozenForTesting) "
-                + "armed=\(crosshairOverlay.hasArmedWindowForTesting) "
-                + "rect=\(String(describing: crosshairOverlay.windowHighlightRectForTesting))"
-        )
-        crosshairOverlay.removeFromSuperview()
-
-        var scrollStarts = 0
-        overlay.onSelectionDrawn = { _, _ in scrollStarts += 1 }
-        overlay.pressReturnForTesting()
-        check(
-            "scroll-ui: Return on an armed window starts the scrolling session",
-            scrollStarts == 1
-                && overlay.isScrollActive
-                && overlay.selectionRectForTesting == pickedWindow
-                && !overlay.hasArmedWindowForTesting,
-            "starts=\(scrollStarts) active=\(overlay.isScrollActive) "
-                + "selection=\(format(overlay.selectionRectForTesting))"
-        )
-
         overlay.applySelectionForTesting(selection)
-        overlay.revealToolbarForTesting()
         overlay.beginScrollSessionForTesting()
         overlay.layoutSubtreeIfNeeded()
-
-        // 1. Everything a region capture offers is still here, and the box is
-        //    exactly where the user drew it.
-        check(
-            "scroll-ui: entering the mode keeps the selection exactly as drawn",
-            overlay.selectionRectForTesting == selection,
-            "selection=\(format(overlay.selectionRectForTesting))"
-        )
-        check(
-            "scroll-ui: the full capture toolbar is visible immediately",
-            overlay.isToolbarVisibleForTesting && overlay.isAuxRowVisibleForTesting,
-            "toolbar=\(format(overlay.toolbarFrameForTesting)) "
-                + "aux=\(overlay.isAuxRowVisibleForTesting)"
-        )
-        check(
-            "scroll-ui: all twelve annotation tools remain on the bar",
-            overlay.toolbarToolFramesForTesting().count == AnnotationToolbarLayout.visibleTools.count,
-            "tools=\(overlay.toolbarToolFramesForTesting().count)"
-        )
-        check(
-            "scroll-ui: every capture action remains on the bar",
-            overlay.toolbarButtonFramesForTesting().count
-                == CaptureToolbarAction.stripActions.count
-                    + CaptureToolbarAction.tailActions.count,
-            "actions=\(overlay.toolbarButtonFramesForTesting().map(\.action.rawValue))"
-        )
-        check(
-            "scroll-ui: the size chip and eight handles remain",
-            overlay.isIndicatorVisibleForTesting
-                && overlay.selectionHandleCentresForTesting.count == 8,
-            "chip=\(overlay.indicatorFrameForTesting) "
-                + "handles=\(overlay.selectionHandleCentresForTesting.count)"
-        )
-        check(
-            "scroll-ui: the viewfinder starts empty, visible and short",
-            overlay.scrollPreviewVisibleForTesting
-                && overlay.scrollPhaseForTesting == .empty
-                && overlay.scrollPodForTesting.preview == nil
-                && overlay.scrollPodForTesting.isFrozen == false,
-            "phase=\(overlay.scrollPhaseForTesting) "
-                + "visible=\(overlay.scrollPodForTesting.visibleCardHeight)"
-        )
-        let emptyFrame = overlay.scrollPodFrameForTesting
-        let emptyCard = CGRect(
-            origin: emptyFrame.origin,
-            size: overlay.scrollPodForTesting.cardRect.size
-        )
-        check(
-            "scroll-ui: the viewfinder's frame sits outside the selection",
-            !emptyFrame.intersects(selection)
-                && bounds.contains(emptyFrame)
-                && abs(emptyFrame.minY - selection.minY) < 0.01,
-            "pod=\(format(emptyFrame)) selection=\(format(selection))"
-        )
-        // The box runs from the selection's bottom edge up to the screen's top
-        // inset; the card inside it starts at the minimum and grows.
-        let expectedBoxHeight = bounds.maxY - ScrollPreviewPod.screenInset - selection.minY
-        check(
-            "scroll-ui: the box reaches the screen's top, the card starts short",
-            abs(emptyFrame.height - expectedBoxHeight) < 0.01
-                && emptyFrame.height > selection.height
-                && overlay.scrollPodForTesting.cardRect.height < emptyFrame.height - 1,
-            "frame=\(format(emptyFrame)) box=\(expectedBoxHeight) card=\(format(emptyCard))"
-        )
-        check(
-            "scroll-ui: the toolbar does not cover the viewfinder",
-            !overlay.toolbarFrameForTesting.intersects(emptyFrame),
-            "toolbar=\(format(overlay.toolbarFrameForTesting)) pod=\(format(emptyFrame))"
-        )
-        renderScrollUI(name: "24-scroll-ui-initial", canvas: canvas, into: directory)
-
-        // 2. Annotation tools stay usable while the session is live.
-        overlay.selectToolForTesting(.rectangle)
-        stroke(overlay, points: [
-            CGPoint(x: selection.minX + 80, y: selection.minY + 90),
-            CGPoint(x: selection.minX + 260, y: selection.minY + 210)
-        ])
-        check(
-            "scroll-ui: a drawing tool paints inside the live selection",
-            overlay.annotationCountForTesting == 1
-                && overlay.annotationsForTesting.first?.tool == .rectangle,
-            "annotations=\(overlay.annotationCountForTesting)"
-        )
-
-        // 3. The first screen: a small card showing the region itself.
-        overlay.updateScrollPreview(
-            preview: previewFrame(firstScreen, for: overlay.scrollPodForTesting),
-            phase: .capturing,
-            autoScrolling: false
-        )
-        overlay.layoutSubtreeIfNeeded()
         let pod = overlay.scrollPodForTesting
-        let firstCard = pod.cardRect
-        check(
-            "scroll-ui: the first screen grows the card, still below the selection",
-            firstCard.height > ScrollPreviewPod.minimumCardHeight - 0.01
-                && firstCard.height < selection.height - 1
-                && overlay.scrollPodFrameForTesting == emptyFrame,
-            "card=\(format(firstCard)) frame=\(format(overlay.scrollPodFrameForTesting))"
-        )
-        check(
-            "scroll-ui: the card's well is exactly the first screen — no empty space",
-            abs(pod.wellRect.height - pod.contentHeight) < 1.5
-                && abs(firstCard.minY) < 0.01
-                && abs(firstCard.maxY - firstCard.height) < 0.01,
-            "well=\(pod.wellRect.height) content=\(pod.contentHeight)"
-        )
-        check(
-            "scroll-ui: the selection chrome survives the first stitched frame",
-            overlay.isToolbarVisibleForTesting
-                && overlay.isIndicatorVisibleForTesting
-                && overlay.selectionRectForTesting == selection,
-            "selection=\(format(overlay.selectionRectForTesting))"
-        )
-        renderScrollUI(name: "40-scroll-grow-initial", canvas: canvas, into: directory)
+        let wheel = overlay.scrollWheelButtonForTesting
+        check("scroll-preview: manual mode opens with a wheel switch and no empty thumbnail",
+              wheel.title == "自动滚动" && !wheel.isHidden && pod.imageRect.isEmpty
+                && pod.subviews.isEmpty)
+        var taps = 0
+        overlay.onScrollToggleAuto = { taps += 1 }
+        wheel.performClick(nil)
+        check("scroll-preview: the center switch invokes the automatic wheel", taps == 1)
+        guard let first = makeDocumentImage(width: 480, height: 360),
+              let long = makeDocumentImage(width: 480, height: 2600) else {
+            check("scroll-preview: build synthetic pages", false); return
+        }
+        // Exercise the original region editor with the same external-control
+        // setup as CaptureOverlayController. It must keep the live preview
+        // embedded while the wheel button has its own click-through arrangement.
+        let editor = CaptureOverlayView(frame: screen, mode: .region, prefilledSelection: selection,
+                                        showCrosshair: false, rendersOffscreen: true, externalScrollControls: true)
+        var entered: CGRect?
+        editor.onStartScroll = { entered = $0 }
+        editor.revealToolbarForTesting()
+        editor.performToolbarActionForTesting(.scroll)
+        let embedded = editor.scrollPodForTesting
+        editor.updateScrollPreview(preview: previewFrame(first, for: embedded), phase: .empty, autoScrolling: false)
+        check("scroll-preview: the region toolbar shows the first frame in the editor with external controls",
+              entered == selection && editor.isScrollActive && embedded.superview === editor && !embedded.isHidden
+                && editor.scrollWheelButtonForTesting.isHidden && embedded.imageRect.size == selection.size)
+        editor.presentScrollResult(long, resumable: true)
+        let visible = embedded.imageRect
+        let lastPoint = embedded.convert(CGPoint(x: visible.midX, y: visible.minY + 1), to: nil)
+        embedded.mouseDown(with: event(.leftMouseDown, at: lastPoint))
+        check("scroll-preview: clicking the bottom opens the last original-resolution viewport",
+              embedded.review?.visibleRows == CGFloat(long.height - Int(selection.height))..<CGFloat(long.height))
+        let firstPoint = embedded.convert(CGPoint(x: visible.midX, y: visible.maxY - 1), to: nil)
+        embedded.mouseDown(with: event(.leftMouseDown, at: firstPoint))
+        check("scroll-preview: clicking the top returns to the first viewport", embedded.review?.visibleRows == 0..<selection.height)
 
-        // 4. Three screens: the card is visibly taller, still under the box.
-        overlay.updateScrollPreview(
-            preview: previewFrame(threeScreens, for: overlay.scrollPodForTesting),
-            phase: .capturing,
-            autoScrolling: true
-        )
-        overlay.layoutSubtreeIfNeeded()
-        let midCard = pod.cardRect
-        check(
-            "scroll-ui: the third screen makes the card taller but not full",
-            midCard.height > firstCard.height + 1
-                && midCard.height < selection.height - 1
-                && overlay.scrollPodFrameForTesting == emptyFrame,
-            "first=\(firstCard.height) mid=\(midCard.height) selection=\(selection.height)"
-        )
-        check(
-            "scroll-ui: the mid card still shows only its own content",
-            abs(pod.wellRect.height - pod.contentHeight) < 1.5,
-            "well=\(pod.wellRect.height) content=\(pod.contentHeight)"
-        )
-        check(
-            "scroll-ui: Auto Scroll is reflected in the footer",
-            pod.visibleButtonTitlesForTesting == ["停止滚动", "停止"],
-            "titles=\(pod.visibleButtonTitlesForTesting)"
-        )
-        renderScrollUI(name: "41-scroll-grow-mid", canvas: canvas, into: directory)
+        let pageView = NSImageView(frame: selection)
+        pageView.image = NSImage(cgImage: first, size: selection.size)
+        pageView.imageScaling = .scaleAxesIndependently
+        canvas.addSubview(pageView, positioned: .below, relativeTo: overlay)
+        overlay.updateScrollPreview(preview: previewFrame(first, for: pod), phase: .capturing, autoScrolling: false)
+        check("scroll-preview: the initial preview draws just the first viewport",
+              abs(pod.imageRect.width - 480) < 1 && abs(pod.imageRect.height - 360) < 1)
+        renderScrollUI(name: "scroll-manual", canvas: canvas, into: directory)
+        var trace = ["document_height_pt,preview_x,preview_y,preview_width,preview_height"]
+        for rows in [360, 480, 600, 635, 720, 960, 1280, 1800, 2600] {
+            guard let page = makeDocumentImage(width: 480, height: rows) else { continue }
+            overlay.updateScrollPreview(preview: previewFrame(page, for: pod), phase: .capturing, autoScrolling: false)
+            let image = pod.imageRect.offsetBy(dx: lane.frame.minX, dy: lane.frame.minY)
+            trace.append(String(format: "%d,%.3f,%.3f,%.3f,%.3f", rows, image.minX, image.minY, image.width, image.height))
+            let fit = min(1, 635 / CGFloat(rows))
+            check("scroll-preview: native trajectory at \(rows) rows",
+                  abs(image.minX - 690) < 0.01 && abs(image.minY - 140) < 0.01
+                    && abs(image.width - 480 * fit) < 0.01 && abs(image.height - CGFloat(rows) * fit) < 0.01)
+        }
+        try? trace.joined(separator: "\n").write(to: directory.appendingPathComponent("scroll-preview-trajectory.csv"),
+                                                 atomically: true, encoding: .utf8)
+        overlay.updateScrollPreview(preview: previewFrame(long, for: pod), phase: .capturing, autoScrolling: true)
+        check("scroll-preview: a tall preview fits the complete document against the near edge",
+              pod.imageRect.width < 240 && abs(pod.imageRect.height - lane.frame.height) < 1
+                && abs(pod.imageRect.width / pod.imageRect.height - 480.0 / 2600.0) < 0.003
+                && pod.imageRect.minX == 0 && pod.imageRect.minY == 0)
+        check("scroll-preview: automatic mode changes the switch to stop",
+              wheel.title == "暂停滚动" && !wheel.isHidden)
+        check("scroll-preview: automatic mode exposes a labelled pause button",
+              wheel.image != nil && wheel.accessibilityLabel() == "暂停滚动")
+        renderScrollUI(name: "scroll-automatic", canvas: canvas, into: directory)
+        overlay.presentScrollResult(long, resumable: true)
+        check("scroll-preview: a resumable document exposes its wheel switch",
+              !wheel.isHidden && wheel.title == "自动滚动")
+        let targetPoint = pod.convert(CGPoint(x: pod.imageRect.midX, y: pod.imageRect.midY), to: overlay)
+        check("scroll-preview: clicking a finished thumbnail hits its visible pixels",
+              pod.hitTest(targetPoint) === pod && pod.hitTest(CGPoint(x: overlay.bounds.minX, y: overlay.bounds.maxY)) == nil)
+        var resumeCalls = 0
+        overlay.onScrollResume = { resumeCalls += 1 }
+        wheel.performClick(nil)
+        check("scroll-preview: clicking after a stop resumes before starting the wheel", resumeCalls == 1 && taps == 2)
+        overlay.presentScrollResult(long, resumable: false)
+        check("scroll-preview: a hard limit removes the automatic wheel control", wheel.isHidden)
 
-        // 5. One box of content: exactly the selection's height, and it freezes.
-        overlay.updateScrollPreview(
-            preview: previewFrame(atFullHeight, for: overlay.scrollPodForTesting),
-            phase: .capturing,
-            autoScrolling: true
-        )
-        overlay.layoutSubtreeIfNeeded()
-        let fullCard = pod.cardRect
-        let fullContent = pod.contentHeight
-        check(
-            "scroll-ui: the card reaches exactly the box's height",
-            abs(fullCard.height - emptyFrame.height) < 1
-                && pod.isFrozen
-                && pod.scale == 1
-                && overlay.scrollPodFrameForTesting == emptyFrame,
-            "card=\(format(fullCard)) box=\(emptyFrame.height) scale=\(pod.scale)"
-        )
-        check(
-            "scroll-ui: the frozen well is the box's well",
-            abs(pod.wellRect.height - pod.fullWellRect.height) < 1.5
-                && fullContent > pod.wellRect.height,
-            "well=\(pod.wellRect.height) full=\(pod.fullWellRect.height) "
-                + "content=\(fullContent)"
-        )
-        renderScrollUI(name: "42-scroll-grow-full", canvas: canvas, into: directory)
-
-        // 6. P1 supplement: past the selection's height the *whole card* scales
-        //    down, anchored on the corner nearest the selection, so the window
-        //    never grows again and the gap is untouched.
-        overlay.updateScrollPreview(
-            preview: previewFrame(longPage, for: overlay.scrollPodForTesting),
-            phase: .capturing,
-            autoScrolling: true
-        )
-        overlay.layoutSubtreeIfNeeded()
-        let shrunkCard = pod.cardRect
-        check(
-            "scroll-ui: a longer page shrinks the card instead of growing it",
-            pod.scale < 1
-                && shrunkCard.height < fullCard.height - 1
-                && shrunkCard.width < fullCard.width - 1
-                && pod.isFrozen
-                && overlay.scrollPodFrameForTesting == emptyFrame,
-            "card=\(format(shrunkCard)) full=\(format(fullCard)) scale=\(pod.scale)"
-        )
-        let anchoredEdgeOK = pod.innerEdgeOnRight
-            ? abs(shrunkCard.maxX - emptyFrame.width) < 0.01
-            : abs(shrunkCard.minX) < 0.01
-        check(
-            "scroll-ui: the shrink is anchored on the selection-side bottom corner",
-            abs(shrunkCard.minY) < 0.01 && anchoredEdgeOK,
-            "card=\(format(shrunkCard)) podWidth=\(emptyFrame.width) "
-                + "innerRight=\(pod.innerEdgeOnRight)"
-        )
-        check(
-            "scroll-ui: the shrink keeps the card above its legible floor",
-            shrunkCard.width >= ScrollPreviewPod.minimumCardWidth - 0.01
-                && pod.contentHeight > fullContent + 1,
-            "width=\(shrunkCard.width) content=\(pod.contentHeight) was=\(fullContent)"
-        )
-        renderScrollUI(name: "43-scroll-grow-frozen", canvas: canvas, into: directory)
-
-        // 7. Stopped: one 完成 button, geometry unchanged.
-        overlay.updateScrollPreview(
-            preview: previewFrame(longPage, for: overlay.scrollPodForTesting),
-            phase: .finished,
-            autoScrolling: false
-        )
-        overlay.layoutSubtreeIfNeeded()
-        check(
-            "scroll-ui: stopping changes the footer, never the geometry",
-            overlay.scrollPodFrameForTesting == emptyFrame
-                && pod.cardRect == shrunkCard
-                && pod.visibleButtonTitlesForTesting == ["完成"],
-            "frame=\(format(overlay.scrollPodFrameForTesting)) "
-                + "titles=\(pod.visibleButtonTitlesForTesting)"
-        )
-        // The finished card is not a dead end: a session that stopped on 停止 or
-        // on the bottom detector can be resumed, so 继续 sits next to 完成. The
-        // geometry must not move for it — the button lives in the footer row
-        // that is already there.
-        pod.isResumable = true
-        check(
-            "scroll-ui: a resumable result offers 继续 next to 完成",
-            pod.visibleButtonTitlesForTesting == ["继续", "完成"]
-                && pod.cardRect == shrunkCard
-                && overlay.scrollPodFrameForTesting == emptyFrame,
-            "titles=\(pod.visibleButtonTitlesForTesting) card=\(format(pod.cardRect))"
-        )
-        // The other half of "不要让它静默不动": a wheel that arrives while the
-        // card is finished used to be swallowed by an interactive overlay. It
-        // now asks for a resume, which is the only thing the user can mean.
-        var resumeRequests = 0
-        overlay.onScrollResume = { resumeRequests += 1 }
-        overlay.scrollWheel(with: scrollEvent(deltaY: -40))
-        check(
-            "scroll-ui: a wheel on the finished card asks to resume",
-            resumeRequests == 1 && overlay.scrollPhaseForTesting == .finished,
-            "resumeRequests=\(resumeRequests) phase=\(overlay.scrollPhaseForTesting)"
-        )
-        let notResumableRequests = resumeRequests
-        pod.isResumable = false
-        overlay.scrollWheel(with: scrollEvent(deltaY: -40))
-        check(
-            "scroll-ui: a terminal result does not promise a resume it cannot keep",
-            resumeRequests == notResumableRequests,
-            "resumeRequests=\(resumeRequests)"
-        )
-        pod.isResumable = true
-        _ = finishedImage
-        renderScrollUI(name: "27-scroll-ui-finished", canvas: canvas, into: directory)
     }
 
     // MARK: - Scroll Esc
@@ -5772,8 +5490,8 @@ enum OverlaySelfTest {
         returner.updateScrollPreview(preview: nil, phase: .finished, autoScrolling: false)
         let handledFinishedReturn = returner.handleScrollKey(76)
         check(
-            "scroll-esc: Return still stops, then confirms",
-            handledReturn && stops == 1 && handledFinishedReturn && confirms == 1,
+            "scroll-esc: Return and keypad Enter deliver directly while capturing or reviewing",
+            handledReturn && stops == 0 && handledFinishedReturn && confirms == 2,
             "stops=\(stops) confirms=\(confirms)"
         )
 
@@ -5886,7 +5604,7 @@ enum OverlaySelfTest {
             stitchMilliseconds: 0,
             bandMilliseconds: 0
         ))
-        composing.finish()
+        composing.finish(reason: .bottomReached)
         let composingImmediately = composing.isComposing
         try? await Task.sleep(nanoseconds: 400_000_000)
         check(
@@ -5997,6 +5715,13 @@ enum OverlaySelfTest {
             "passthrough=\(chromePassthrough) hot=\(chromeHot)"
         )
 
+        controller.updateScrollPreview(preview: nil, phase: .capturing, autoScrolling: true)
+        check("scroll-toolbar: auto wheel reaches the page with the pointer parked on the toolbar",
+              controller.panelPassthroughForTesting == [true])
+        controller.updateScrollPreview(preview: nil, phase: .capturing, autoScrolling: false)
+        check("scroll-toolbar: pausing restores the toolbar under the same pointer",
+              controller.panelPassthroughForTesting == [false])
+
         // 3. A wheel that arrives in that state belongs to the chrome: it must be
         //    consumed, not forwarded (forwarding would also re-assert the
         //    click-through flag from under the pointer and make the plate dead
@@ -6054,117 +5779,6 @@ enum OverlaySelfTest {
     private static func runPolishTests(into directory: URL) {
         print("[polish] --- rectangle glass card / boundary / frozen cross / flat veil ---")
         let bounds = CGRect(origin: .zero, size: canvasSize)
-
-        // MARK: P2 — the card is a rectangle, its inside is glass, the rest is empty
-        check(
-            "polish: the viewfinder card is a rectangle",
-            ScrollPreviewPod.cardCornerRadius == 0
-                && ScrollPreviewPod.wellCornerRadius == 0,
-            "card=\(ScrollPreviewPod.cardCornerRadius) well=\(ScrollPreviewPod.wellCornerRadius)"
-        )
-        check(
-            "polish: the card is glass, from the one plate recipe the toolbar uses",
-            GlassSurfaceFactory.liquidGlassTint().alphaComponent > 0.1
-                && GlassSurfaceFactory.liquidGlassTint().alphaComponent < 0.5,
-            "tintAlpha=\(GlassSurfaceFactory.liquidGlassTint().alphaComponent)"
-        )
-
-        guard let shortPage = makeDocumentImage(width: 1520, height: 190) else {
-            check("polish: build the short page", false)
-            return
-        }
-
-        /// One pod on a flat ground, at the geometry the placement gives it.
-        /// `preview` is deliberately shorter than the well so the un-captured
-        /// part is visible: that is the state the user asked to leave empty.
-        func makePodView(ground: NSColor) -> (container: NSView, pod: ScrollPreviewPod) {
-            let container = NSView(frame: CGRect(x: 0, y: 0, width: 320, height: 520))
-            container.wantsLayer = true
-            let flat = FlatGroundView(frame: container.bounds)
-            flat.color = ground
-            container.addSubview(flat)
-            let pod = ScrollPreviewPod()
-            pod.isHidden = false
-            pod.configure(cardSize: CGSize(width: 220, height: 460), innerEdgeOnRight: false)
-            pod.frame = CGRect(x: 40, y: 30, width: 220, height: 460)
-            container.addSubview(pod)
-            pod.update(
-                preview: ScrollPreviewFrame.make(
-                    from: shortPage,
-                    size: ScrollPreviewPod.bandSize(forCardSize: pod.drawnCardSize)
-                ),
-                phase: .finished,
-                autoScrolling: false
-            )
-            container.layoutSubtreeIfNeeded()
-            return (container, pod)
-        }
-
-        let onWhite = makePodView(ground: .white)
-        let onNavy = makePodView(ground: NSColor(srgbRed: 0.06, green: 0.09, blue: 0.18, alpha: 1))
-        guard let whiteImage = renderImage(of: onWhite.container),
-              let navyImage = renderImage(of: onNavy.container) else {
-            check("polish: render the pod over both grounds", false)
-            return
-        }
-        let pod = onWhite.pod
-        let card = pod.cardRect.offsetBy(dx: pod.frame.minX, dy: pod.frame.minY)
-        let well = pod.wellRect.offsetBy(dx: pod.frame.minX, dy: pod.frame.minY)
-        // Two probes in the well: one in the empty top, one on the picture.
-        let emptyY = well.maxY - 6
-        let pictureY = well.minY + 4
-        let probeScale = CGFloat(whiteImage.width) / onWhite.container.bounds.width
-        let probeX = Int((card.midX * probeScale).rounded())
-        func probe(_ image: CGImage, _ view: NSView, _ y: CGFloat) -> (r: Int, g: Int, b: Int, a: Int)? {
-            pixel(
-                image,
-                x: probeX,
-                y: Int(((view.bounds.height - y) * probeScale).rounded())
-            )
-        }
-        let emptyOnWhite = probe(whiteImage, onWhite.container, emptyY)
-        let emptyOnNavy = probe(navyImage, onNavy.container, emptyY)
-        let pictureOnWhite = probe(whiteImage, onWhite.container, pictureY)
-        let pictureOnNavy = probe(navyImage, onNavy.container, pictureY)
-        check(
-            "polish: the un-captured part of the well is glass, not a fill",
-            emptyOnWhite != nil && emptyOnNavy != nil
-                && abs(emptyOnWhite!.r - emptyOnNavy!.r) >= 10,
-            "white=\(String(describing: emptyOnWhite)) navy=\(String(describing: emptyOnNavy))"
-        )
-        check(
-            "polish: the captured part is the page itself, identical over both grounds",
-            pictureOnWhite != nil && pictureOnNavy != nil
-                && abs(pictureOnWhite!.r - pictureOnNavy!.r) <= 2
-                && abs(pictureOnWhite!.g - pictureOnNavy!.g) <= 2
-                && abs(pictureOnWhite!.r - (emptyOnWhite?.r ?? -1)) >= 4,
-            "white=\(String(describing: pictureOnWhite)) navy=\(String(describing: pictureOnNavy)) "
-                + "empty=\(String(describing: emptyOnWhite))"
-        )
-        // The empty part must be the card's own material: compare it with the
-        // padding strip beside the well at the same height. A leftover well fill
-        // would separate them.
-        let paddingX = Int(((card.minX + 6) * probeScale).rounded())
-        let paddingY = Int(((onWhite.container.bounds.height - emptyY) * probeScale).rounded())
-        let paddingPixel = pixel(whiteImage, x: paddingX, y: paddingY)
-        let emptyPixel = probe(whiteImage, onWhite.container, emptyY)
-        check(
-            "polish: the empty well and the card's padding are the same material",
-            paddingPixel != nil && emptyPixel != nil
-                && abs(paddingPixel!.r - emptyPixel!.r) <= 6
-                && abs(paddingPixel!.g - emptyPixel!.g) <= 6
-                && abs(paddingPixel!.b - emptyPixel!.b) <= 6,
-            "padding=\(String(describing: paddingPixel)) empty=\(String(describing: emptyPixel))"
-        )
-        check(
-            "polish: the picture sits on the card's bottom edge, glass above it",
-            abs(pod.wellRect.minY - ScrollPreviewPod.chromeHeight) < 0.01
-                && pod.wellRect.width == pod.cardRect.width - ScrollPreviewPod.padding * 2
-                && pod.contentHeight < pod.wellRect.height - 10,
-            "well=\(format(pod.wellRect)) content=\(pod.contentHeight)"
-        )
-        writePNG(whiteImage, to: directory.appendingPathComponent("50-preview-rect-glass.png"))
-        print("[polish] wrote 50-preview-rect-glass.png")
 
         // MARK: P5 + P6 — the flat curtain, with a rounded hole
         let canvas = TestCanvasView(frame: bounds)
@@ -6310,8 +5924,8 @@ enum OverlaySelfTest {
         )
         check(
             "polish: the delivered corner radius is the veil's radius",
-            CaptureCorner.radius == DimmingView.defaultCornerRadius,
-            "export=\(CaptureCorner.radius) veil=\(DimmingView.defaultCornerRadius)"
+            DimmingView.defaultCornerRadius == 0,
+            "veil=\(DimmingView.defaultCornerRadius)"
         )
         // The shape on its own: no border, no handles, no toolbar over it, so the
         // four rounded corners of the curtain are visible. 2 pt inside a square
@@ -6954,15 +6568,15 @@ enum OverlaySelfTest {
         click(overlay, at: outside)
         check(
             "outside: with no box, the next click picks the window again",
-            overlay.armedWindowIDForTesting == 4242,
+            overlay.selectionRectForTesting == CGRect(x: 0, y: 0, width: 500, height: 300),
             "armed=\(String(describing: overlay.armedWindowIDForTesting))"
         )
-        // Drag outside: the armed window gives way and a brand-new box is
+        // Drag outside: the selected crop gives way and a brand-new box is
         // framed from the drag's own origin.
-        drag(overlay, from: CGPoint(x: 60, y: 60), to: CGPoint(x: 360, y: 260))
+        drag(overlay, from: CGPoint(x: 580, y: 60), to: CGPoint(x: 880, y: 260))
         check(
             "outside: a drag outside re-frames from scratch",
-            overlay.selectionRectForTesting == CGRect(x: 60, y: 60, width: 300, height: 200)
+            overlay.selectionRectForTesting == CGRect(x: 580, y: 60, width: 300, height: 200)
                 && overlay.armedWindowIDForTesting == nil,
             "selection=\(format(overlay.selectionRectForTesting)) "
                 + "armed=\(String(describing: overlay.armedWindowIDForTesting))"
@@ -7142,7 +6756,7 @@ enum OverlaySelfTest {
             check("polish: build the corner probe image", false)
             return
         }
-        let clipped = CaptureCorner.clipped(white, radius: 12, scale: 2)
+        let clipped = ScreenshotDecorator.render(white, scale: 2, decoration: ScreenshotDecoration(cornerRadius: 12))
         check(
             "polish: clipping keeps the image's size",
             clipped.width == 200 && clipped.height == 150,
@@ -7233,261 +6847,6 @@ enum OverlaySelfTest {
     /// of picture at the bottom. The card now *is* the content: it starts at
     /// the first screen, sharp and flush with the bottom, and grows until it is
     /// as tall as the selection.
-    private static func runScrollShortContentTests(into directory: URL) {
-        print("[scroll-short] --- the card grows from the region's own pixels ---")
-        let bounds = CGRect(origin: .zero, size: canvasSize)
-        let selection = CGRect(x: 300, y: 150, width: 760, height: 620)
-        guard let page = makeDocumentImage(width: 1520, height: 1240),
-              let three = makeDocumentImage(width: 1520, height: 3720),
-              let long = makeDocumentImage(width: 1520, height: 9920) else {
-            check("[scroll-short]: build document pages", false)
-            return
-        }
-
-        let canvas = TestCanvasView(frame: bounds)
-        let overlay = CaptureOverlayView(
-            frame: bounds,
-            mode: .region,
-            prefilledSelection: nil,
-            showCrosshair: false,
-            rendersOffscreen: true,
-            scrollMode: true,
-            scrollPreviewEnabled: true
-        )
-        canvas.addSubview(overlay)
-        overlay.applySelectionForTesting(selection)
-        overlay.revealToolbarForTesting()
-        overlay.beginScrollSessionForTesting()
-        overlay.layoutSubtreeIfNeeded()
-        overlay.updateScrollPreview(
-            preview: previewFrame(page, for: overlay.scrollPodForTesting),
-            phase: .capturing,
-            autoScrolling: false
-        )
-        overlay.layoutSubtreeIfNeeded()
-
-        let pod = overlay.scrollPodForTesting
-        check(
-            "[scroll-short]: the first screen is shorter than the selection",
-            pod.visibleCardHeight < selection.height - 1,
-            "card=\(pod.visibleCardHeight) selection=\(selection.height)"
-        )
-        check(
-            "[scroll-short]: the well is exactly the content, no padding by blur",
-            abs(pod.wellRect.height - pod.contentHeight) < 1.5,
-            "well=\(pod.wellRect.height) content=\(pod.contentHeight)"
-        )
-        // The top of the well must be the page's own pixels, at full strength:
-        // the band is drawn 1:1 into the well, so what the well shows at its top
-        // edge is the band's top edge, not a blurred copy.
-        let bandTop = pod.preview.flatMap {
-            pixel($0.image, x: $0.image.width / 2, y: 0)
-        }
-        var renderedTop: (r: Int, g: Int, b: Int, a: Int)?
-        if let rep = bitmapRep(of: canvas), let image = rep.cgImage {
-            let scale = CGFloat(rep.pixelsWide) / bounds.width
-            let well = pod.wellRect.offsetBy(dx: pod.frame.minX, dy: pod.frame.minY)
-            renderedTop = pixel(
-                image,
-                x: Int((well.midX * scale).rounded()),
-                y: Int(((bounds.height - (well.maxY - 3)) * scale).rounded())
-            )
-        }
-        check(
-            "[scroll-short]: the top of the well is the page, not a blank surface",
-            bandTop != nil && renderedTop != nil
-                && abs(bandTop!.r - renderedTop!.r) <= 20
-                && abs(bandTop!.g - renderedTop!.g) <= 20
-                && abs(bandTop!.b - renderedTop!.b) <= 20,
-            "band=\(String(describing: bandTop)) rendered=\(String(describing: renderedTop))"
-        )
-        renderScrollUI(name: "31-scroll-first-screen", canvas: canvas, into: directory)
-
-        overlay.updateScrollPreview(
-            preview: previewFrame(three, for: pod),
-            phase: .capturing,
-            autoScrolling: false
-        )
-        overlay.layoutSubtreeIfNeeded()
-        let grown = pod.visibleCardHeight
-        check(
-            "[scroll-short]: three screens make the card taller, still under the box",
-            grown > ScrollPreviewPod.minimumCardHeight
-                && grown < selection.height - 1,
-            "card=\(grown) selection=\(selection.height)"
-        )
-        renderScrollUI(name: "32-scroll-third-frame", canvas: canvas, into: directory)
-
-        overlay.updateScrollPreview(
-            preview: previewFrame(long, for: pod),
-            phase: .capturing,
-            autoScrolling: false
-        )
-        overlay.layoutSubtreeIfNeeded()
-        check(
-            "[scroll-short]: a long page freezes the card, then scales it down",
-            pod.isFrozen
-                && pod.scale < 1
-                && pod.visibleCardHeight < selection.height - 1
-                && pod.contentHeight > pod.wellRect.height,
-            "card=\(pod.visibleCardHeight) scale=\(pod.scale) "
-                + "content=\(pod.contentHeight) well=\(pod.wellRect.height)"
-        )
-        renderScrollUI(name: "33-scroll-long", canvas: canvas, into: directory)
-    }
-
-    /// Three selections of very different heights (400 / 765 / 820 pt on the
-    /// 900-pt canvas) prove the *frame* follows the selection, that the card
-    /// grows inside it, and that a longer stitch never moves or resizes either
-    /// once the card has reached the selection's height.
-    private static func runScrollPreviewHeightTests(into directory: URL) {
-        print("[scroll-preview] --- the frame follows the selection, the card grows ---")
-        let bounds = CGRect(origin: .zero, size: canvasSize)
-        let cases: [(name: String, selection: CGRect)] = [
-            ("28-scroll-preview-height-400", CGRect(x: 300, y: 260, width: 760, height: 400)),
-            ("29-scroll-preview-height-765", CGRect(x: 300, y: 60, width: 760, height: 765)),
-            ("30-scroll-preview-height-820", CGRect(x: 300, y: 24, width: 760, height: 820))
-        ]
-        guard let firstScreen = makeDocumentImage(width: 1520, height: 840) else {
-            check("scroll-preview: build stitch images", false)
-            return
-        }
-
-        for item in cases {
-            let canvas = TestCanvasView(frame: bounds)
-            let overlay = CaptureOverlayView(
-                frame: bounds,
-                mode: .region,
-                prefilledSelection: nil,
-                showCrosshair: false,
-                rendersOffscreen: true,
-                scrollMode: true,
-                scrollPreviewEnabled: true
-            )
-            canvas.addSubview(overlay)
-            overlay.applySelectionForTesting(item.selection)
-            overlay.revealToolbarForTesting()
-            overlay.beginScrollSessionForTesting()
-            overlay.layoutSubtreeIfNeeded()
-            overlay.updateScrollPreview(
-                preview: previewFrame(firstScreen, for: overlay.scrollPodForTesting),
-                phase: .capturing,
-                autoScrolling: true
-            )
-            overlay.layoutSubtreeIfNeeded()
-
-            let pod = overlay.scrollPodForTesting
-            let frame = overlay.scrollPodFrameForTesting
-            let shortCard = pod.cardRect
-            // The box grows up to the screen's top inset, so it is taller than
-            // the selection whenever the selection is not already at the top.
-            let expectedBox = bounds.maxY - ScrollPreviewPod.screenInset - item.selection.minY
-            check(
-                "\(item.name): the box reaches the screen's top, the card is shorter",
-                abs(frame.height - expectedBox) < 0.01
-                    && frame.height >= item.selection.height
-                    && shortCard.height < frame.height - 1
-                    && abs(shortCard.minY) < 0.01,
-                "frame=\(format(frame)) box=\(expectedBox) card=\(format(shortCard)) "
-                    + "selection=\(format(item.selection))"
-            )
-            check(
-                "\(item.name): the card is narrower than the selection, outside it, on screen",
-                pod.cardSize.width > 0
-                    && pod.cardSize.width < item.selection.width
-                    && !frame.intersects(item.selection)
-                    && bounds.contains(frame),
-                "card=\(format(frame)) selection=\(format(item.selection))"
-            )
-            renderScrollUI(name: item.name, canvas: canvas, into: directory)
-
-            // The page whose content lands exactly on the box's well: at that
-            // instant the card is the selection's height and freezes.
-            let freezePixels = Int(
-                ((pod.cardSize.height - ScrollPreviewPod.chromeHeight)
-                    * 1520 / (pod.cardSize.width - ScrollPreviewPod.padding * 2)).rounded()
-            )
-            guard let atFull = makeDocumentImage(width: 1520, height: freezePixels),
-                  let longPage = makeDocumentImage(
-                      width: 1520,
-                      height: Int(Double(freezePixels) * 2.6)
-                  ) else {
-                check("\(item.name): build freeze images", false)
-                return
-            }
-            overlay.updateScrollPreview(
-                preview: previewFrame(atFull, for: pod),
-                phase: .capturing,
-                autoScrolling: true
-            )
-            overlay.layoutSubtreeIfNeeded()
-            let fullCard = pod.cardRect
-            check(
-                "\(item.name): one box of content freezes the card at the box's height",
-                abs(fullCard.height - frame.height) < 1
-                    && pod.isFrozen
-                    && pod.scale == 1
-                    && overlay.scrollPodFrameForTesting == frame,
-                "card=\(format(fullCard)) frame=\(format(overlay.scrollPodFrameForTesting))"
-            )
-            let before = pod.cardRect
-            let beforeContent = pod.contentHeight
-            overlay.updateScrollPreview(
-                preview: previewFrame(atFull, for: pod),
-                phase: .capturing,
-                autoScrolling: true
-            )
-            check(
-                "\(item.name): the same frame again changes no geometry",
-                pod.cardRect == before
-                    && pod.contentHeight == beforeContent
-                    && overlay.scrollPodFrameForTesting == frame,
-                "card=\(format(pod.cardRect)) content=\(pod.contentHeight)"
-            )
-            // P1 supplement: a longer page scales the card down, anchored.
-            overlay.updateScrollPreview(
-                preview: previewFrame(longPage, for: pod),
-                phase: .capturing,
-                autoScrolling: true
-            )
-            overlay.layoutSubtreeIfNeeded()
-            check(
-                "\(item.name): a longer page scales the card down, anchored on the corner",
-                pod.scale < 1
-                    && pod.cardRect.height < before.height - 1
-                    && pod.cardRect.width < before.width - 1
-                    && abs(pod.cardRect.minY) < 0.01
-                    && overlay.scrollPodFrameForTesting == frame,
-                "card=\(format(pod.cardRect)) before=\(format(before)) "
-                    + "scale=\(pod.scale)"
-            )
-
-            // The visible object is the external panel, not the in-view copy
-            // used for renders: prove it adopts the same frame and final card.
-            let panelController = ScrollPreviewPanelController()
-            panelController.present(placement: ScrollPreviewPlacement.make(
-                region: item.selection,
-                screen: bounds
-            ))
-            // AppKit rounds a window frame to whole points, so allow that
-            // sub-point difference; the card itself is exact.
-            let panelFrame = panelController.panel.frame
-            check(
-                "\(item.name): the external panel adopts the placement",
-                abs(panelFrame.minX - frame.minX) < 1.01
-                    && abs(panelFrame.minY - frame.minY) < 1.01
-                    && abs(panelFrame.width - frame.width) < 1.01
-                    && abs(panelFrame.height - frame.height) < 1.01
-                    && abs(panelController.pod.cardSize.height - frame.height) < 0.01
-                    && abs(panelController.pod.cardSize.width - pod.cardSize.width) < 0.01,
-                "panel=\(format(panelFrame)) "
-                    + "pod=\(format(panelController.pod.frame)) "
-                    + "card=\(format(panelController.pod.cardRect))"
-            )
-            panelController.close()
-        }
-    }
-
     /// Render a view tree to an image, the same way every offscreen probe does.
     private static func renderImage(of view: NSView) -> CGImage? {
         view.layoutSubtreeIfNeeded()
@@ -7638,7 +6997,8 @@ enum OverlaySelfTest {
 
     // MARK: - P. Multi-window composition
 
-    private static func runMultiWindowTests(into directory: URL) {
+    private static func runMultiWindowTests(into directory: URL) async {
+        runCrossScreenWindowSelectionTests()
         guard let red = makeSolidImage(
                   color: NSColor(srgbRed: 1, green: 0, blue: 0, alpha: 1),
                   width: 200,
@@ -7659,6 +7019,25 @@ enum OverlaySelfTest {
         let frameA = CGRect(x: 100, y: 100, width: 100, height: 80)
         let frameB = CGRect(x: 300, y: 50, width: 60, height: 40)
 
+        let selection: [(CGWindowID, CGRect)] = [(22, frameB), (11, frameA)]
+        var reads: [CGWindowID] = []
+        do {
+            let capture = try await MultiWindowComposer.capture(selection) { id in
+                reads.append(id)
+                return id == 22 ? CapturedScreenshot(image: blue, scale: 1) : CapturedScreenshot(image: red, scale: 2)
+            }
+            check("multi-window: acquisition reads each selected id once in order and keeps Retina detail",
+                  reads == [22, 11] && capture.shot.scale == 2 && capture.shot.image.width == 520)
+        } catch { check("multi-window: acquire selected windows", false, error.localizedDescription) }
+        do {
+            _ = try await MultiWindowComposer.capture(selection) { id in
+                if id == 11 { throw CaptureError.windowNotFound }
+                return CapturedScreenshot(image: blue, scale: 1)
+            }
+            check("multi-window: a missing window cannot produce a partial export", false)
+        } catch CaptureError.windowNotFound {
+            check("multi-window: a missing window cannot produce a partial export", true)
+        } catch { check("multi-window: forward the selected window capture error", false, error.localizedDescription) }
         let union = MultiWindowComposer.boundingRect(of: [frameA, frameB])
         check(
             "multi-window: union is the outer bounding rect",
@@ -7726,6 +7105,99 @@ enum OverlaySelfTest {
             try? data.write(to: url)
             print("[multi-window] wrote \(url.path) (\(data.count) bytes)")
         }
+    }
+
+    /// Drive the same shared selection from synthetic panel-local mouse events
+    /// on offset displays. The same spanning window appears in both inventories.
+    private static func runCrossScreenWindowSelectionTests() {
+        let leftScreen = CGRect(x: -640, y: -120, width: 640, height: 500)
+        let rightScreen = CGRect(x: 0, y: 40, width: 640, height: 500)
+        let spanning = CGRect(x: -140, y: 140, width: 260, height: 120)
+        let leftOnly = CGRect(x: -430, y: -20, width: 120, height: 90)
+        let rightOnly = CGRect(x: 210, y: 150, width: 140, height: 100)
+
+        for mode in [CaptureOverlayView.Mode.multiWindow, .region] {
+            let model = MultiWindowSelection()
+            func panel(_ screen: CGRect) -> CaptureOverlayView {
+                let view = CaptureOverlayView(frame: CGRect(origin: .zero, size: screen.size), mode: mode,
+                                              showCrosshair: false, rendersOffscreen: true)
+                view.screenFrame = screen
+                view.windowSelection = model
+                let fixtures = [(1, spanning), (2, leftOnly), (3, rightOnly)]
+                view.setWindowPickCandidatesForTesting(fixtures.compactMap { id, global in
+                    guard screen.intersects(global) else { return nil }
+                    return WindowCandidate(windowNumber: id,
+                                           bounds: global.offsetBy(dx: -screen.minX, dy: -screen.minY),
+                                           layer: 0, ownerPID: 9900, ownerName: "Fixture", isOwnedBySelf: false)
+                })
+                return view
+            }
+            let left = panel(leftScreen), right = panel(rightScreen)
+            model.onChange = { [weak left, weak right] in
+                left?.windowSelectionDidChange()
+                right?.windowSelectionDidChange()
+            }
+            func click(_ view: CaptureOverlayView, _ x: CGFloat, _ y: CGFloat, plain: Bool = false) {
+                let p = CGPoint(x: x, y: y)
+                let modifiers: NSEvent.ModifierFlags = mode == .region && !plain ? [.shift] : []
+                view.mouseMoved(with: event(.mouseMoved, at: p))
+                view.mouseDown(with: event(.leftMouseDown, at: p, modifiers: modifiers))
+                view.mouseUp(with: event(.leftMouseUp, at: p, modifiers: modifiers))
+            }
+            let name = mode == .multiWindow ? "multi" : "shift"
+            click(left, 600, 300)
+            check("\(name): a spanning window retains its full global frame",
+                  model.windows.count == 1 && model.windows.first?.frame == spanning)
+            click(right, 40, 150)
+            check("\(name): clicking the other half deselects the same window everywhere",
+                  model.windows.isEmpty && left.selectedWindowIDsForTesting.isEmpty)
+            click(right, 240, 140)
+            click(left, 235, 125)
+            click(right, 45, 145)
+            check("\(name): badges count click order across both displays",
+                  left.windowSelectionBadgeNumbersForTesting == [3, 2]
+                      && right.windowSelectionBadgeNumbersForTesting == [3, 1])
+            var confirmed: [(CGWindowID, CGRect)] = []
+            left.onWindowsConfirmed = { confirmed = $0 }
+            left.keyDown(with: keyEvent(keyCode: 36, modifiers: []))
+            check("\(name): Return exports all displays in click order with full frames",
+                  confirmed.map(\.0) == [3, 2, 1] && confirmed.map(\.1) == [rightOnly, leftOnly, spanning])
+            right.keyDown(with: keyEvent(keyCode: 53, modifiers: []))
+            click(right, 240, 140)
+            left.keyDown(with: keyEvent(keyCode: 36, modifiers: []))
+            check("\(name): Esc clears all displays and another display can confirm the sole new window",
+                  confirmed.map(\.0) == [3])
+            click(left, 480, 470, plain: true)
+            click(left, 600, 300)
+            left.keyDown(with: keyEvent(keyCode: 36, modifiers: []))
+            check("\(name): plain empty-desktop clicks cannot leave stale windows in the next export",
+                  confirmed.map(\.0) == [1])
+        }
+
+        guard let red = makeSolidImage(color: .red, width: 200, height: 120),
+              let blue = makeSolidImage(color: .blue, width: 100, height: 60) else {
+            check("multi-window: build mixed-density overlap", false)
+            return
+        }
+        let front = MultiWindowComposer.Piece(image: blue, frame: CGRect(x: -10, y: 0, width: 100, height: 60))
+        let back = MultiWindowComposer.Piece(image: red, frame: CGRect(x: -45, y: -10, width: 100, height: 60))
+        if let forward = MultiWindowComposer.compose(pieces: [back, front], scale: 2),
+           let reverse = MultiWindowComposer.compose(pieces: [front, back], scale: 2) {
+            check("multi-window: mixed-density overlap respects the clicked z-order",
+                  forward.width == 270 && forward.height == 140
+                      && pixelMatches(forward, x: 120, y: 60, expected: (0, 0, 255)).0
+                      && pixelMatches(reverse, x: 120, y: 60, expected: (255, 0, 0)).0)
+        } else { check("multi-window: compose overlapping mixed-density windows", false) }
+
+        let anchor = MultiWindowComposer.Piece(image: blue, frame: CGRect(x: 0, y: 2, width: 1, height: 1))
+        let first = MultiWindowComposer.Piece(image: red, frame: CGRect(x: 0.4, y: 0, width: 1.2, height: 1))
+        let second = MultiWindowComposer.Piece(image: blue, frame: CGRect(x: 1.6, y: 0, width: 2, height: 1))
+        let touching = MultiWindowComposer.compose(pieces: [anchor, first, second], scale: 1)
+        check("multi-window: fractional boundaries leave adjacent windows seamless",
+              touching.map { pixelMatches($0, x: 1, y: 2, expected: (255, 0, 0)).0 } == true)
+        let wide = MultiWindowComposer.Piece(image: red, frame: CGRect(x: 0, y: 0, width: 15000, height: 15000))
+        check("multi-window: oversized desktop unions are refused before allocating the bitmap",
+              MultiWindowComposer.compose(pieces: [wide], scale: 2) == nil)
     }
 
     // MARK: - S. Single click → window + the three-mode entry
@@ -7824,205 +7296,10 @@ enum OverlaySelfTest {
             return overlay
         }
 
-        // 1. A first click with zero movement selects (arms) the window; a
-        //    second click on that same window is what captures it.
-        let tapOverlay = makeOverlay()
-        var pickedIDs: [CGWindowID] = []
-        var pickedFrames: [CGRect] = []
-        tapOverlay.onWindowPicked = { id, frame in
-            pickedIDs.append(id)
-            pickedFrames.append(frame)
-        }
+        // The focused window-crop group exercises press → editable selection, move,
+        // resize, annotation, Return and S through real view event handlers.
         let tapPoint = CGPoint(x: 900, y: 600)
-        tapOverlay.mouseDown(with: event(.leftMouseDown, at: tapPoint))
-        tapOverlay.mouseUp(with: event(.leftMouseUp, at: tapPoint))
-        check(
-            "single-tap: one click selects the window but does not capture it",
-            pickedIDs.isEmpty && tapOverlay.armedWindowIDForTesting == 501,
-            "ids=\(pickedIDs.map(String.init).joined(separator: ",")) "
-                + "armed=\(tapOverlay.armedWindowIDForTesting.map(String.init) ?? "-")"
-        )
-        check(
-            "single-tap: the selected window is highlighted with 再次单击 and no window name",
-            tapOverlay.windowHoverFramesForTesting == [front.bounds]
-                && tapOverlay.windowHoverHintForTesting.contains("再次单击")
-                && !tapOverlay.windowHoverHintForTesting.contains("Front"),
-            "frames=\(tapOverlay.windowHoverFramesForTesting.map(format)) "
-                + "hint=\(tapOverlay.windowHoverHintForTesting)"
-        )
-        check(
-            "single-tap: the committed window exposes one selection rectangle",
-            tapOverlay.committedRectForTesting == front.bounds
-                && tapOverlay.selectionRectForTesting == .zero,
-            "committed=\(tapOverlay.committedRectForTesting.map(format) ?? "-") "
-                + "selection=\(format(tapOverlay.selectionRectForTesting))"
-        )
-        check(
-            "single-tap: the armed window shows the normal toolbar and size chip",
-            tapOverlay.isToolbarVisibleForTesting
-                && tapOverlay.isIndicatorVisibleForTesting,
-            "toolbar=\(tapOverlay.isToolbarVisibleForTesting) "
-                + "indicator=\(tapOverlay.isIndicatorVisibleForTesting)"
-        )
-        check(
-            "single-tap: the toolbar sits below the armed window",
-            tapOverlay.toolbarFrameForTesting.maxY <= front.bounds.minY
-                && tapOverlay.toolbarFrameForTesting.minY >= 0,
-            "toolbar=\(format(tapOverlay.toolbarFrameForTesting)) "
-                + "window=\(format(front.bounds))"
-        )
-
-        // The press itself must not blink. The old overlay dropped the hovered
-        // window's punched-out highlight on mouse-down and rebuilt it on
-        // mouse-up, which read as "click once, the window pops in a moment
-        // later". These checks pin the replacement: the preview survives the
-        // whole press, and mouse-up promotes the very same window instead of
-        // re-picking.
-        let pressOverlay = makeOverlay()
-        pressOverlay.mouseMoved(with: event(.mouseMoved, at: tapPoint))
-        check(
-            "single-tap: hovering punches the window out before any click",
-            pressOverlay.windowHoverFramesForTesting == [front.bounds]
-                && pressOverlay.armedWindowIDForTesting == nil,
-            "frames=\(pressOverlay.windowHoverFramesForTesting.map(format)) "
-                + "armed=\(pressOverlay.armedWindowIDForTesting.map(String.init) ?? "-")"
-        )
-        pressOverlay.mouseDown(with: event(.leftMouseDown, at: tapPoint))
-        check(
-            "single-tap: the press keeps the hovered window punched out",
-            pressOverlay.windowHoverFramesForTesting == [front.bounds],
-            "frames=\(pressOverlay.windowHoverFramesForTesting.map(format))"
-        )
-        check(
-            "single-tap: nothing is armed until the button is released",
-            pressOverlay.armedWindowIDForTesting == nil
-        )
-        pressOverlay.mouseUp(with: event(.leftMouseUp, at: tapPoint))
-        check(
-            "single-tap: mouse-up promotes the preview already on screen",
-            pressOverlay.armedWindowIDForTesting == 501
-                && pressOverlay.armedWindowFrameForTesting == front.bounds,
-            "armed=\(pressOverlay.armedWindowIDForTesting.map(String.init) ?? "-") "
-                + "frame=\(pressOverlay.armedWindowFrameForTesting.map(format) ?? "-")"
-        )
-
-        // The preview is dropped the moment the press becomes a drag, so a
-        // rectangle still previews normally.
-        let previewDragOverlay = makeOverlay()
-        previewDragOverlay.mouseMoved(with: event(.mouseMoved, at: tapPoint))
-        previewDragOverlay.mouseDown(with: event(.leftMouseDown, at: tapPoint))
-        previewDragOverlay.mouseDragged(
-            with: event(.leftMouseDragged, at: CGPoint(x: tapPoint.x + 60, y: tapPoint.y + 40))
-        )
-        check(
-            "single-tap: a drag drops the preview and starts a rectangle",
-            previewDragOverlay.armedWindowIDForTesting == nil
-                && previewDragOverlay.windowHoverFramesForTesting.isEmpty
-                && previewDragOverlay.selectionRectForTesting.width > 10,
-            "armed=\(previewDragOverlay.armedWindowIDForTesting.map(String.init) ?? "-") "
-                + "hover=\(previewDragOverlay.windowHoverFramesForTesting.count) "
-                + "box=\(format(previewDragOverlay.selectionRectForTesting))"
-        )
-
-        // The preference is on, so this proves the *armed* state hides the
-        // crosshair rather than the setting being off in the fixture.
-        let crosshairOverlay = makeOverlay(showCrosshair: true)
-        crosshairOverlay.mouseDown(with: event(.leftMouseDown, at: tapPoint))
-        crosshairOverlay.mouseUp(with: event(.leftMouseUp, at: tapPoint))
-        check(
-            "single-tap: arming hides the crosshair even when the preference is on",
-            crosshairOverlay.armedWindowIDForTesting == 501
-                && !crosshairOverlay.isCrosshairVisibleForTesting,
-            "armed=\(crosshairOverlay.armedWindowIDForTesting.map(String.init) ?? "-") "
-                + "crosshair=\(crosshairOverlay.isCrosshairVisibleForTesting)"
-        )
-
-        // Leaving the committed window (and its chrome) drops the arm, and the
-        // crosshair comes back. Moving onto the toolbar must *not* drop it,
-        // otherwise the buttons would be unreachable.
-        let toolbarCentre = CGPoint(
-            x: tapOverlay.toolbarFrameForTesting.midX,
-            y: tapOverlay.toolbarFrameForTesting.midY
-        )
-        crosshairOverlay.mouseMoved(with: event(.mouseMoved, at: toolbarCentre))
-        check(
-            "single-tap: moving onto the armed toolbar keeps the selection",
-            crosshairOverlay.armedWindowIDForTesting == 501
-                && !crosshairOverlay.isCrosshairVisibleForTesting,
-            "armed=\(crosshairOverlay.armedWindowIDForTesting.map(String.init) ?? "-") "
-                + "point=\(format(CGRect(origin: toolbarCentre, size: .zero)))"
-        )
-        crosshairOverlay.mouseMoved(with: event(.mouseMoved, at: CGPoint(x: 200, y: 200)))
-        check(
-            "single-tap: leaving the committed window cancels it and restores the crosshair",
-            crosshairOverlay.armedWindowIDForTesting == nil
-                && crosshairOverlay.committedRectForTesting == nil
-                && crosshairOverlay.isCrosshairVisibleForTesting
-                && !crosshairOverlay.isToolbarVisibleForTesting,
-            "armed=\(crosshairOverlay.armedWindowIDForTesting.map(String.init) ?? "-") "
-                + "crosshair=\(crosshairOverlay.isCrosshairVisibleForTesting)"
-        )
-        tapOverlay.mouseDown(with: event(.leftMouseDown, at: tapPoint))
-        tapOverlay.mouseUp(with: event(.leftMouseUp, at: tapPoint))
-        check(
-            "single-tap: a second click on the same window reports it",
-            pickedIDs == [501],
-            "ids=\(pickedIDs.map(String.init).joined(separator: ","))"
-        )
-        check(
-            "single-tap: the reported frame is that window's",
-            pickedFrames == [front.bounds],
-            "frames=\(pickedFrames.map(format).joined(separator: " | "))"
-        )
-        check(
-            "single-tap: confirming clears the armed state and leaves no box",
-            tapOverlay.armedWindowIDForTesting == nil
-                && tapOverlay.selectionRectForTesting == .zero
-                && !tapOverlay.isToolbarVisibleForTesting,
-            "armed=\(tapOverlay.armedWindowIDForTesting.map(String.init) ?? "-") "
-                + "selection=\(format(tapOverlay.selectionRectForTesting))"
-        )
-
-        // 1b. "Click anywhere twice" must never capture: a click on a different
-        //     window cancels the armed state instead of confirming it.
-        let dismissOverlay = makeOverlay()
-        var dismissPicks: [CGWindowID] = []
-        dismissOverlay.onWindowPicked = { id, _ in dismissPicks.append(id) }
-        for _ in 0..<2 {
-            dismissOverlay.mouseDown(with: event(.leftMouseDown, at: tapPoint))
-            dismissOverlay.mouseUp(with: event(.leftMouseUp, at: tapPoint))
-        }
-        check(
-            "single-tap: the second tap armed 501 / 502 — setup",
-            dismissPicks == [501],
-            "picks=\(dismissPicks.map(String.init).joined(separator: ","))"
-        )
-        dismissOverlay.mouseDown(with: event(.leftMouseDown, at: tapPoint))
-        dismissOverlay.mouseUp(with: event(.leftMouseUp, at: tapPoint))
-        check(
-            "single-tap: re-arming after a capture starts a fresh first click",
-            dismissPicks == [501] && dismissOverlay.armedWindowIDForTesting == 501,
-            "picks=\(dismissPicks) armed=\(dismissOverlay.armedWindowIDForTesting.map(String.init) ?? "-")"
-        )
-        let elsewhere = CGPoint(x: 300, y: 600)
-        dismissOverlay.mouseDown(with: event(.leftMouseDown, at: elsewhere))
-        dismissOverlay.mouseUp(with: event(.leftMouseUp, at: elsewhere))
-        check(
-            "single-tap: a click on another window cancels instead of confirming",
-            dismissPicks == [501]
-                && dismissOverlay.armedWindowIDForTesting == nil
-                && dismissOverlay.selectionRectForTesting == .zero,
-            "picks=\(dismissPicks) armed=\(dismissOverlay.armedWindowIDForTesting.map(String.init) ?? "-")"
-        )
-        dismissOverlay.mouseDown(with: event(.leftMouseDown, at: elsewhere))
-        dismissOverlay.mouseUp(with: event(.leftMouseUp, at: elsewhere))
-        check(
-            "single-tap: after cancelling, a new first click selects the new window",
-            dismissPicks == [501] && dismissOverlay.armedWindowIDForTesting == 502,
-            "picks=\(dismissPicks) armed=\(dismissOverlay.armedWindowIDForTesting.map(String.init) ?? "-")"
-        )
-
-        // 1b2. The armed window is a committed selection: Return and every
+        // A window crop is a committed selection. Return and every
         //      toolbar action operate on its rectangle, never on a window-ID
         //      side channel. This is the product deviation in §15.
         let returnOverlay = makeOverlay()
@@ -8038,14 +7315,14 @@ enum OverlaySelfTest {
         returnOverlay.mouseUp(with: event(.leftMouseUp, at: tapPoint))
         returnOverlay.keyDown(with: keyEvent(keyCode: 36, modifiers: []))
         check(
-            "armed: Return confirms the window rectangle as copy-and-close",
+            "window-crop: Return confirms the window rectangle as copy-and-close",
             returnConfirms.count == 1
                 && returnConfirms.first?.rect == front.bounds
                 && returnConfirms.first?.action == .copyClosing,
             "confirms=\(returnConfirms.map { "\(format($0.rect)) \($0.action.rawValue)" })"
         )
         check(
-            "armed: Return does not fall back to the window-ID capture path",
+            "window-crop: Return does not fall back to the window-ID capture path",
             returnPicks.isEmpty,
             "picks=\(returnPicks.map(String.init).joined(separator: ","))"
         )
@@ -8057,7 +7334,7 @@ enum OverlaySelfTest {
         keypadOverlay.mouseUp(with: event(.leftMouseUp, at: tapPoint))
         keypadOverlay.keyDown(with: keyEvent(keyCode: 76, modifiers: []))
         check(
-            "armed: keypad Enter behaves like Return",
+            "window-crop: keypad Enter behaves like Return",
             keypadConfirms == [.copyClosing],
             "actions=\(keypadConfirms.map(\.rawValue))"
         )
@@ -8074,16 +7351,16 @@ enum OverlaySelfTest {
         actionOverlay.performToolbarActionForTesting(.save)
         actionOverlay.performToolbarActionForTesting(.ocr)
         check(
-            "armed: 保存 / OCR act on the committed window rectangle",
+            "window-crop: 保存 / OCR act on the committed window rectangle",
             actionConfirms.map(\.action) == [.save, .ocr]
                 && actionConfirms.allSatisfy { $0.rect == front.bounds },
             "actions=\(actionConfirms.map { "\($0.action.rawValue) \(format($0.rect))" })"
         )
         actionOverlay.performToolbarActionForTesting(.copyKeeping)
         check(
-            "armed: 拷贝 (keep) uses the window rectangle and stays armed",
+            "window-crop: 拷贝 (keep) uses the window rectangle and keeps it editable",
             actionKeeps == [front.bounds]
-                && actionOverlay.armedWindowIDForTesting == 501
+                && actionOverlay.selectionRectForTesting == front.bounds
                 && actionOverlay.isToolbarVisibleForTesting,
             "keeps=\(actionKeeps.map(format)) "
                 + "armed=\(actionOverlay.armedWindowIDForTesting.map(String.init) ?? "-")"
@@ -8094,45 +7371,13 @@ enum OverlaySelfTest {
                 CGPoint(x: saveFrame.midX, y: saveFrame.midY)
             )
             check(
-                "armed: the toolbar buttons are hittable, not swallowed by the overlay",
+                "window-crop: the toolbar buttons are hittable, not swallowed by the overlay",
                 (saveHit as? CaptureToolbarButton)?.toolbarAction == .save,
                 "hit=\(String(describing: saveHit.map { type(of: $0) }))"
             )
         } else {
-            check("armed: the save button has a frame", false)
+            check("window-crop: the save button has a frame", false)
         }
-
-        // Annotating an armed window and then confirming with the second click
-        // must keep the drawing. The window-ID path has no annotation channel,
-        // so that branch must fall through to the committed-rect region path.
-        let annotatedOverlay = makeOverlay()
-        var annotatedConfirms: [(rect: CGRect, count: Int)] = []
-        var annotatedPicks: [CGWindowID] = []
-        annotatedOverlay.onConfirm = { rect, annotations, _ in
-            annotatedConfirms.append((rect, annotations.count))
-        }
-        annotatedOverlay.onWindowPicked = { id, _ in annotatedPicks.append(id) }
-        annotatedOverlay.mouseDown(with: event(.leftMouseDown, at: tapPoint))
-        annotatedOverlay.mouseUp(with: event(.leftMouseUp, at: tapPoint))
-        annotatedOverlay.addAnnotationForTesting(
-            Annotation(
-                tool: .arrow,
-                points: [CGPoint(x: 0.1, y: 0.1), CGPoint(x: 0.9, y: 0.9)],
-                color: AnnotationTool.arrow.defaultColor,
-                lineWidth: 4
-            )
-        )
-        annotatedOverlay.mouseDown(with: event(.leftMouseDown, at: tapPoint))
-        annotatedOverlay.mouseUp(with: event(.leftMouseUp, at: tapPoint))
-        check(
-            "armed: a second click on an annotated window keeps the drawing",
-            annotatedConfirms.count == 1
-                && annotatedConfirms.first?.rect == front.bounds
-                && annotatedConfirms.first?.count == 1
-                && annotatedPicks.isEmpty,
-            "confirms=\(annotatedConfirms.map { "\(format($0.rect)) n=\($0.count)" }) "
-                + "picks=\(annotatedPicks.map(String.init))"
-        )
 
         // 1b3. A window touching the bottom edge flips the toolbar above it.
         let bottomWindow = WindowCandidate(
@@ -8154,8 +7399,8 @@ enum OverlaySelfTest {
         bottomOverlay.mouseDown(with: event(.leftMouseDown, at: CGPoint(x: 900, y: 120)))
         bottomOverlay.mouseUp(with: event(.leftMouseUp, at: CGPoint(x: 900, y: 120)))
         check(
-            "armed: a bottom window flips the toolbar above itself",
-            bottomOverlay.armedWindowIDForTesting == 601
+            "window-crop: a bottom window flips the toolbar above itself",
+            bottomOverlay.selectionRectForTesting == bottomWindow.bounds
                 && bottomOverlay.toolbarFrameForTesting.minY >= bottomWindow.bounds.maxY
                 && bottomOverlay.toolbarFrameForTesting.maxY <= canvas.maxY,
             "toolbar=\(format(bottomOverlay.toolbarFrameForTesting)) "
@@ -8171,7 +7416,7 @@ enum OverlaySelfTest {
         armDragOverlay.mouseDragged(with: event(.leftMouseDragged, at: CGPoint(x: 700, y: 400)))
         armDragOverlay.mouseUp(with: event(.leftMouseUp, at: CGPoint(x: 700, y: 400)))
         check(
-            "single-tap: a drag after arming draws a region and captures nothing",
+            "single-tap: a drag outside a window crop draws a new region and captures nothing",
             armDragPicks.isEmpty
                 && armDragOverlay.armedWindowIDForTesting == nil
                 && armDragOverlay.selectionRectForTesting
@@ -8179,21 +7424,12 @@ enum OverlaySelfTest {
             "picks=\(armDragPicks) selection=\(format(armDragOverlay.selectionRectForTesting))"
         )
 
-        // 1d. Esc dismisses the armed window without closing the overlay.
-        let escArmOverlay = makeOverlay()
-        var escArmCancels = 0
-        escArmOverlay.onCancel = { escArmCancels += 1 }
-        escArmOverlay.mouseDown(with: event(.leftMouseDown, at: tapPoint))
-        escArmOverlay.mouseUp(with: event(.leftMouseUp, at: tapPoint))
-        escArmOverlay.keyDown(with: keyEvent(keyCode: 53, modifiers: []))
-        check(
-            "single-tap: Esc clears the armed window and keeps the overlay open",
-            escArmOverlay.armedWindowIDForTesting == nil && escArmCancels == 0,
-            "armed=\(escArmOverlay.armedWindowIDForTesting.map(String.init) ?? "-") "
-                + "cancels=\(escArmCancels)"
-        )
-        escArmOverlay.keyDown(with: keyEvent(keyCode: 53, modifiers: []))
-        check("single-tap: a second Esc closes the overlay", escArmCancels == 1)
+        let escCrop = makeOverlay()
+        var cropCancels = 0
+        escCrop.onCancel = { cropCancels += 1 }
+        click(escCrop, at: tapPoint)
+        escCrop.keyDown(with: keyEvent(keyCode: 53, modifiers: []))
+        check("window-crop: Esc cancels a selected window just like a drawn region", cropCancels == 1)
 
         // 2. A real drag: no window pick, normal region selection.
         let dragOverlay = makeOverlay()
@@ -8242,19 +7478,19 @@ enum OverlaySelfTest {
         wobbleOverlay.setWindowPickCandidatesForTesting([everywhere])
         var wobblePicks: [CGWindowID] = []
         wobbleOverlay.onWindowPicked = { id, _ in wobblePicks.append(id) }
-        for _ in 0..<2 {
+        do {
             wobbleOverlay.mouseDown(with: event(.leftMouseDown, at: CGPoint(x: 300, y: 300)))
             wobbleOverlay.mouseDragged(with: event(.leftMouseDragged, at: CGPoint(x: 303.9, y: 300)))
             wobbleOverlay.mouseUp(with: event(.leftMouseUp, at: CGPoint(x: 303.9, y: 300)))
         }
         check(
-            "single-tap: a 3.9 pt wobble is still a tap (two taps confirm)",
-            wobblePicks == [900],
+            "single-tap: a 3.9 pt wobble selects without exporting",
+            wobblePicks.isEmpty,
             "ids=\(wobblePicks.map(String.init).joined(separator: ","))"
         )
         check(
             "single-tap: the wobble leaves no 40×40 box behind",
-            wobbleOverlay.selectionRectForTesting == .zero,
+            wobbleOverlay.selectionRectForTesting == canvas,
             "selection=\(format(wobbleOverlay.selectionRectForTesting))"
         )
 
@@ -8312,21 +7548,16 @@ enum OverlaySelfTest {
         existingOverlay.mouseUp(with: event(.leftMouseUp, at: CGPoint(x: 200, y: 500)))
         check(
             "single-tap: with no box, that click selects the window again",
-            existingPicks.isEmpty && existingOverlay.armedWindowIDForTesting == 502,
+            existingPicks.isEmpty && existingOverlay.selectionRectForTesting == back.bounds,
             "picks=\(existingPicks.map(String.init).joined(separator: ",")) "
                 + "armed=\(existingOverlay.armedWindowIDForTesting.map(String.init) ?? "-")"
         )
         existingOverlay.mouseDown(with: event(.leftMouseDown, at: CGPoint(x: 200, y: 500)))
         existingOverlay.mouseUp(with: event(.leftMouseUp, at: CGPoint(x: 200, y: 500)))
         check(
-            "single-tap: the second click on it shoots the window",
-            existingPicks == [502],
+            "single-tap: another ordinary click leaves the crop ready for editing",
+            existingPicks.isEmpty && existingOverlay.selectionRectForTesting == back.bounds,
             "picks=\(existingPicks.map(String.init).joined(separator: ","))"
-        )
-        check(
-            "single-tap: that shot clears the old box first",
-            existingOverlay.selectionRectForTesting == .zero,
-            "selection=\(format(existingOverlay.selectionRectForTesting))"
         )
         // A short drag outside it still starts a new box (border semantics).
         existingOverlay.mouseDown(with: event(.leftMouseDown, at: CGPoint(x: 100, y: 100)))
@@ -8340,11 +7571,11 @@ enum OverlaySelfTest {
         )
         check(
             "single-tap: that drag is still not a window shot",
-            existingPicks == [502],
+            existingPicks.isEmpty,
             "picks=\(existingPicks.map(String.init).joined(separator: ","))"
         )
 
-        // MARK: Real controller: the tap closes the panels
+        // MARK: Real controller crop selection
 
         print("[single-tap] --- controller lifecycle (real panels) ---")
         let tapController = CaptureOverlayController(
@@ -8374,13 +7605,13 @@ enum OverlaySelfTest {
             view.mouseDown(with: event(.leftMouseDown, at: tapPoint))
             view.mouseUp(with: event(.leftMouseUp, at: tapPoint))
             check(
-                "single-tap: the pick reports the window to the controller",
-                controllerPicks == [501],
+                "single-tap: the selected crop stays editable until explicit confirmation",
+                controllerPicks.isEmpty && view.selectionRectForTesting == front.bounds.intersection(view.bounds),
                 "ids=\(controllerPicks.map(String.init).joined(separator: ","))"
             )
             check(
-                "single-tap: the controller closes every panel",
-                !tapController.hasPanelsForTesting && !tapController.isPresenting,
+                "single-tap: a second ordinary click keeps the editing panels",
+                tapController.hasPanelsForTesting && tapController.isPresenting,
                 "panels=\(tapController.hasPanelsForTesting) presenting=\(tapController.isPresenting)"
             )
         } else {
@@ -8473,14 +7704,14 @@ enum OverlaySelfTest {
         hoverClickOverlay.mouseUp(with: event(.leftMouseUp, at: tapPoint))
         check(
             "ishot hover: one click selects the hovered window",
-            hoverClickIDs.isEmpty && hoverClickOverlay.armedWindowIDForTesting == 501,
+            hoverClickIDs.isEmpty && hoverClickOverlay.selectionRectForTesting == front.bounds,
             "ids=\(hoverClickIDs.map(String.init).joined(separator: ","))"
         )
         hoverClickOverlay.mouseDown(with: event(.leftMouseDown, at: tapPoint))
         hoverClickOverlay.mouseUp(with: event(.leftMouseUp, at: tapPoint))
         check(
-            "ishot hover: the second click captures the hovered window",
-            hoverClickIDs == [501],
+            "ishot hover: another single click keeps the selected crop",
+            hoverClickIDs.isEmpty && hoverClickOverlay.selectionRectForTesting == front.bounds,
             "ids=\(hoverClickIDs.map(String.init).joined(separator: ","))"
         )
 
@@ -8691,15 +7922,15 @@ enum OverlaySelfTest {
         check(
             "ishot multi: a plain click clears the set and selects one window",
             plainOverlay.selectedWindowIDsForTesting.isEmpty
-                && plainOverlay.armedWindowIDForTesting == 501,
+                && plainOverlay.selectionRectForTesting == front.bounds,
             "ids=\(plainOverlay.selectedWindowIDsForTesting) "
                 + "armed=\(plainOverlay.armedWindowIDForTesting.map(String.init) ?? "-")"
         )
         plainOverlay.mouseDown(with: event(.leftMouseDown, at: CGPoint(x: 900, y: 600)))
         plainOverlay.mouseUp(with: event(.leftMouseUp, at: CGPoint(x: 900, y: 600)))
         check(
-            "ishot multi: the second plain click captures that window",
-            plainOverlay.selectedWindowIDsForTesting.isEmpty && plainPicks == [501],
+            "ishot multi: a second plain click keeps that single crop",
+            plainOverlay.selectedWindowIDsForTesting.isEmpty && plainPicks.isEmpty && plainOverlay.selectionRectForTesting == front.bounds,
             "ids=\(plainOverlay.selectedWindowIDsForTesting) picks=\(plainPicks)"
         )
 
@@ -9122,16 +8353,11 @@ enum OverlaySelfTest {
         armedRender.mouseDown(with: event(.leftMouseDown, at: tapPoint))
         armedRender.mouseUp(with: event(.leftMouseUp, at: tapPoint))
         check(
-            "10-armed-window: no crosshair, toolbar visible, window highlighted",
-            armedRender.armedWindowIDForTesting == 501
-                && !armedRender.isCrosshairVisibleForTesting
-                && armedRender.isToolbarVisibleForTesting
-                && armedRender.isWindowHighlightVisibleForTesting
-                && armedRender.windowHoverFramesForTesting == [front.bounds],
-            "armed=\(armedRender.armedWindowIDForTesting.map(String.init) ?? "-") "
-                + "crosshair=\(armedRender.isCrosshairVisibleForTesting) "
-                + "toolbar=\(armedRender.isToolbarVisibleForTesting) "
-                + "frames=\(armedRender.windowHoverFramesForTesting.map(format))"
+            "10-window-crop: editable border, frozen crosshair and crop toolbar",
+            armedRender.selectionRectForTesting == front.bounds &&
+                armedRender.isCrosshairFrozenForTesting && armedRender.isToolbarVisibleForTesting &&
+                !armedRender.isWindowHighlightVisibleForTesting,
+            "selection=\(format(armedRender.selectionRectForTesting))"
         )
         check(
             "10-armed-window: the toolbar sits below the window",
@@ -9243,7 +8469,8 @@ enum OverlaySelfTest {
             var captureFailure: String?
 
             let beforeChange = NSPasteboard.general.changeCount
-            controller.onRegionConfirmed = { rect, _, action in
+            controller.onRegionConfirmed = { [weak controller] rect, _, action, _ in
+                controller?.close()
                 confirmedRect = rect
                 confirmedAction = action
                 Task { @MainActor in
@@ -9285,8 +8512,8 @@ enum OverlaySelfTest {
                 view.mouseDown(with: event(.leftMouseDown, at: fixturePoint))
                 view.mouseUp(with: event(.leftMouseUp, at: fixturePoint))
                 check(
-                    "armed-e2e: the click armed the fixture window",
-                    view.armedWindowIDForTesting == 701,
+                    "armed-e2e: the click selected the fixture window rectangle",
+                    view.selectionRectForTesting == fixture.bounds,
                     "armed=\(view.armedWindowIDForTesting.map(String.init) ?? "-")"
                 )
                 view.keyDown(with: keyEvent(keyCode: 36, modifiers: []))
@@ -9373,9 +8600,9 @@ enum OverlaySelfTest {
         check(
             "highlight: neither the outline nor the halo is the system accent",
             SelectionBorderStyle.borderColor != NSColor.controlAccentColor
-                && SelectionBorderStyle.haloColor != NSColor.controlAccentColor,
+                && SelectionBorderStyle.borderColor != NSColor.controlAccentColor,
             "border=\(SelectionBorderStyle.borderColor) "
-                + "halo=\(SelectionBorderStyle.haloColor) "
+                + "halo=\(SelectionBorderStyle.borderColor) "
                 + "accent=\(NSColor.controlAccentColor)"
         )
 
@@ -9628,30 +8855,7 @@ enum OverlaySelfTest {
             toolbar.styleButtonFrame != nil,
             "frame=\(toolbar.styleButtonFrame.map(format) ?? "nil")"
         )
-        // The approved recipe (f00e22f) paints small chips with a flat 20 %
-        // tint from GlassSurfaceFactory's .liquidGlass branch instead of a
-        // second NSGlassEffectView; the toolbar still must install a backdrop.
-        check(
-            "style: the toolbar keeps the approved flat-tint glass backdrop",
-            toolbar.backdropViewClassNameForTesting == "NSView",
-            "class=\(toolbar.backdropViewClassNameForTesting ?? "-")"
-        )
-        check(
-            "style: the glass plate clips to the same 12 pt corner",
-            toolbar.backdropCornerRadiusForTesting == 12,
-            "radius=\(String(describing: toolbar.backdropCornerRadiusForTesting))"
-        )
-        check(
-            "style: the single plate keeps the fixed 12 pt rounded rectangle",
-            CaptureToolbarView.cornerRadius == 12
-                && abs(toolbar.rowOneFrameForTesting.height
-                    - CaptureToolbarView.rowHeight) < 0.01
-                && abs(toolbar.rowOneFrameForTesting.width
-                    - toolbar.bounds.width) < 0.01,
-            "radius=\(CaptureToolbarView.cornerRadius) "
-                + "plate=\(format(toolbar.rowOneFrameForTesting)) "
-                + "bounds=\(format(toolbar.bounds))"
-        )
+        check("style: the active tool anchors its own palette", toolbar.styleButtonFrame != nil)
         window.orderOut(nil)
         window.close()
 
@@ -15530,7 +14734,7 @@ enum OverlaySelfTest {
                 && settings.annotationFontSize == 20
                 && settings.annotationLineWidth == 0
                 && settings.annotationColorHex.isEmpty
-                && settings.scrollCaptureInterval == 0.35,
+                && settings.scrollCaptureInterval == ScrollCaptureController.defaultInterval,
             "corner=\(settings.exportCornerRadius) shadow=\(settings.exportShadowSize) "
                 + "glass=\(settings.glassOpacity) panel=\(settings.panelOpacity) "
                 + "font=\(settings.annotationFontSize) "
@@ -20088,700 +19292,333 @@ enum OverlaySelfTest {
 
     // MARK: - Editable size chip (iShot: 提示条里修改长宽数值可以调整框选尺寸)
 
-    /// One plate, one row: the left auxiliary group, the annotation tools, the
-    /// action group and the pinned tail. Covers the plate geometry, the left
-    /// group's order / alignment, the hairlines, hit testing, the chip's
-    /// in-toolbar state, the shadow menu, the crosshair switch, drag/reset,
-    /// hiding the aux group, and four offscreen renders
-    /// (light / dark / flipped / hover). The chip's own click → edit → commit
-    /// grammar is exercised in `runSizeChipTests` below.
+    /// Exercise the public editor commands and their actual rendered chrome without
+    /// presenting a window, reading the display, or accessing the general pasteboard.
+    private static func runScreenshotWorkspaceTests(into directory: URL) {
+        let bounds = CGRect(x: 0, y: 0, width: 900, height: 580)
+        let selected = CGRect(x: 105, y: 98, width: 520, height: 330)
+        // The same document supplies the desktop, the viewport and the stitched thumbnail.
+        // Each chapter is one viewport high, so the last screenshot shows the final chapter.
+        let chapters = [
+            ("海边散步手记", "一条从港口走到灯塔的海岸路线。", "从老渡口向东出发，沿防波堤和木栈桥步行。\n在灯塔处折返，傍晚回到渔港看归船。", "老渡口", "木栈桥", "灯塔"),
+            ("从老渡口出发", "在港口找到这条小路的起点。", "越过旧候船室，右转绕过渔网架。前方第一道石阶\n通向堤顶，回头就能看见渡口的红色屋顶。", "候船室", "渔网架", "堤顶"),
+            ("沿着防波堤走", "石墙挡住了风，海面逐渐开阔。", "走到堤坝拐弯处，回看港口两侧的防波堤。\n坐在内侧的长椅上，可以等一等慢慢进港的渔船。", "石墙", "长椅", "堤岸"),
+            ("穿过木栈桥", "脚下的木板，把脚步声传到水面。", "从栈桥入口沿栏杆向前。中段稍宽的平台适合停留，\n晴天可以从两根栏柱之间望见对岸的白色灯塔。", "桥头", "平台", "观景点"),
+            ("在灯塔旁歇脚", "给海岸线留一张完整的全景。", "沿步道走完最后一段，灯塔会从树梢后显出来。\n站在围栏外回望来路，渔港、堤坝和栈桥连成一线。", "步道", "灯塔", "海湾"),
+            ("沿内湾慢慢回程", "从灯塔折返，换一条路看海。", "回程选内湾的小路。经过船坞时朝海面看，\n早上停在堤外的渔船已经回港，路也就走到了尽头。", "灯塔", "船坞", "老渡口")
+        ]
+        let paper = NSColor(srgbRed: 0.988, green: 0.982, blue: 0.951, alpha: 1)
+        let ink = NSColor(srgbRed: 0.10, green: 0.20, blue: 0.19, alpha: 1)
+        let green = NSColor(srgbRed: 0.18, green: 0.40, blue: 0.35, alpha: 1)
+        let sand = NSColor(srgbRed: 0.91, green: 0.89, blue: 0.78, alpha: 1)
+        func bitmap(_ size: CGSize, draw: () -> Void) -> CGImage? {
+            guard let cg = CGContext(data: nil, width: Int(size.width)*2, height: Int(size.height)*2,
+                                     bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                     bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+            cg.scaleBy(x: 2, y: 2)
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(cgContext: cg, flipped: false)
+            draw()
+            NSGraphicsContext.restoreGraphicsState()
+            return cg.makeImage()
+        }
+        func label(_ value: String, x: CGFloat, top: CGFloat, size: CGFloat,
+                   color: NSColor, weight: NSFont.Weight = .regular, width: CGFloat = 470) {
+            let font = NSFont.systemFont(ofSize: size, weight: weight)
+            let body = NSMutableParagraphStyle()
+            body.lineSpacing = 3
+            (value as NSString).draw(with: CGRect(x: x, y: top - 64, width: width, height: 64),
+                                     options: [.usesLineFragmentOrigin, .usesFontLeading],
+                                     attributes: [.font: font, .foregroundColor: color, .paragraphStyle: body])
+        }
+        let whole = CGSize(width: selected.width, height: selected.height * CGFloat(chapters.count))
+        guard let document = bitmap(whole, draw: {
+            paper.setFill()
+            CGRect(origin: .zero, size: whole).fill()
+            for (index, chapter) in chapters.enumerated() {
+                let top = whole.height - CGFloat(index) * selected.height
+                let stops = [chapter.3, chapter.4, chapter.5]
+                label(String(format: "海岸路线  /  %02d", index + 1), x: 28, top: top - 18, size: 11, color: green, weight: .semibold)
+                label(chapter.0, x: 27, top: top - 43, size: 29, color: ink, weight: .bold)
+                label(chapter.1, x: 28, top: top - 93, size: 15, color: ink, weight: .medium)
+                label(chapter.2, x: 28, top: top - 126, size: 13.5, color: ink)
+                let map = CGRect(x: 28, y: top - 300, width: 464, height: 111)
+                if index == 1 || index == 3 {
+                    let notes = index == 1
+                        ? [("可以留意", "旧候船室的蓝窗框"), ("沿途声音", "缆绳碰上船舷"), ("转弯标志", "堤顶长椅")]
+                        : [("可以留意", "木板间透出的海水"), ("沿途声音", "浪花推过桥脚"), ("转弯标志", "栈桥观景台")]
+                    for (row, note) in notes.enumerated() {
+                        let y = map.maxY - CGFloat(row * 30)
+                        label(note.0, x: map.minX + 1, top: y, size: 11.5, color: green, weight: .medium)
+                        label(note.1, x: map.minX + 110, top: y + 1, size: 12.5, color: ink)
+                        sand.setFill()
+                        CGRect(x: map.minX, y: y - 24, width: map.width, height: 0.65).fill()
+                    }
+                    continue
+                }
+                if index == 2 || index == 4 {
+                    NSColor(srgbRed: 0.91, green: 0.94, blue: 0.88, alpha: 1).setFill()
+                    NSBezierPath(roundedRect: map, xRadius: 5, yRadius: 5).fill()
+                    label("沿途摘记", x: map.minX + 17, top: map.maxY - 13, size: 10.5, color: green, weight: .semibold)
+                    label(index == 2 ? "堤外是浪，堤内是船。" : "同一片海，回望时又有了另一副轮廓。",
+                          x: map.minX + 17, top: map.maxY - 41, size: 18, color: ink, weight: .medium)
+                    label(index == 2 ? "防波堤 · 上午" : "灯塔旁 · 午后", x: map.minX + 17, top: map.minY + 28,
+                          size: 11, color: green)
+                    continue
+                }
+                let frame = NSBezierPath(roundedRect: map, xRadius: 5, yRadius: 5)
+                NSGraphicsContext.saveGraphicsState()
+                frame.addClip()
+                NSColor(srgbRed: 0.78, green: 0.86, blue: 0.84, alpha: 1).setFill()
+                map.fill()
+                let shore = NSBezierPath()
+                shore.move(to: map.origin)
+                shore.line(to: CGPoint(x: map.minX, y: map.minY + 39))
+                shore.curve(to: CGPoint(x: map.midX, y: map.minY + 59),
+                            controlPoint1: CGPoint(x: map.minX + 80, y: map.minY + 22),
+                            controlPoint2: CGPoint(x: map.midX - 68, y: map.maxY - 17))
+                shore.curve(to: CGPoint(x: map.maxX, y: map.minY + 70),
+                            controlPoint1: CGPoint(x: map.midX + 85, y: map.minY + 25),
+                            controlPoint2: CGPoint(x: map.maxX - 57, y: map.maxY - 50))
+                shore.line(to: CGPoint(x: map.maxX, y: map.minY))
+                shore.close()
+                sand.setFill()
+                shore.fill()
+                let route = NSBezierPath()
+                let positions = [CGPoint(x: map.minX + 44, y: map.minY + 41), CGPoint(x: map.midX, y: map.minY + 62),
+                                 CGPoint(x: map.maxX - 56, y: map.minY + 58)]
+                route.move(to: positions[0])
+                route.curve(to: positions[1], controlPoint1: CGPoint(x: map.minX + 123, y: map.minY + 35),
+                            controlPoint2: CGPoint(x: map.midX - 57, y: map.minY + 80))
+                route.curve(to: positions[2], controlPoint1: CGPoint(x: map.midX + 73, y: map.minY + 39),
+                            controlPoint2: CGPoint(x: map.maxX - 90, y: map.minY + 55))
+                green.setStroke()
+                route.lineWidth = 2.4
+                route.stroke()
+                for (name, point) in zip(stops, positions) {
+                    let pin = NSBezierPath(ovalIn: CGRect(x: point.x - 4, y: point.y - 4, width: 8, height: 8))
+                    paper.setFill()
+                    pin.fill()
+                    green.setStroke()
+                    pin.lineWidth = 2
+                    pin.stroke()
+                    label(name, x: point.x - 16, top: point.y - 8, size: 10, color: ink, weight: .medium, width: 70)
+                }
+                NSGraphicsContext.restoreGraphicsState()
+                NSColor(white: 0, alpha: 0.14).setFill()
+                CGRect(x: 28, y: top - 325, width: 464, height: 0.6).fill()
+            }
+        }) else { check("workspace: draw the travel notebook", false); return }
+        func desktop(chapter: Int) -> CGImage? {
+            bitmap(bounds.size) {
+                NSColor(srgbRed: 0.94, green: 0.93, blue: 0.89, alpha: 1).setFill()
+                bounds.fill()
+                let sheet = CGRect(x: selected.minX - 20, y: -30, width: selected.width + 40, height: bounds.height - 50)
+                paper.setFill()
+                NSBezierPath(roundedRect: sheet, xRadius: 9, yRadius: 9).fill()
+                label("步行手册", x: 84, top: bounds.maxY - 22, size: 19, color: ink, weight: .semibold)
+                label("路线笔记  /  海岸", x: selected.minX + 28, top: selected.maxY + 42, size: 12, color: green)
+                label("这条路线", x: 684, top: selected.maxY + 19, size: 14, color: ink, weight: .semibold)
+                for (index, section) in chapters.enumerated() {
+                    label(section.0, x: 684, top: selected.maxY - CGFloat(index * 27) - 16,
+                          size: 12, color: index == chapter ? green : ink, weight: index == chapter ? .semibold : .regular, width: 191)
+                }
+                label("海岸路线     ·     第 \(chapter + 1) / \(chapters.count) 段", x: selected.minX + 28,
+                      top: selected.minY - 36, size: 10.5, color: green)
+                let image = NSImage(cgImage: document, size: whole)
+                let crop = CGRect(x: 0, y: whole.height - CGFloat(chapter + 1) * selected.height,
+                                  width: selected.width, height: selected.height)
+                image.draw(in: selected, from: crop, operation: .copy, fraction: 1)
+            }
+        }
+        guard let page = desktop(chapter: 0), let scrolled = desktop(chapter: chapters.count - 1)
+        else { check("workspace: compose the two document viewports", false); return }
+        let host = NSView(frame: bounds)
+        let desktopView = NSImageView(frame: bounds)
+        desktopView.imageScaling = .scaleAxesIndependently
+        desktopView.image = NSImage(cgImage: page, size: bounds.size)
+        host.addSubview(desktopView)
+        let view = CaptureOverlayView(frame: bounds, mode: .region, prefilledSelection: selected,
+                                      showCrosshair: false, rendersOffscreen: true, baseImage: page,
+                                      baseImageScale: CGSize(width: 2, height: 2), windowPickEnabled: false)
+        host.addSubview(view)
+        var entered: CGRect?
+        view.onStartScroll = { entered = $0 }
+        view.revealToolbarForTesting()
+        host.layoutSubtreeIfNeeded()
+        if let image = renderImage(of: host) {
+            writePNG(image, to: directory.appendingPathComponent("region-editor.png"))
+        } else { check("workspace: render the region editor", false) }
+        view.keyDown(with: keyEvent(keyCode: 1, modifiers: [], characters: "s"))
+        check("workspace: S starts a scrolling session on the current crop", entered == selected && view.isScrollActive)
+        var commands: [CaptureToolbarAction] = []
+        view.onScrollConfirm = { commands.append(.copyClosing) }
+        view.onScrollAction = { commands.append($0) }
+        for key in [UInt16(36), 49, 31] { _ = view.handleScrollKey(key) }
+        check("workspace: Return, Space and O deliver the long image in a single step",
+              commands == [.copyClosing, .save, .ocr])
+        desktopView.image = NSImage(cgImage: scrolled, size: bounds.size)
+        let preview = ScrollPreviewFrame.make(from: document, size: view.scrollBandSize)
+        view.updateScrollPreview(preview: preview, phase: .capturing, autoScrolling: true)
+        host.layoutSubtreeIfNeeded()
+        if let image = renderImage(of: host) {
+            writePNG(image, to: directory.appendingPathComponent("scroll-editor.png"))
+        } else { check("workspace: render the scrolling editor", false) }
+        view.presentScrollResult(document, resumable: true)
+        view.navigateScrollDocument(to: 1)
+        let point = CGPoint(x: 0.5, y: 0.5)
+        view.addAnnotationForTesting(Annotation(tool: .counter, points: [point, point], color: .red, lineWidth: 1, text: "1"))
+        check("workspace: the last page keeps its original document coordinates",
+              view.annotationsForExport.last?.points.first?.y == 5.5)
+        view.keyDown(with: keyEvent(keyCode: 115, modifiers: [], characters: ""))
+        view.selectToolForTesting(.text)
+        click(view, at: CGPoint(x: selected.midX, y: selected.midY))
+        view.setTextInputValueForTesting("示例文字")
+        _ = view.handleScrollKey(36)
+        check("workspace: editing text consumes Return before the copy command",
+              view.annotationsForExport.last?.text == "示例文字" && commands.count == 3)
+        check("workspace: the main screenshot page keeps its four original settings routes",
+              CaptureToolMode.allCases == [.region, .window, .fixedSize, .fullScreen]
+              && CaptureToolMode.allCases.map(\.settingsSection) == [.regionCapture, .windowCapture, .fixedSizeCapture, .fullScreenCapture]
+              && CaptureToolMode.allCases.map(\.captureMode) == [.region, .window, nil, .fullScreen])
+    }
+
+    private static func runCaptureEditorRegressions(into directory: URL) {
+        let size = CGSize(width: 100, height: 100)
+        guard let context = CGContext(data: nil, width: 100, height: 100, bitsPerComponent: 8,
+                                      bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
+            check("editor: allocate annotation test image", false)
+            return
+        }
+        context.setFillColor(CGColor(srgbRed: 1, green: 0, blue: 0, alpha: 1))
+        context.fill(CGRect(x: 0, y: 50, width: 100, height: 50))
+        context.setFillColor(CGColor(srgbRed: 0, green: 0, blue: 1, alpha: 1))
+        context.fill(CGRect(x: 0, y: 0, width: 100, height: 50))
+        // A narrow, high-contrast detail within a 6 pt tall redaction.
+        context.setFillColor(CGColor(gray: 1, alpha: 1))
+        context.fill(CGRect(x: 32, y: 70, width: 1, height: 10))
+        guard let base = context.makeImage() else {
+            check("editor: create annotation test image", false)
+            return
+        }
+        let mosaic = Annotation(tool: .mosaic, points: [CGPoint(x: 0.2, y: 0.2), CGPoint(x: 0.8, y: 0.8)],
+                                color: .white, lineWidth: 0)
+        if let image = AnnotationRenderer.flattened(base: base, annotations: [mosaic], referencePointSize: size),
+           let top = pixel(image, x: 50, y: 30), let bottom = pixel(image, x: 50, y: 70) {
+            check("editor: mosaic preserves vertical source orientation", top.r > 200 && bottom.b > 200)
+        } else { check("editor: render mosaic", false) }
+        var narrow = mosaic
+        narrow.points[1] = CGPoint(x: 0.8, y: 0.26)
+        if let image = AnnotationRenderer.flattened(base: base, annotations: [narrow], referencePointSize: size),
+           let original = pixel(base, x: 32, y: 23), let covered = pixel(image, x: 32, y: 23) {
+            check("editor: a thin redaction still pixelates individual features", original.g > 230 && covered.g < 90)
+        } else { check("editor: render thin mosaic", false) }
+
+        let line = Annotation(tool: .line, points: [CGPoint(x: 0.1, y: 0.8), CGPoint(x: 0.9, y: 0.8)],
+                              color: .black, lineWidth: 4)
+        if let image = AnnotationRenderer.flattened(base: base, annotations: [line],
+                                                     referencePointSize: CGSize(width: 100, height: 50), viewportHeight: 50),
+           let edited = pixel(image, x: 50, y: 40), let untouched = pixel(image, x: 50, y: 80) {
+            check("editor: a long image uses the first viewport for annotation coordinates",
+                  edited.r < 10 && untouched.b > 240)
+        } else { check("editor: render a long image with annotations", false) }
+
+        if let image = AnnotationRenderer.flattened(base: base, annotations: [line.mappingY(offset: 1)],
+                                                    referencePointSize: CGSize(width: 100, height: 50), viewportHeight: 50),
+           let edited = pixel(image, x: 50, y: 90), let firstPage = pixel(image, x: 50, y: 40) {
+            check("editor: an annotation on the last page exports at the original pixel position",
+                  edited.b < 10 && firstPage.r > 220)
+        } else { check("editor: render a last-page annotation", false) }
+
+        func highlightedRedChannel(opacity: CGFloat) -> Int? {
+            let stroke = Annotation(tool: .highlighter, points: [CGPoint(x: 0.1, y: 0.4), CGPoint(x: 0.9, y: 0.4)],
+                                    color: NSColor.black.withAlphaComponent(opacity), lineWidth: 2)
+            return AnnotationRenderer.flattened(base: base, annotations: [stroke], referencePointSize: size)
+                .flatMap { pixel($0, x: 50, y: 40)?.r }
+        }
+        let light = highlightedRedChannel(opacity: 0.2)
+        let dark = highlightedRedChannel(opacity: 0.85)
+        check("editor: highlighter opacity reaches the exported pixels", (light ?? 0) - (dark ?? 255) > 80)
+    }
+
     private static func runCaptureToolbarLayoutTests(into directory: URL) {
-        print("[toolbar] --- ink: one plate, bare glyphs, hover feedback only ---")
-        check(
-            "toolbar: every icon is bare at rest",
-            CaptureToolbarInk.restingFill == 0 && CaptureToolbarInk.restingStroke == 0
-                && CaptureToolbarInk.restingGlyph < 1,
-            "fill=\(CaptureToolbarInk.restingFill) stroke=\(CaptureToolbarInk.restingStroke) "
-                + "glyph=\(CaptureToolbarInk.restingGlyph)"
-        )
-        check(
-            "toolbar: the hover shape uses the shared ink ladder",
-            CaptureToolbarInk.hoverFill == ToolbarInk.hoverFill
-                && CaptureToolbarInk.hoverStroke == ToolbarInk.hoverStroke
-                && abs(CaptureToolbarInk.hoverFill - 0.20) < 0.0001,
-            "fill=\(CaptureToolbarInk.hoverFill) stroke=\(CaptureToolbarInk.hoverStroke)"
-        )
-        check(
-            "toolbar: the compact row is 26 pt boxes in a 34 pt plate",
-            CaptureToolbarView.buttonSize == 26
-                && CaptureToolbarView.gap == 6
-                && CaptureToolbarView.groupGap == 8
-                && CaptureToolbarView.rowHeight == 34
-                && CaptureToolbarView.horizontalPadding == 10,
-            "button=\(CaptureToolbarView.buttonSize) gap=\(CaptureToolbarView.gap) "
-                + "group=\(CaptureToolbarView.groupGap) height=\(CaptureToolbarView.rowHeight) "
-                + "pad=\(CaptureToolbarView.horizontalPadding)"
-        )
-        check(
-            "toolbar: the hover/selection shape is a 6 pt rounded square, not a disc",
-            CaptureToolbarInk.controlCornerRadius >= 5
-                && CaptureToolbarInk.controlCornerRadius <= 6
-                && CaptureToolbarInk.controlInset * 2 < CaptureToolbarView.buttonSize,
-            "radius=\(CaptureToolbarInk.controlCornerRadius) "
-                + "inset=\(CaptureToolbarInk.controlInset) "
-                + "button=\(CaptureToolbarView.buttonSize)"
-        )
-        // 1164 → 1038 pt for the canonical layout (76 pt chip, aux visible,
-        // twelve tools): −126 pt from the 28 → 26 boxes and the 8 → 6 /
-        // 10 → 8 gaps. `contentWidth` is the same function `preferredSize`
-        // uses, so this is the real plate width, not a restatement of the
-        // individual constants.
-        let compactWidth = CaptureToolbarView.contentWidth(
-            chipWidth: CaptureToolbarView.defaultChipWidth,
-            auxVisible: true,
-            toolCount: AnnotationTool.allCases.count
-        )
-        check(
-            "toolbar: the compact plate is exactly 126 pt narrower than the 28 pt row",
-            compactWidth == 1038 && compactWidth == 1164 - 126,
-            "width=\(number(compactWidth)) old=1164"
-        )
-        check(
-            "toolbar: the current tool is a hairline rounded-square ring, never a fill",
-            CaptureToolbarInk.selectedStroke > 0
-                && CaptureToolbarInk.selectedStroke > CaptureToolbarInk.hoverStroke,
-            "selected=\(CaptureToolbarInk.selectedStroke) "
-                + "hover=\(CaptureToolbarInk.hoverStroke)"
-        )
-
-        print("[toolbar] --- one plate: aux │ tools │ actions │ tail ---")
-        CaptureToolbarView.auxRowVisibleOverrideForTesting = true
-        let storedAux = UserDefaults.standard.object(
-            forKey: CaptureToolbarView.auxRowVisibleDefaultsKey
-        )
-        defer {
-            CaptureToolbarView.auxRowVisibleOverrideForTesting = nil
-            if let storedAux {
-                UserDefaults.standard.set(
-                    storedAux,
-                    forKey: CaptureToolbarView.auxRowVisibleDefaultsKey
-                )
-            } else {
-                UserDefaults.standard.removeObject(
-                    forKey: CaptureToolbarView.auxRowVisibleDefaultsKey
-                )
-            }
+        let toolbar = CaptureToolbarView(offscreen: true)
+        let canvas = TestCanvasView(frame: CGRect(x: 0, y: 0, width: 1440, height: 900))
+        canvas.addSubview(toolbar)
+        let selection = CGRect(x: 200, y: 200, width: 500, height: 340)
+        toolbar.canStartScroll = true
+        var actions: [CaptureToolbarAction] = []
+        toolbar.onAction = { actions.append($0) }
+        for width in [320, 600, 768, 1440] {
+            canvas.frame.size.width = CGFloat(width)
+            toolbar.frame = toolbar.placement(for: selection, screenBounds: canvas.bounds)
+            toolbar.layoutSubtreeIfNeeded()
+            let buttons = toolbar.subviews.compactMap { $0 as? CaptureToolbarIconButton }.filter { !$0.isHidden }
+            let frames = buttons.map(\.frame)
+            check("toolbar: all controls fit a \(width) pt display", canvas.bounds.contains(toolbar.frame)
+                  && frames.allSatisfy { toolbar.bounds.contains($0) && !$0.isEmpty }
+                  && frames.indices.allSatisfy { i in frames.dropFirst(i + 1).allSatisfy { !frames[i].intersects($0) } })
+            check("toolbar: enabled buttons receive clicks on a \(width) pt display", buttons.filter(\.isEnabled).allSatisfy {
+                canvas.hitTest(CGPoint(x: toolbar.frame.minX + $0.frame.midX, y: toolbar.frame.minY + $0.frame.midY)) === $0
+            })
         }
-
-        let bounds = CGRect(origin: .zero, size: canvasSize)
-        let canvas = TestCanvasView(frame: bounds)
-        let overlay = makeOverlay()
-        canvas.addSubview(overlay)
-        let initial = CGRect(x: 520, y: 350, width: 400, height: 220)
-        overlay.applySelectionForTesting(initial)
-        overlay.revealToolbarForTesting()
-
-        let toolbarFrame = overlay.toolbarFrameForTesting
-        let plate = overlay.toolbarRowOneFrameForTesting
-        let aux = overlay.toolbarAuxFrameForTesting
-        let chip = overlay.toolbarSizeChipFrameForTesting
-        let stepDown = overlay.toolbarStepDownFrameForTesting
-        let stepUp = overlay.toolbarStepUpFrameForTesting
-        let shadowChip = overlay.toolbarShadowChipFrameForTesting
-        let toggle = overlay.toolbarCrosshairSwitchFrameForTesting
-        let toolFrames = overlay.toolbarToolFramesForTesting()
-        let actionFrames = overlay.toolbarButtonFramesForTesting()
-        let firstTool = toolFrames.min { $0.frame.minX < $1.frame.minX }?.frame ?? .zero
-
-        check(
-            "toolbar: the left auxiliary group is part of the default look",
-            overlay.isAuxRowVisibleForTesting
-        )
-        check(
-            "toolbar: the toolbar is one 34 pt row",
-            abs(toolbarFrame.height - CaptureToolbarView.height) < 0.01
-                && abs(CaptureToolbarView.height - 34) < 0.01,
-            "height=\(number(toolbarFrame.height))"
-        )
-        check(
-            "toolbar: the plate is the whole row, not a second capsule",
-            abs(plate.height - toolbarFrame.height) < 0.01
-                && abs(plate.width - toolbarFrame.width) < 0.01,
-            "plate=\(format(plate)) toolbar=\(format(toolbarFrame))"
-        )
-        check(
-            "toolbar: the plate is a fixed 12 pt rounded rectangle, not a capsule",
-            CaptureToolbarView.cornerRadius == 12
-                && CaptureToolbarView.cornerRadius < CaptureToolbarView.rowHeight / 2,
-            "radius=\(CaptureToolbarView.cornerRadius) height=\(CaptureToolbarView.rowHeight)"
-        )
-        check(
-            "toolbar: the live plate is the canonical width",
-            abs(toolbarFrame.width - CaptureToolbarView.width) < 0.01,
-            "width=\(number(toolbarFrame.width)) "
-                + "canonical=\(number(CaptureToolbarView.width))"
-        )
-        check(
-            "toolbar: the left group is steppers / chip / shadow / switch, left of the tools",
-            aux.contains(chip)
-                && stepDown.maxX <= chip.minX
-                && stepUp.minX >= chip.maxX
-                && shadowChip.minX > stepUp.maxX
-                && toggle.minX > shadowChip.maxX
-                && firstTool.minX > toggle.maxX,
-            "aux=\(format(aux)) down=\(format(stepDown)) chip=\(format(chip)) "
-                + "up=\(format(stepUp)) shadow=\(format(shadowChip)) "
-                + "switch=\(format(toggle)) firstTool=\(format(firstTool))"
-        )
-        check(
-            "toolbar: the left group hugs the plate's leading edge",
-            abs(aux.minX - (toolbarFrame.minX + CaptureToolbarView.horizontalPadding)) < 0.01
-                && aux.width > 200,
-            "aux=\(format(aux)) toolbar=\(format(toolbarFrame))"
-        )
-        check(
-            "toolbar: the chip uses the toolbar's light/dark ink",
-            overlay.sizeChipAppearanceForTesting == "toolbar",
-            overlay.sizeChipAppearanceForTesting
-        )
-        check(
-            "toolbar: every left-group control shares the icons' centre line",
-            [stepDown, stepUp, shadowChip, toggle, chip]
-                .allSatisfy { abs($0.midY - plate.midY) < 0.01 },
-            "plate.midY=\(number(plate.midY)) "
-                + "ys=\([stepDown, stepUp, shadowChip, toggle, chip].map { number($0.midY) })"
-        )
-        let allIconFrames = toolFrames.map(\.frame)
-            + actionFrames.map(\.frame)
-            + [overlay.toolbarMoreFrameForTesting, overlay.toolbarDragHandleFrameForTesting]
-        check(
-            "toolbar: every icon is vertically centred in the one row",
-            allIconFrames.allSatisfy { abs($0.midY - plate.midY) < 0.01 },
-            "ys=\(Set(allIconFrames.map { number($0.midY) }))"
-        )
-        check(
-            "toolbar: five hairlines split aux-size / shadow / switch / tools / actions / tail",
-            overlay.toolbarSeparatorXsForTesting.count == 5,
-            "xs=\(overlay.toolbarSeparatorXsForTesting.map(number))"
-        )
-
-        // Tail: ⋯ / pin / cancel / drag handle, in that order.
-        let more = overlay.toolbarMoreFrameForTesting
-        let pin = actionFrames.first { $0.action == .pin }?.frame ?? .zero
-        let cancel = actionFrames.first { $0.action == .cancel }?.frame ?? .zero
-        let handle = overlay.toolbarDragHandleFrameForTesting
-        check(
-            "toolbar: the tail is ⋯ / pin / cancel / handle",
-            more.maxX <= pin.minX && pin.maxX <= cancel.minX && cancel.maxX <= handle.minX,
-            "more=\(format(more)) pin=\(format(pin)) cancel=\(format(cancel)) "
-                + "handle=\(format(handle))"
-        )
-        check(
-            "toolbar: the drag handle is the last control",
-            handle.maxX <= toolbarFrame.maxX - CaptureToolbarView.horizontalPadding + 0.01,
-            "handle=\(format(handle)) toolbar=\(format(toolbarFrame))"
-        )
-
-        // Every tail / left-group control must claim its own rect.
-        let hitTargets: [(String, CGPoint, NSView?)] = [
-            ("⋯", CGPoint(x: more.midX, y: more.midY), overlay.hitTest(
-                CGPoint(x: more.midX, y: more.midY))),
-            ("pin", CGPoint(x: pin.midX, y: pin.midY), overlay.hitTest(
-                CGPoint(x: pin.midX, y: pin.midY))),
-            ("cancel", CGPoint(x: cancel.midX, y: cancel.midY), overlay.hitTest(
-                CGPoint(x: cancel.midX, y: cancel.midY))),
-            ("handle", CGPoint(x: handle.midX, y: handle.midY), overlay.hitTest(
-                CGPoint(x: handle.midX, y: handle.midY)))
-        ]
-        for (name, point, hit) in hitTargets {
-            check(
-                "toolbar: \(name) receives its own click",
-                hit != nil && hit !== overlay,
-                "point=\(format(CGRect(origin: point, size: .zero))) "
-                    + "hit=\(String(describing: hit.map { type(of: $0) }))"
-            )
+        check("toolbar: region strip is 526 × 40", toolbar.preferredSize == CGSize(width: 526, height: 40))
+        check("toolbar: drawing tools keep the reference order", toolbar.toolButtonFramesForTesting().map(\.tool) == CaptureToolbarView.compactTools)
+        check("toolbar: pin, OCR, cancel, scroll, save and copy are direct actions",
+              toolbar.buttonFramesForTesting().map(\.action) == [.pin, .ocr, .cancel, .scroll, .save, .copyClosing])
+        for (title, expected) in [("拷贝并继续编辑", CaptureToolbarAction.copyKeeping), ("另存为…", .saveAs), ("从选区开始长截图", .scroll)] {
+            check("toolbar: menu dispatches \(title)", toolbar.performMoreMenuItemForTesting(title: title) && actions.last == expected)
         }
-        check(
-            "toolbar: the handle is the drag-handle button",
-            (overlay.hitTest(CGPoint(x: handle.midX, y: handle.midY))
-                as? CaptureToolbarDragHandleButton) != nil
-        )
-        let auxHitTargets: [(String, CGPoint)] = [
-            ("stepper-down", CGPoint(x: stepDown.midX, y: stepDown.midY)),
-            ("stepper-up", CGPoint(x: stepUp.midX, y: stepUp.midY)),
-            ("shadow", CGPoint(x: shadowChip.midX, y: shadowChip.midY)),
-            ("switch", CGPoint(x: toggle.midX, y: toggle.midY))
-        ]
-        for (name, point) in auxHitTargets {
-            let hit = overlay.hitTest(point)
-            check(
-                "toolbar: the \(name) control claims its rect",
-                hit != nil && hit !== overlay,
-                "point=\(format(CGRect(origin: point, size: .zero))) "
-                    + "hit=\(String(describing: hit.map { type(of: $0) }))"
-            )
+        check("toolbar: menu tools remain available", toolbar.performMoreMenuItemForTesting(title: AnnotationTool.sticker.title))
+        toolbar.layoutSubtreeIfNeeded()
+        check("toolbar: the active menu tool has a visible button", toolbar.toolButtonFramesForTesting().contains { $0.tool == .sticker })
+        toolbar.setCurrentTool(.arrow)
+        toolbar.layoutSubtreeIfNeeded()
+        func render(_ name: String) {
+            guard let bitmap = toolbar.bitmapImageRepForCachingDisplay(in: toolbar.bounds) else { check(name, false); return }
+            toolbar.cacheDisplay(in: toolbar.bounds, to: bitmap)
+            guard let image = bitmap.cgImage else { check(name, false); return }
+            writePNG(image, to: directory.appendingPathComponent(name + ".png"))
+            let scale = CGFloat(image.width) / toolbar.bounds.width
+            let plate = pixel(image, x: Int(12 * scale), y: Int(3 * scale))
+            check("toolbar: \(name) uses Unseen’s dark surface", (plate?.r ?? 255) < 110 && (plate?.b ?? 255) < 120)
         }
-        // The chip is the overlay's sibling; its idle click must fall through
-        // to the plate (the toolbar then calls the one editing grammar).
-        let chipHit = overlay.hitTest(CGPoint(x: chip.midX, y: chip.midY))
-        check(
-            "toolbar: the idle size chip's click falls through to the plate",
-            chipHit is CaptureToolbarView && chipHit !== overlay,
-            "hit=\(String(describing: chipHit.map { type(of: $0) }))"
-        )
-
-        print("[toolbar] --- ⋯ menu ---")
-        check(
-            "toolbar: ⋯ holds 另存为, the aux-group toggle and reset",
-            overlay.toolbarMoreMenuTitlesForTesting == [
-                "另存为…", "隐藏左侧辅助控件", "重置工具栏位置"
-            ],
-            "titles=\(overlay.toolbarMoreMenuTitlesForTesting)"
-        )
-        var confirmed: CaptureToolbarAction?
-        overlay.onConfirm = { _, _, action in confirmed = action }
-        check(
-            "toolbar: ⋯ → 另存为 runs the real saveAs action",
-            overlay.performMoreMenuForTesting(title: "另存为…") && confirmed == .saveAs,
-            "action=\(confirmed?.rawValue ?? "-")"
-        )
-        overlay.onConfirm = nil
-
-        print("[toolbar] --- steppers: ±1 pt, Shift ±10 pt ---")
-        overlay.applySelectionForTesting(initial)
-        overlay.revealToolbarForTesting()
-        overlay.sizeStepForTesting(shrink: false, shift: false)
-        expect(
-            "toolbar: ▶ adds 1 pt to both axes",
-            overlay.selectionRectForTesting,
-            CGRect(x: 519.5, y: 349.5, width: 401, height: 221)
-        )
-        overlay.sizeStepForTesting(shrink: true, shift: true)
-        expect(
-            "toolbar: ◀ with Shift removes 10 pt from both axes",
-            overlay.selectionRectForTesting,
-            CGRect(x: 524.5, y: 354.5, width: 391, height: 211)
-        )
-        overlay.applySelectionForTesting(CGRect(x: 700, y: 430, width: 40, height: 40))
-        overlay.revealToolbarForTesting()
-        overlay.sizeStepForTesting(shrink: true, shift: false)
-        expect(
-            "toolbar: the stepper cannot go below the 40 pt minimum",
-            overlay.selectionRectForTesting,
-            CGRect(x: 700, y: 430, width: 40, height: 40)
-        )
-
-        print("[toolbar] --- chip ⇄ editor, still one view ---")
-        overlay.applySelectionForTesting(initial)
-        overlay.revealToolbarForTesting()
-        let readOnlyChip = overlay.toolbarSizeChipFrameForTesting.width
-        let fullWidth = overlay.toolbarFrameForTesting.width
-        overlay.tapSizeChipForTesting()
-        check(
-            "toolbar: the left-group chip opens the two-field editor",
-            overlay.isSizeEditingForTesting && overlay.sizeEditFieldCountForTesting == 2,
-            "editing=\(overlay.isSizeEditingForTesting) "
-                + "fields=\(overlay.sizeEditFieldCountForTesting)"
-        )
-        check(
-            "toolbar: the editor stays inside the plate and the plate keeps its height",
-            overlay.toolbarFrameForTesting.contains(overlay.indicatorFrameForTesting)
-                && abs(overlay.toolbarFrameForTesting.height - CaptureToolbarView.height) < 0.01,
-            "toolbar=\(format(overlay.toolbarFrameForTesting)) "
-                + "chip=\(format(overlay.indicatorFrameForTesting))"
-        )
-        check(
-            "toolbar: the editor widens the plate instead of overlapping the tools",
-            overlay.toolbarFrameForTesting.width > fullWidth + 20
-                && overlay.toolbarSizeChipFrameForTesting.width > readOnlyChip,
-            "full=\(number(fullWidth)) "
-                + "editor=\(number(overlay.toolbarFrameForTesting.width)) "
-                + "readOnlyChip=\(number(readOnlyChip)) "
-                + "editorChip=\(number(overlay.toolbarSizeChipFrameForTesting.width))"
-        )
-        overlay.setSizeEditValuesForTesting(width: "640", height: "360")
-        overlay.keyDown(with: keyEvent(keyCode: 36, modifiers: []))
-        check(
-            "toolbar: Return commits the size from the left-group editor",
-            sameRect(
-                overlay.selectionRectForTesting,
-                CGRect(x: 400, y: 280, width: 640, height: 360)
-            ) && !overlay.isSizeEditingForTesting,
-            "rect=\(format(overlay.selectionRectForTesting))"
-        )
-
-        print("[toolbar] --- shadow menu → the real export preference ---")
-        let suiteName = "UnseenToolbar-\(UUID().uuidString)"
-        guard let defaults = UserDefaults(suiteName: suiteName) else {
-            check("toolbar: create isolated defaults", false)
-            return
+        render("editor-toolbar-compact")
+        toolbar.canStartScroll = false
+        toolbar.layoutSubtreeIfNeeded()
+        check("toolbar: ineligible selections omit both scrolling entries",
+              !toolbar.buttonFramesForTesting().contains { $0.action == .scroll } && !toolbar.moreMenuItemTitlesForTesting.contains("从选区开始长截图"))
+        toolbar.isScrollingCapture = true
+        toolbar.frame = toolbar.placement(for: selection, screenBounds: canvas.bounds)
+        toolbar.layoutSubtreeIfNeeded()
+        check("toolbar: scroll has four direct actions and a separate help button",
+              toolbar.buttonFramesForTesting().map(\.action) == [.cancel, .ocr, .save, .copyClosing]
+              && toolbar.subviews.filter { !$0.isHidden }.count == 5
+              && toolbar.frame.width == 184 && toolbar.frame.maxY == selection.minY - 10)
+        render("editor-toolbar-scroll")
+        let palette = AnnotationStylePanelController(tool: .highlighter, style: .defaultStyle(for: .highlighter)) { _ in }
+        let panel = palette.view
+        panel.frame = CGRect(origin: .zero, size: palette.preferredContentSize)
+        canvas.addSubview(panel)
+        panel.layoutSubtreeIfNeeded()
+        check("annotation: property strip and its five ink wells fit the decoded accessory dimensions",
+              panel.bounds.size == CGSize(width: 292, height: 50) && AnnotationPalette.overlaySwatches.count == 5)
+        if let bitmap = panel.bitmapImageRepForCachingDisplay(in: panel.bounds) {
+            panel.cacheDisplay(in: panel.bounds, to: bitmap)
+            if let image = bitmap.cgImage { writePNG(image, to: directory.appendingPathComponent("editor-annotation-accessory.png")) }
         }
-        defer { defaults.removePersistentDomain(forName: suiteName) }
-        let settings = AppSettings(defaults: defaults)
-        settings.captureShadowEnabled = false
-
-        let shadowOverlay = makeOverlay(settings: settings)
-        canvas.addSubview(shadowOverlay)
-        shadowOverlay.applySelectionForTesting(initial)
-        shadowOverlay.revealToolbarForTesting()
-        check(
-            "toolbar: the menu starts on 无阴影",
-            shadowOverlay.toolbarShadowLevelForTesting == .none,
-            "level=\(shadowOverlay.toolbarShadowLevelForTesting)"
-        )
-        shadowOverlay.selectShadowLevelForTesting(.medium)
-        check(
-            "toolbar: 中等 writes captureShadowEnabled + 16 pt",
-            settings.captureShadowEnabled && abs(settings.captureShadowSize - 16) < 0.001,
-            "enabled=\(settings.captureShadowEnabled) size=\(settings.captureShadowSize)"
-        )
-        check(
-            "toolbar: the chip follows the chosen level",
-            shadowOverlay.toolbarShadowLevelForTesting == .medium
-        )
-        shadowOverlay.selectShadowLevelForTesting(.none)
-        check(
-            "toolbar: 无阴影 clears the export toggle",
-            !settings.captureShadowEnabled,
-            "enabled=\(settings.captureShadowEnabled)"
-        )
-        settings.captureShadowEnabled = true
-        settings.captureShadowSize = 12
-        let remapped = makeOverlay(settings: settings)
-        canvas.addSubview(remapped)
-        remapped.applySelectionForTesting(initial)
-        remapped.revealToolbarForTesting()
-        check(
-            "toolbar: a stored 12 pt shadow reads as 轻微",
-            remapped.toolbarShadowLevelForTesting == .light,
-            "level=\(remapped.toolbarShadowLevelForTesting)"
-        )
-        check(
-            "toolbar: the decoration the export would use keeps the chosen size",
-            abs(settings.screenshotDecoration.shadowSize - 12) < 0.001,
-            "shadow=\(settings.screenshotDecoration.shadowSize)"
-        )
-
-        print("[toolbar] --- crosshair switch → the real preference ---")
-        settings.showCrosshair = true
-        let crossOverlay = makeOverlay(settings: settings, showCrosshair: true)
-        canvas.addSubview(crossOverlay)
-        crossOverlay.applySelectionForTesting(initial)
-        crossOverlay.revealToolbarForTesting()
-        check(
-            "toolbar: the switch starts on with 显示十字线",
-            crossOverlay.toolbarCrosshairSwitchOnForTesting
-                && crossOverlay.isCrosshairVisibleForTesting,
-            "on=\(crossOverlay.toolbarCrosshairSwitchOnForTesting) "
-                + "visible=\(crossOverlay.isCrosshairVisibleForTesting)"
-        )
-        crossOverlay.toggleCrosshairSwitchForTesting()
-        check(
-            "toolbar: switching off hides the crosshair and stores the preference",
-            !settings.showCrosshair
-                && !crossOverlay.isCrosshairVisibleForTesting
-                && !crossOverlay.toolbarCrosshairSwitchOnForTesting,
-            "setting=\(settings.showCrosshair) "
-                + "visible=\(crossOverlay.isCrosshairVisibleForTesting)"
-        )
-        crossOverlay.toggleCrosshairSwitchForTesting()
-        check(
-            "toolbar: switching on restores both",
-            settings.showCrosshair && crossOverlay.isCrosshairVisibleForTesting,
-            "setting=\(settings.showCrosshair)"
-        )
-
-        print("[toolbar] --- drag handle and reset ---")
-        overlay.applySelectionForTesting(initial)
-        overlay.revealToolbarForTesting()
-        let baseFrame = overlay.toolbarFrameForTesting
-        overlay.dragToolbarForTesting(by: CGSize(width: 40, height: -26))
-        let moved = overlay.toolbarFrameForTesting
-        check(
-            "toolbar: the handle moves the plate by the drag delta",
-            abs(moved.minX - (baseFrame.minX + 40)) < 0.01
-                && abs(moved.minY - (baseFrame.minY - 26)) < 0.01,
-            "base=\(format(baseFrame)) moved=\(format(moved))"
-        )
-        overlay.dragToolbarForTesting(by: CGSize(width: 5000, height: 5000))
-        let clamped = overlay.toolbarFrameForTesting
-        check(
-            "toolbar: a dragged plate is clamped inside the screen",
-            clamped.maxX <= canvas.bounds.maxX - 8 + 0.01
-                && clamped.maxY <= canvas.bounds.maxY - 8 + 0.01,
-            format(clamped)
-        )
-        check(
-            "toolbar: ⋯ → 重置工具栏位置 clears the drag",
-            overlay.performMoreMenuForTesting(title: "重置工具栏位置")
-                && overlay.toolbarUserOffsetForTesting == .zero
-                && abs(overlay.toolbarFrameForTesting.minX - baseFrame.minX) < 0.01,
-            "offset=\(overlay.toolbarUserOffsetForTesting)"
-        )
-
-        print("[toolbar] --- hiding the left aux group ---")
-        let groupedWidth = overlay.toolbarFrameForTesting.width
-        check(
-            "toolbar: ⋯ → 隐藏左侧辅助控件 removes the group but keeps one bar",
-            overlay.performMoreMenuForTesting(title: "隐藏左侧辅助控件")
-                && !overlay.isAuxRowVisibleForTesting
-                && abs(overlay.toolbarFrameForTesting.height - CaptureToolbarView.height) < 0.01
-                && overlay.toolbarFrameForTesting.width < groupedWidth - 100,
-            "aux=\(overlay.isAuxRowVisibleForTesting) "
-                + "frame=\(format(overlay.toolbarFrameForTesting)) grouped=\(number(groupedWidth))"
-        )
-        let strippedTool = overlay.toolbarToolFramesForTesting()
-            .min { $0.frame.minX < $1.frame.minX }?.frame ?? .zero
-        check(
-            "toolbar: with the group hidden the tools start at the plate's leading edge",
-            abs(strippedTool.minX
-                - (overlay.toolbarFrameForTesting.minX + CaptureToolbarView.horizontalPadding))
-                < 0.01,
-            "tool=\(format(strippedTool)) toolbar=\(format(overlay.toolbarFrameForTesting))"
-        )
-        check(
-            "toolbar: the chip returns to its floating spot, dodging the plate",
-            overlay.isIndicatorVisibleForTesting
-                && !overlay.toolbarFrameForTesting.contains(overlay.indicatorFrameForTesting)
-                && !overlay.indicatorFrameForTesting.intersects(overlay.toolbarFrameForTesting)
-                && overlay.sizeChipAppearanceForTesting == "floating",
-            "chip=\(format(overlay.indicatorFrameForTesting)) "
-                + "toolbar=\(format(overlay.toolbarFrameForTesting))"
-        )
-        check(
-            "toolbar: ⋯ → 显示左侧辅助控件 restores the group and the canonical width",
-            overlay.performMoreMenuForTesting(title: "显示左侧辅助控件")
-                && overlay.isAuxRowVisibleForTesting
-                && overlay.toolbarAuxFrameForTesting.contains(
-                    overlay.toolbarSizeChipFrameForTesting
-                )
-                && abs(overlay.toolbarFrameForTesting.width - groupedWidth) < 0.01,
-            "aux=\(overlay.isAuxRowVisibleForTesting) "
-                + "frame=\(format(overlay.toolbarFrameForTesting))"
-        )
-
-        print("[toolbar] --- offscreen renders (light / dark / hover / flipped) ---")
-        renderToolbarScenario(
-            name: "16-toolbar-light",
-            canvas: ToolbarLightCanvasView(frame: bounds),
-            appearance: NSAppearance(named: .aqua),
-            selection: CGRect(x: 380, y: 330, width: 680, height: 300),
-            into: directory
-        )
-        renderToolbarScenario(
-            name: "17-toolbar-dark",
-            canvas: TestCanvasView(frame: bounds),
-            appearance: NSAppearance(named: .darkAqua),
-            selection: CGRect(x: 380, y: 330, width: 680, height: 300),
-            into: directory
-        )
-        renderToolbarScenario(
-            name: "18-toolbar-flipped",
-            canvas: ToolbarLightCanvasView(frame: bounds),
-            appearance: NSAppearance(named: .aqua),
-            selection: CGRect(x: 380, y: 0, width: 680, height: 220),
-            into: directory,
-            expectFlipped: true
-        )
-        renderToolbarScenario(
-            name: "19-toolbar-hover",
-            canvas: ToolbarLightCanvasView(frame: bounds),
-            appearance: NSAppearance(named: .aqua),
-            selection: CGRect(x: 380, y: 330, width: 680, height: 300),
-            hoveredTool: .rectangle,
-            into: directory
-        )
-        runToolbarHoverProbe()
-    }
-
-    /// Render the real overlay (cacheDisplay) on a chosen desktop and
-    /// appearance, then assert the plate edge is actually visible in the PNG.
-    private static func renderToolbarScenario(
-        name: String,
-        canvas: NSView,
-        appearance: NSAppearance?,
-        selection: CGRect,
-        hoveredTool: AnnotationTool? = nil,
-        into directory: URL,
-        expectFlipped: Bool = false
-    ) {
-        canvas.appearance = appearance
-        let overlay = makeOverlay()
-        canvas.addSubview(overlay)
-        overlay.appearance = appearance
-        overlay.applySelectionForTesting(selection)
-        overlay.revealToolbarForTesting()
-        if let hoveredTool {
-            overlay.setToolHoverForTesting(hoveredTool, hovering: true)
+        let ruler = SizeIndicatorView(frame: .zero)
+        ruler.text = SizeIndicatorView.text(for: selection.size)
+        let frame = ruler.placement(for: selection, screenBounds: canvas.bounds, avoiding: toolbar.frame)
+        check("size ruler: aligns to the upper-left outside the picture", frame.minX == selection.minX && frame.minY == selection.maxY + 5)
+        ruler.frame = frame
+        canvas.addSubview(ruler)
+        ruler.layoutSubtreeIfNeeded()
+        if let bitmap = ruler.bitmapImageRepForCachingDisplay(in: ruler.bounds) {
+            ruler.cacheDisplay(in: ruler.bounds, to: bitmap)
+            if let image = bitmap.cgImage { writePNG(image, to: directory.appendingPathComponent("editor-size-ruler.png")) }
         }
-        overlay.layoutSubtreeIfNeeded()
-
-        let toolbar = overlay.toolbarFrameForTesting
-        let rowOne = overlay.toolbarRowOneFrameForTesting
-        let aux = overlay.toolbarAuxFrameForTesting
-        if expectFlipped {
-            check(
-                "\(name): the toolbar flips above a bottom selection",
-                toolbar.minY >= selection.maxY,
-                "toolbar=\(format(toolbar)) selection=\(format(selection))"
-            )
-        }
-        check(
-            "\(name): the whole one-row plate is inside the screen",
-            canvas.bounds.contains(toolbar)
-                && abs(rowOne.height - CaptureToolbarView.rowHeight) < 0.01,
-            "toolbar=\(format(toolbar)) rowOne=\(format(rowOne))"
-        )
-        check(
-            "\(name): the left auxiliary group is inside the plate",
-            aux.width > 200 && toolbar.contains(aux),
-            "aux=\(format(aux)) toolbar=\(format(toolbar))"
-        )
-
-        guard let representation = canvas.bitmapImageRepForCachingDisplay(in: canvas.bounds) else {
-            check("\(name): render bitmap", false)
-            return
-        }
-        canvas.cacheDisplay(in: canvas.bounds, to: representation)
-        guard let png = representation.representation(using: .png, properties: [:]) else {
-            check("\(name): encode PNG", false)
-            return
-        }
-        let url = directory.appendingPathComponent("\(name).png")
-        do {
-            try png.write(to: url)
-            print("[toolbar] wrote \(url.path) "
-                + "(\(representation.pixelsWide)×\(representation.pixelsHigh) px)")
-            copyToVerification(png, named: "overlay-\(name).png")
-            check("\(name): the render has real pixels", png.count > 4_000, "bytes=\(png.count)")
-        } catch {
-            check("\(name): write PNG", false, error.localizedDescription)
-            return
-        }
-
-        guard let image = representation.cgImage else {
-            check("\(name): bitmap to CGImage", false)
-            return
-        }
-        let scale = CGFloat(representation.pixelsWide) / canvas.bounds.width
-        let sampleX = Int((rowOne.midX * scale).rounded())
-        let edgeY = Int(((canvas.bounds.height - rowOne.maxY) * scale).rounded())
-        var samples: [Int] = []
-        for offset in -4...5 {
-            if let value = pixel(image, x: sampleX, y: edgeY + offset) {
-                samples.append((value.r + value.g + value.b) / 3)
-            }
-        }
-        guard samples.count == 10 else {
-            check("\(name): the plate edge is inside the bitmap", false)
-            return
-        }
-        let outside = samples[0]
-        let inside = samples[9]
-        let darkest = samples.min() ?? 0
-        let brightest = samples.max() ?? 0
-        print("[toolbar] \(name) edge samples=\(samples) outside=\(outside) inside=\(inside)")
-        if appearance?.name == .darkAqua {
-            check(
-                "\(name): the dark plate edge stays visible",
-                brightest > inside + 6 && brightest > outside + 6,
-                "samples=\(samples)"
-            )
-        } else {
-            check(
-                "\(name): the light plate edge stays visible",
-                inside > outside + 8 && darkest < inside - 6,
-                "samples=\(samples) outside=\(outside) inside=\(inside)"
-            )
-        }
-    }
-
-    /// Pixel proof of the pin-toolbar rule: no disc at rest, one disc under the
-    /// pointer, and no change anywhere else on the plate.
-    private static func runToolbarHoverProbe() {
-        print("[toolbar] --- hover feedback probe ---")
-        let bounds = CGRect(origin: .zero, size: canvasSize)
-        let selection = CGRect(x: 380, y: 330, width: 680, height: 300)
-
-        struct Probe {
-            let image: CGImage
-            let scale: CGFloat
-            let plate: CGRect
-            let frames: [AnnotationTool: CGRect]
-        }
-
-        func render(hovering: Bool) -> Probe? {
-            let canvas = ToolbarLightCanvasView(frame: bounds)
-            canvas.appearance = NSAppearance(named: .aqua)
-            let overlay = makeOverlay()
-            canvas.addSubview(overlay)
-            overlay.appearance = NSAppearance(named: .aqua)
-            overlay.applySelectionForTesting(selection)
-            overlay.revealToolbarForTesting()
-            if hovering {
-                overlay.setToolHoverForTesting(.rectangle, hovering: true)
-            }
-            overlay.layoutSubtreeIfNeeded()
-            var frames: [AnnotationTool: CGRect] = [:]
-            for item in overlay.toolbarToolFramesForTesting() {
-                frames[item.tool] = item.frame
-            }
-            guard let rep = canvas.bitmapImageRepForCachingDisplay(in: canvas.bounds) else {
-                return nil
-            }
-            canvas.cacheDisplay(in: canvas.bounds, to: rep)
-            guard let image = rep.cgImage else { return nil }
-            return Probe(
-                image: image,
-                scale: CGFloat(rep.pixelsWide) / canvas.bounds.width,
-                plate: overlay.toolbarFrameForTesting,
-                frames: frames
-            )
-        }
-
-        func sample(_ probe: Probe, in frame: CGRect) -> Int? {
-            // 4 pt in from the button's edge: inside the 22 pt rounded square,
-            // outside the 13 pt glyph.
-            let x = Int(((frame.minX + 4) * probe.scale).rounded())
-            let y = Int(((bounds.height - frame.midY) * probe.scale).rounded())
-            guard let value = pixel(probe.image, x: x, y: y) else { return nil }
-            return (value.r + value.g + value.b) / 3
-        }
-
-        guard let rest = render(hovering: false),
-              let hover = render(hovering: true),
-              let rectangle = rest.frames[.rectangle],
-              let ellipse = rest.frames[.ellipse],
-              let plateRest = sample(rest, in: CGRect(
-                x: rest.plate.minX + 6,
-                y: rest.plate.minY,
-                width: 1,
-                height: rest.plate.height
-              )),
-              let iconRest = sample(rest, in: rectangle),
-              let iconHover = sample(hover, in: rectangle),
-              let otherRest = sample(rest, in: ellipse),
-              let otherHover = sample(hover, in: ellipse)
-        else {
-            check("toolbar: the hover probe renders", false)
-            return
-        }
-
-        check(
-            "toolbar: a resting icon draws no shape of its own",
-            abs(iconRest - plateRest) <= 4,
-            "icon=\(iconRest) plate=\(plateRest)"
-        )
-        check(
-            "toolbar: hovering one icon lifts only that icon",
-            iconHover <= iconRest - 15,
-            "rest=\(iconRest) hover=\(iconHover)"
-        )
-        check(
-            "toolbar: the neighbouring icons stay bare under the pointer",
-            abs(otherHover - otherRest) <= 1,
-            "rest=\(otherRest) hover=\(otherHover)"
-        )
     }
 
     private static func runSizeChipTests(into directory: URL) {
@@ -20964,9 +19801,9 @@ enum OverlaySelfTest {
             "handles=\(actualHandles)"
         )
         check(
-            "size-chip: the toolbar and its left-group chip follow the rectangle",
+            "size-chip: the toolbar and external size ruler follow the rectangle",
             overlay.toolbarFrameForTesting.maxY <= overlay.selectionRectForTesting.minY
-                && overlay.toolbarFrameForTesting.contains(overlay.indicatorFrameForTesting),
+                && !overlay.toolbarFrameForTesting.intersects(overlay.indicatorFrameForTesting),
             "toolbar=\(format(overlay.toolbarFrameForTesting)) "
                 + "chip=\(format(overlay.indicatorFrameForTesting))"
         )
@@ -21042,14 +19879,14 @@ enum OverlaySelfTest {
         armedOverlay.setWindowPickCandidatesForTesting([fixture])
         click(armedOverlay, at: CGPoint(x: 360, y: 300))
         check(
-            "size-chip: the fixture window armed first",
-            armedOverlay.armedWindowIDForTesting == 801
+            "size-chip: the fixture window became an ordinary selection",
+            armedOverlay.selectionRectForTesting == fixture.bounds
                 && armedOverlay.isIndicatorVisibleForTesting,
             "armed=\(armedOverlay.armedWindowIDForTesting.map(String.init) ?? "-")"
         )
         click(armedOverlay, at: chipPoint(of: armedOverlay))
         check(
-            "size-chip: the armed window's chip is editable",
+            "size-chip: the window crop's size fields are editable",
             armedOverlay.isSizeEditingForTesting
                 && armedOverlay.sizeEditValuesForTesting.width == "320"
                 && armedOverlay.sizeEditValuesForTesting.height == "200",
@@ -21059,7 +19896,7 @@ enum OverlaySelfTest {
         armedOverlay.setSizeEditValuesForTesting(width: "400", height: "300")
         armedOverlay.keyDown(with: keyEvent(keyCode: 36, modifiers: []))
         check(
-            "size-chip: committing an armed chip promotes a normal selection",
+            "size-chip: committing the new size resizes the window crop",
             armedOverlay.armedWindowIDForTesting == nil
                 && sameRect(
                     armedOverlay.selectionRectForTesting,

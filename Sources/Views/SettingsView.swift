@@ -599,7 +599,7 @@ struct SettingsView: View {
                 symbol: "plus.magnifyingglass",
                 color: .indigo,
                 title: "显示放大镜",
-                subtitle: "框选时在光标旁放大显示 \(Int(LoupeView.zoom))× 细节"
+                subtitle: "框选时显示指针附近的像素和色值"
             ) {
                 toggle(binding(\.showLoupe))
             }
@@ -1232,16 +1232,16 @@ struct SettingsView: View {
     private var scrollBehaviorGroup: some View {
         group(
             "捕获",
-            footer: "默认每 0.35 秒抓一帧，达到上限自动拼接结束；再按一次同一个快捷键也会结束。"
+            footer: "滚动时实时更新预览，停下来阅读时按所选间隔检查画面。按长截图快捷键结束。"
         ) {
             GroupRow(
                 symbol: "timer",
                 color: .orange,
                 title: "采样间隔",
-                subtitle: "越短越稳，帧数更多"
+                subtitle: "页面静止时检查画面的间隔"
             ) {
                 NeutralSegmentedControl(
-                    items: [0.2, 0.35, 0.5, 1.0],
+                    items: [0.1, 0.2, 0.35, 0.5, 1.0],
                     selection: binding(\.scrollCaptureInterval),
                     title: { $0 == 1.0 ? "1 秒" : "\(String(format: "%.2g", $0)) 秒" }
                 )
@@ -1253,14 +1253,14 @@ struct SettingsView: View {
             GroupRow(
                 symbol: "stop.circle",
                 color: .red,
-                title: "自动结束"
+                title: "拼接帧数上限"
             ) {
                 NeutralCapsuleMenu(
                     items: [50, 100, 200, 400, 800],
                     selection: binding(\.scrollCaptureMaxFrames),
                     title: { "\($0) 帧" },
                     width: 100,
-                    help: "选择长截图自动结束的帧数上限"
+                    help: "首帧计一次。每个采样间隔内，长图有增长时再计一次。"
                 )
             }
 
@@ -1269,8 +1269,8 @@ struct SettingsView: View {
             GroupRow(
                 symbol: "rectangle.topthird.inset.filled",
                 color: .blue,
-                title: "显示进度卡片",
-                subtitle: "录制中显示帧数、已捕获高度与「完成 / 取消」"
+                title: "显示长图预览",
+                subtitle: "在选区旁显示整张长图"
             ) {
                 toggle(binding(\.scrollCaptureShowsHUD))
             }
@@ -1313,13 +1313,13 @@ struct SettingsView: View {
     private var scrollAlgorithmGroup: some View {
         group(
             "拼接参数",
-            footer: "参数由像素列比对算法固定，保证「冻结页面不增长、重复分隔线不会被当成滚动」；这里只展示，不提供会降低可靠性的开关。"
+            footer: "只有相邻画面能对齐时才接入长图。固定顶栏和底栏各保留一次。"
         ) {
             GroupRow(
                 symbol: "square.grid.3x3",
                 color: .teal,
                 title: "每行采样点",
-                subtitle: "横向均匀取 180 个点参与比对",
+                subtitle: "根据选区宽度均匀采样",
                 value: "\(ScrollStitcher.sampleColumns)"
             )
 
@@ -1328,9 +1328,9 @@ struct SettingsView: View {
             GroupRow(
                 symbol: "square.stack.3d.up",
                 color: .purple,
-                title: "采样行数",
-                subtitle: "每个候选重叠比较 24 行",
-                value: "\(ScrollStitcher.sampleRows)"
+                title: "亮度比对采样行数",
+                subtitle: "文字边缘随滚动变化时，用行亮度辅助对齐",
+                value: "最多 \(ScrollStitcher.profileSampleRows)"
             )
 
             GroupDivider()
@@ -1349,7 +1349,7 @@ struct SettingsView: View {
                 symbol: "equal.circle",
                 color: .orange,
                 title: "像素容差",
-                subtitle: "单通道差超过它即视为不同；允许抗锯齿与光标闪烁",
+                subtitle: "定位滚动区域时，忽略低于此阈值的细微色差",
                 value: "\(ScrollStitcher.differenceTolerance) / 255"
             )
 
@@ -1359,7 +1359,7 @@ struct SettingsView: View {
                 symbol: "arrow.up.to.line",
                 color: .red,
                 title: "输出高度上限",
-                subtitle: "超过后停止追加，避免一次分配几百 MB",
+                subtitle: "宽选区会提前停止，控制成图内存占用",
                 value: "\(ScrollStitcher.maximumOutputHeight) px"
             )
         }

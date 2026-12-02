@@ -11,6 +11,7 @@ final class WindowHighlightView: NSView {
         let frame: CGRect
         let selected: Bool
         let hovered: Bool
+        var selectionOrder: Int? = nil
     }
 
     /// How one entry's outline is painted.
@@ -84,18 +85,12 @@ final class WindowHighlightView: NSView {
         for entry in entries {
             guard entry.frame.width >= 1, entry.frame.height >= 1 else { continue }
 
-            // A neutral white wash marks "this is the part that will be
-            // captured". It is deliberately not the accent colour and it is not
-            // a tinted slab; the outline carries the contrast.
-            let fillAlpha: CGFloat = entry.selected ? 0.14 : (entry.hovered ? 0.10 : 0.05)
-            NSColor.white.withAlphaComponent(fillAlpha).setFill()
-            NSBezierPath(rect: entry.frame).fill()
-
             let style = Self.outlineStyle(selected: entry.selected, hovered: entry.hovered)
             if style.isMatchedToSelection {
                 // Exactly the region selection's outline (halo + white border),
                 // read from the one shared definition.
                 SelectionBorderStyle.strokeOutline(entry.frame)
+                if entry.selected { SelectionBorderStyle.drawCornerGrips(entry.frame) }
             } else {
                 style.color.setStroke()
                 let outline = NSBezierPath(rect: entry.frame)
@@ -109,17 +104,19 @@ final class WindowHighlightView: NSView {
         var index = 0
         for entry in entries where entry.selected {
             index += 1
-            let centre = CGPoint(x: entry.frame.minX + 15, y: entry.frame.maxY - 15)
+            let visible = entry.frame.intersection(bounds)
+            guard !visible.isEmpty else { continue }
+            let centre = CGPoint(x: visible.minX + 15, y: visible.maxY - 15)
             let badge = NSBezierPath(
                 ovalIn: CGRect(x: centre.x - 10, y: centre.y - 10, width: 20, height: 20)
             )
-            NSColor.black.withAlphaComponent(0.72).setFill()
+            SelectionBorderStyle.borderColor.setFill()
             badge.fill()
             NSColor.white.withAlphaComponent(0.16).setStroke()
             badge.lineWidth = 1
             badge.stroke()
 
-            let number = "\(index)" as NSString
+            let number = "\(entry.selectionOrder ?? index)" as NSString
             let attributes: [NSAttributedString.Key: Any] = [
                 .font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .bold),
                 .foregroundColor: NSColor.white
@@ -167,7 +164,7 @@ final class WindowHighlightView: NSView {
             xRadius: height / 2,
             yRadius: height / 2
         )
-        NSColor.black.withAlphaComponent(0.72).setFill()
+        SelectionBorderStyle.borderColor.setFill()
         capsule.fill()
         NSColor.white.withAlphaComponent(0.16).setStroke()
         capsule.lineWidth = 1

@@ -2,15 +2,6 @@ import AppKit
 import ApplicationServices
 import CoreGraphics
 
-/// Incremental stitcher used by a live session.
-///
-/// The pure `ScrollStitcher` still owns the pixel matching; this state machine
-/// adds the three things a *running* capture needs and that are worth testing
-/// without a window server:
-///
-/// * feed one frame at a time and keep the accumulated image,
-/// * count frames that contributed no new rows (the page stopped moving),
-/// * report growth so the caller can decide when the page is finished.
 /// Opt-in per-frame timing for a live scrolling capture.
 ///
 ///     UNSEEN_SCROLL_PERF=1
@@ -26,245 +17,6 @@ enum ScrollPerf {
         print("scroll-perf: \(message())")
     }
 }
-
-struct ScrollAutoStitcher {
-    /// Consecutive no-growth frames observed before a growing page counts as
-    /// finished. The controller additionally requires that this be sustained
-    /// for `stillnessLimit`, so a fast sampling rate cannot end a session on a
-    /// single slow repaint.
-    nonisolated static let noGrowthLimit = 3
-    /// A 1-row difference is antialiasing, not content. Anything below this is
-    /// treated as "nothing new".
-    nonisolated static let minimumNewRows = 2
-
-    /// The append-only accumulator. Nil until the first frame arrives.
-    private(set) var store: ScrollStitchStore?
-    private(set) var frameCount = 0
-    private(set) var noGrowthStreak = 0
-    private(set) var lastOverlap = 0
-    /// The frame before the current one, kept only for the motion test.
-    ///
-    /// 180 sampled columns of one screen — the same raster the store appends —
-    /// so the direction of the move can be read without touching the stitched
-    /// image. It is replaced on every accepted sample.
-    private var previousSampled: ScrollStitcher.SampledRaster?
-    /// Row of the stitch where the *previous* sample's first row sits.
-    ///
-    /// Negative while the user is looking at rows above the first one this
-    /// session captured: an append-only stitch cannot represent them, and they
-    /// must never be appended below what is already there. The value is what
-    /// makes "did this frame land in content we already have?" a comparison
-    /// instead of a search.
-    ///
-    /// It is advanced on **every** sample that has a measurable move, not only
-    /// on the ones that appended. A frame can be refused while the page keeps
-    /// moving (a repeated row, a frame that arrived mid-repaint); leaving the
-    /// position behind made the next frame's move land in the wrong place, so
-    /// the rest of a perfectly ordinary scroll was refused one frame after
-    /// another and the viewfinder stopped growing.
-    private(set) var frameTop = 0
-
-    var height: Int { store?.height ?? 0 }
-    /// True once at least one frame contributed new rows. A session that never
-    /// grew is a page that has not scrolled yet — which is *not* the same thing
-    /// as a page that cannot scroll, so it must never end a session on its own.
-    var grew: Bool { store?.grew ?? false }
-
-    /// The whole stitch, composed on demand. O(total pixels): the finish path
-    /// and the self test use this, the live preview does not.
-    var image: CGImage? { store?.composed() }
-
-    enum Outcome: Equatable {
-        case first
-        case appended(rows: Int)
-        case stationary
-        /// The frame is content the session already has: the page went back up,
-        /// or it came down inside the rows that were already stitched. Nothing
-        /// was appended, and — unlike `.stationary` — this is not evidence that
-        /// the page stopped moving.
-        case retraced
-        case rejected
-    }
-
-    /// Add one sampled frame.
-    ///
-    /// `.stationary`/`.retraced`/`.rejected` all mean "no new rows"; they
-    /// differ in *why*. `.retraced` is deliberately separate because the page
-    /// is moving: counting it as stillness would let a slow scroll back up end
-    /// the session as if the page had reached its bottom.
-    mutating func consume(_ frame: CGImage) -> Outcome {
-        frameCount += 1
-        guard let store else {
-            guard let created = ScrollStitchStore(frame),
-                  let sampled = ScrollStitcher.SampledRaster(frame) else {
-                noGrowthStreak += 1
-                return .rejected
-            }
-            self.store = created
-            previousSampled = sampled
-            frameTop = 0
-            noGrowthStreak = 0
-            return .first
-        }
-        guard frame.width == store.width, frame.width > 0, frame.height > 0,
-              let sampled = ScrollStitcher.SampledRaster(frame) else {
-            noGrowthStreak += 1
-            return .rejected
-        }
-
-        let previous = previousSampled
-        previousSampled = sampled
-        // Rows that are identical in both frames at the same y: a window title
-        // bar, a sticky table header. They are not page content and must not vote
-        // on the displacement — a clicked window selection includes its title bar,
-        // which is why only the window path failed to stitch.
-        let pinnedTop = previous.map {
-            ScrollStitcher.pinnedTopRows(previous: $0, next: sampled)
-        } ?? 0
-        // Where the previous sample sat. `frameTop` is the previous sample's
-        // position even when that sample was refused, so the next measured move
-        // is added to the right row instead of to a stale one.
-        let previousTop = frameTop
-        // The match against the accumulated image, with its evidence.
-        //
-        // iShot's matcher runs first: two rows are "the same row" when their
-        // luminance agrees within 6, with a per-row signature pre-check at
-        // tolerance 3. That test is deliberately forgiving — antialiased text, a
-        // hover highlight, a caret blink and a one-pixel subpixel scroll all
-        // still read as the same row — and it is why iShot's long capture simply
-        // works on ordinary pages. The local search stays as the fallback for
-        // the frames iShot's rule rejects outright (a mostly-empty page, a hard
-        // theme switch mid-scroll).
-        // The offset is measured inside iShot's static left/right margins, then
-        // the **whole** row is appended: anything pinned on the sides (a sidebar,
-        // a scrollbar) travels with the offset instead of being cropped away.
-        let best = ScrollStitchMatcher.overlapBest(
-            existing: store.sampled,
-            next: sampled,
-            previous: previous
-        )
-        let iShotOverlap = best?.overlap
-        let match = ScrollStitcher.findMatch(
-            existing: store.sampled,
-            next: sampled,
-            maxSearch: min(frame.height, store.height),
-            minimumOverlap: ScrollStitcher.minimumOverlap
-        )
-        let rows = iShotOverlap ?? match?.overlap ?? 0
-        let newRows = frame.height - rows
-        let forward = rows >= ScrollStitcher.minimumOverlap
-            && newRows >= Self.minimumNewRows
-            && store.height + newRows <= ScrollStitcher.maximumOutputHeight
-
-        // A big append means the page moved most of a screen between two
-        // samples, which is exactly where a repeated screen used to slip in:
-        // paper matched paper and 700 duplicated rows were appended. Confirm
-        // those, and every frame that did *not* match, with the frame-to-frame
-        // motion, which is independent of the stitch.
-        // An overlap read from a wide band of genuinely moving columns is direct
-        // evidence: the motion cross-check exists to catch "paper matched paper"
-        // on ambiguous frames, and applying it here rejected every good frame
-        // because the separate motion estimate kept disagreeing.
-        let confident = best?.band.hasPrefix("margins") == true
-        let needsMotionCheck = !confident && (!forward || newRows > frame.height / 2)
-        let displacement = needsMotionCheck
-            ? previous.flatMap { ScrollStitcher.frameDisplacement(previous: $0, next: sampled) }
-            : nil
-        if needsMotionCheck, let displacement {
-            let expectedTop = previousTop + displacement
-            if displacement < 0 {
-                // The page went up: these rows are above the current bottom.
-                frameTop = expectedTop
-                noGrowthStreak = 0
-                return .retraced
-            }
-            if expectedTop < 0 {
-                // Still above the first row this session captured.
-                frameTop = expectedTop
-                noGrowthStreak = 0
-                return .retraced
-            }
-            if expectedTop + frame.height <= store.height,
-               ScrollStitcher.frameMatches(
-                   existing: store.sampled,
-                   next: sampled,
-                   top: expectedTop,
-                   rows: frame.height,
-                   skipTop: pinnedTop
-               ) {
-                // Scrolling back down through rows that are already stitched.
-                frameTop = expectedTop
-                noGrowthStreak = 0
-                return .retraced
-            }
-            // The stitch's overlap and the measured move must agree before an
-            // append is trusted. When they disagree, the move is the better
-            // witness — it compares two adjacent screens, while the stitch
-            // search can be fooled by a repeated row — so the frame is placed
-            // from the move and only the rows below the stitched bottom are
-            // appended, after its overlap with the stitch has been verified.
-            let impliedTop = store.height - rows
-            let agrees = forward
-                && abs(impliedTop - expectedTop) <= max(8, frame.height / 8)
-            if !agrees {
-                let drop = store.height - expectedTop
-                let verified = drop >= ScrollStitcher.minimumOverlap
-                    && drop < frame.height
-                    && ScrollStitcher.frameMatches(
-                        existing: store.sampled,
-                        next: sampled,
-                        top: expectedTop,
-                        rows: drop,
-                        skipTop: pinnedTop
-                    )
-                if verified, let appended = store.append(frame, droppingTop: drop) {
-                    lastOverlap = drop
-                    frameTop = expectedTop
-                    noGrowthStreak = 0
-                    return .appended(rows: appended)
-                }
-                DebugLog.log(
-                    "scroll: refused a move of \(displacement) rows "
-                        + "top=\(expectedTop) stitch=\(store.height) "
-                        + "overlap=\(rows) drop=\(drop) verified=\(verified)"
-                )
-                frameTop = expectedTop
-                noGrowthStreak += 1
-                return .stationary
-            }
-        } else if needsMotionCheck, forward, newRows > frame.height / 2 {
-            // A big append with no measurable move between the two frames is a
-            // contradiction: content that really overlapped the stitch was on
-            // screen one sample earlier, so the move would have been visible.
-            // The "overlap" is coincidental paper — ignore it.
-            DebugLog.log(
-                "scroll: refused a \(newRows)-row append with no measurable motion "
-                    + "(overlap=\(rows))"
-            )
-            frameTop = previousTop
-            noGrowthStreak += 1
-            return .stationary
-        }
-
-        guard forward,
-              let appended = store.append(frame, droppingTop: rows) else {
-            frameTop = previousTop
-            noGrowthStreak += 1
-            return .stationary
-        }
-        lastOverlap = rows
-        frameTop = store.height - frame.height
-        noGrowthStreak = 0
-        return .appended(rows: appended)
-    }
-
-    /// The viewfinder band for the current picture.
-    func makePreview(size: CGSize) -> ScrollPreviewFrame? {
-        store?.makePreviewFrame(size: size)
-    }
-}
-
-extension ScrollAutoStitcher: @unchecked Sendable {}
 
 /// Serial, off-main executor for one live session's pixel work.
 ///
@@ -286,6 +38,7 @@ final class ScrollStitchWorker: @unchecked Sendable {
         let stitchMilliseconds: Double
         /// Time spent composing the viewfinder band, milliseconds.
         let bandMilliseconds: Double
+        var reachedHeightLimit = false
     }
 
     private let queue = DispatchQueue(
@@ -295,15 +48,16 @@ final class ScrollStitchWorker: @unchecked Sendable {
     private var stitcher = ScrollAutoStitcher()
     private var bandSize = CGSize(width: 240, height: 1200)
 
+    private var preview: ScrollPreviewFrame?
+
     func setBandSize(_ size: CGSize) {
-        queue.sync { bandSize = size }
+        queue.async {
+            if self.bandSize != size {
+                self.bandSize = size
+                self.preview = nil
+            }
+        }
     }
-
-    func reset() {
-        queue.sync { stitcher = ScrollAutoStitcher() }
-    }
-
-    var currentBandSize: CGSize { queue.sync { bandSize } }
 
     func process(_ image: CGImage) async -> Step {
         await withCheckedContinuation { continuation in
@@ -311,17 +65,23 @@ final class ScrollStitchWorker: @unchecked Sendable {
                 let stitchStart = Date()
                 let outcome = self.stitcher.consume(image)
                 let stitchEnd = Date()
-                let frame = self.stitcher.makePreview(size: self.bandSize)
+                switch outcome {
+                case .first, .appended:
+                    self.preview = self.stitcher.makePreview(size: self.bandSize)
+                case .stationary, .retraced, .rejected:
+                    if self.preview == nil { self.preview = self.stitcher.makePreview(size: self.bandSize) }
+                }
                 let bandEnd = Date()
                 continuation.resume(returning: Step(
                     outcome: outcome,
-                    frame: frame,
+                    frame: self.preview,
                     height: self.stitcher.height,
                     grew: self.stitcher.grew,
                     frameCount: self.stitcher.frameCount,
                     lastOverlap: self.stitcher.lastOverlap,
                     stitchMilliseconds: stitchEnd.timeIntervalSince(stitchStart) * 1000,
-                    bandMilliseconds: bandEnd.timeIntervalSince(stitchEnd) * 1000
+                    bandMilliseconds: bandEnd.timeIntervalSince(stitchEnd) * 1000,
+                    reachedHeightLimit: self.stitcher.reachedHeightLimit
                 ))
             }
         }
@@ -334,64 +94,71 @@ final class ScrollStitchWorker: @unchecked Sendable {
     }
 }
 
-/// Owns one scrolling-capture session.
-///
-/// The page moves because the *user* scrolls it (iShot's default), or because
-/// the opt-in Auto Scroll posts wheel events at the region's centre. The
-/// session samples the region continuously, stitches each new frame into the
-/// accumulated image, and reports every sample through `onUpdate`; the overlay
-/// owns the viewfinder and the controls, so this class never creates a window.
-///
-/// The region overlay stays on screen for the whole session (that is the point
-/// of this design: the user must be able to see and adjust the box). Two
-/// consequences are handled here:
-///
-/// * the overlay is the key window, so a wheel event posted with
-///   `cghidEventTap` would land on it instead of the page — every synthetic
-///   wheel is posted to the PID of the window under the region instead;
-/// * the same is true of the user's own trackpad events, which the overlay
-///   forwards with `forwardWheel(_:)`.
-///
-/// The session ends when
-/// * the page has grown, then stopped moving for the stillness window that
-///   matches how it is being driven (`manualStillnessLimit` /
-///   `autoStillnessLimit`), *and* at least two appended frames prove it moved,
-/// * a frame/height ceiling is hit,
-/// * or the user asks for it (停止, Return, Escape, or the global shortcut).
-///
-/// A finished session is not a dead end: `resume()` restarts sampling on the
-/// same stitch, so "I stopped, the page had more below" costs one click instead
-/// of a fresh selection.
+/// Wake the sampler for a wheel gesture, its last settled frame, or changes
+/// driven without a wheel (keys, animations, programmatic scroll).
+@MainActor
+final class ScrollSamplingSchedule {
+    private let heartbeat: Timer
+    private let tail: Timer
+    private let tick: @MainActor () -> Void
+    private var lastWheelRead: ContinuousClock.Instant?
+
+    init(interval: TimeInterval, tick: @escaping @MainActor () -> Void) {
+        self.tick = tick
+        heartbeat = Timer(timeInterval: interval, repeats: true) { _ in MainActor.assumeIsolated { tick() } }
+        tail = Timer(timeInterval: 0.06, repeats: true) { timer in
+            timer.fireDate = .distantFuture
+            MainActor.assumeIsolated { tick() }
+        }
+        tail.fireDate = .distantFuture
+        RunLoop.main.add(heartbeat, forMode: .common)
+        RunLoop.main.add(tail, forMode: .common)
+        tick()
+    }
+
+    func wheelMoved() {
+        guard heartbeat.isValid else { return }
+        let now = ContinuousClock.now
+        if lastWheelRead.map({ now - $0 >= .milliseconds(50) }) ?? true {
+            lastWheelRead = now
+            tick()
+        }
+        tail.fireDate = Date(timeIntervalSinceNow: 0.06)
+    }
+
+    func stop() {
+        heartbeat.invalidate()
+        tail.invalidate()
+    }
+}
+
+/// Intermediate display updates keep fast gestures continuous. Charge at most one
+/// growing frame per configured sampling interval so faster previews preserve the
+/// user's capture-length budget. Idle time never consumes frames.
+struct ScrollFrameBudget {
+    private var nextCheckpoint: ContinuousClock.Instant?
+    private(set) var frames = 1
+
+    mutating func recordGrowth(at time: ContinuousClock.Instant, interval: TimeInterval) {
+        if let nextCheckpoint, time < nextCheckpoint { return }
+        frames += 1
+        nextCheckpoint = time + .seconds(interval)
+    }
+}
+
+/// Samples the selection while manual scroll events reach the page natively.
+/// Only auto scroll interprets a pause as the end of the page.
 @MainActor
 final class ScrollCaptureController {
-    /// Upper bound on retained frames (≈40 s at the default interval). Beyond
-    /// that the session finishes automatically rather than growing without
-    /// limit.
     nonisolated static let maximumFrames = 400
-    /// Sampling interval. A fast trackpad flick moves the page by ~1500 pt/s,
-    /// so anything slower than ~0.15 s can move more than one screen between
-    /// samples and lose the overlap the stitcher needs.
     nonisolated static let defaultInterval: TimeInterval = 0.1
-    /// A **manually** scrolled page that has not moved for this long is
-    /// finished. Three seconds, not one: the user reads, thinks and re-aims
-    /// between flicks, and ending the session during a normal pause is what
-    /// kept "长截图滑不动" alive after the event-routing fix. Two seconds is a
-    /// common pause; three is deliberate.
-    nonisolated static let manualStillnessLimit: TimeInterval = 3.0
-    /// Auto Scroll posts a wheel every tick, so a page that stops moving is a
-    /// page that has reached its end. There is no user pause to protect, so the
-    /// short window stays.
     nonisolated static let autoStillnessLimit: TimeInterval = 0.9
     /// Consecutive **unchanged** frames required on top of the time window. The
     /// clock can run while nothing is being sampled; three samples of a
     /// pixel-identical page are what makes "still" an observation rather than
     /// an absence. (Rejected frames do not count — see `captureFrame`.)
     nonisolated static let stillnessFrames = 3
-    /// Points scrolled per tick for the opt-in auto scroll. iShot ramps 1 px to
-    /// 5 px per 16 ms; sampling a whole region needs a larger step, so the step
-    /// is proportional to the region height and clamped.
-    nonisolated static let minimumStep: Int32 = 60
-    nonisolated static let maximumStep: Int32 = 180
+    nonisolated static let wheelInterval: Duration = .milliseconds(16)
 
     /// The sampled rectangle in global AppKit points. Mutable: the overlay's
     /// handles stay live, and a resize restarts the stitch for the new box.
@@ -403,8 +170,9 @@ final class ScrollCaptureController {
     /// accidental one-frame session.
     let maxFrames: Int
     /// 辅助功能权限 is required to post wheel events for the opt-in auto scroll
-    /// and to forward the user's own wheel while the overlay covers the page.
-    let canAutoScroll: Bool
+    /// Manual scrolling goes directly to the page without this permission.
+    private let autoScrollPermission: Bool?
+    var canAutoScroll: Bool { autoScrollPermission ?? CGPreflightPostEventAccess() }
 
     var frameCount: Int { sampledFrameCount }
     private(set) var isRunning = false
@@ -415,6 +183,8 @@ final class ScrollCaptureController {
     /// Pointer position at the last auto-scroll tick. A real move means the user
     /// reached for the controls, so the drive lets go instead of fighting them.
     private var lastAutoScrollPointer: CGPoint?
+    private var wheelTask: Task<Void, Never>?
+    private var wheelPixelsSinceSample = 0
     /// True while the stopped session is composing its final image.
     ///
     /// Sampling is already over (`isRunning == false`) but no image exists yet,
@@ -431,6 +201,7 @@ final class ScrollCaptureController {
 
     var onFinish: ((CGImage, CGFloat, Int) -> Void)?
     var onCancel: ((String?) -> Void)?
+    var onHint: ((String?) -> Void)?
     /// One report per sample: the viewfinder band (nil before the first
     /// frame), whether the page has grown, and whether Auto Scroll is on.
     var onUpdate: ((ScrollPreviewFrame?, Bool, Bool) -> Void)?
@@ -444,19 +215,33 @@ final class ScrollCaptureController {
     var onFrame: ((CGImage, ScrollAutoStitcher.Outcome, Int) -> Void)?
 
     /// All pixel work lives here; the main actor only receives finished bands.
-    private let worker = ScrollStitchWorker()
-    /// Size (points) the viewfinder wants its band composed at. The overlay
-    /// sets this from the pod's well + spill; the default keeps a headless
-    /// session (the probe) useful.
+    private var worker = ScrollStitchWorker()
+    typealias FrameReader = @MainActor () async throws -> CGImage
+    typealias PrepareReader = @MainActor (CGRect, NSScreen, Bool, Set<CGWindowID>) async throws -> FrameReader
+
+    private let prepareReader: PrepareReader?
+    private var frameSignal: AsyncStream<Void>.Continuation?
+    private var readFrame: FrameReader?
+    private var generation = UUID()
+    private var rejectedFrames = 0
+    private var autoStartPending = false
+    private var awaitingResumedViewport = false
+    private static let preparingHint = "正在准备首帧…"
+    private var hint: String? {
+        didSet { if hint != oldValue { onHint?(hint) } }
+    }
+    /// Pixel bounds for the preview on the overlay's display.
     private var previewBandSize = CGSize(width: 240, height: 1200)
     private var sampledFrameCount = 0
     /// Accumulated length of the stitch, in pixels. Readable so a run can be
     /// compared frame by frame (probe ledger) instead of only at the end.
     private(set) var stitchedHeight = 0
     private var pageGrew = false
+    private var reachedHeightLimit = false
     /// Frames that contributed new rows, for the stop policy. Readable so a
     /// probe ledger can show "it really did append more" after a pause.
     private(set) var appendedFrameCount = 0
+    private var frameBudget = ScrollFrameBudget()
     /// Consecutive samples that were pixel-identical to what was already
     /// stitched. A rejected frame (size mismatch, capture hiccup) resets it:
     /// it is not evidence that the page stopped.
@@ -464,15 +249,19 @@ final class ScrollCaptureController {
     /// Last band, so Auto Scroll toggles can re-report without a new sample.
     private var lastFrame: ScrollPreviewFrame?
     private var task: Task<Void, Never>?
+    private var schedule: ScrollSamplingSchedule?
+    private var localWheelMonitor: Any?
+    private var globalWheelMonitor: Any?
     private var consecutiveFailures = 0
     private var stopReason: StopReason?
-    private var lastGrowthAt = Date()
+    private var lastMotionAt = Date()
 
     enum StopReason: Equatable {
         case user
         case bottomReached
         case frameLimit
         case heightLimit
+        case captureInterrupted
     }
 
     init(
@@ -481,14 +270,16 @@ final class ScrollCaptureController {
         interval: TimeInterval = ScrollCaptureController.defaultInterval,
         includeCursor: Bool = false,
         maxFrames: Int = ScrollCaptureController.maximumFrames,
-        canAutoScroll: Bool = AXIsProcessTrusted()
+        canAutoScroll: Bool? = nil,
+        prepareReader: PrepareReader? = nil
     ) {
         self.region = region
         self.screen = screen
         self.interval = max(0.05, interval)
         self.includeCursor = includeCursor
         self.maxFrames = max(20, maxFrames)
-        self.canAutoScroll = canAutoScroll
+        self.autoScrollPermission = canAutoScroll
+        self.prepareReader = prepareReader
     }
 
     // MARK: - Stop policy (pure, testable)
@@ -503,54 +294,26 @@ final class ScrollCaptureController {
         case auto
     }
 
-    nonisolated static func stillnessLimit(for drive: ScrollDrive) -> TimeInterval {
-        switch drive {
-        case .manual: return manualStillnessLimit
-        case .auto: return autoStillnessLimit
-        }
-    }
-
-    /// Frames that must have been *appended* before a still page counts as the
-    /// bottom. A page that never moved is not a page that reached its end — it
-    /// is a page that has not scrolled yet, and the user gets the "不可滚动"
-    /// message instead of a silent one-screen result. Manual mode asks for two
-    /// because a single append can be one settling repaint; Auto Scroll asks
-    /// for one because every tick is a wheel and one append is real movement.
-    nonisolated static func minimumAppendedFrames(for drive: ScrollDrive) -> Int {
-        switch drive {
-        case .manual: return 2
-        case .auto: return 1
-        }
-    }
-
-    /// The whole "the page has reached its bottom" decision.
-    ///
-    /// All three conditions are required:
-    ///
-    /// * **enough appended frames** — the session has to have demonstrably
-    ///   scrolled before stillness can mean "the end";
-    /// * **`stillnessFrames` consecutive unchanged samples** — stillness is
-    ///   observed, not merely elapsed;
-    /// * **the drive's stillness window** — three seconds for a hand scroll,
-    ///   under one for Auto Scroll.
     nonisolated static func shouldAutoFinish(
         appendedFrames: Int,
         stationaryFrames: Int,
         drive: ScrollDrive,
         secondsSinceGrowth: TimeInterval
     ) -> Bool {
-        guard appendedFrames >= minimumAppendedFrames(for: drive) else { return false }
-        guard stationaryFrames >= stillnessFrames else { return false }
-        return secondsSinceGrowth >= stillnessLimit(for: drive)
+        drive == .auto && appendedFrames > 0 && stationaryFrames >= stillnessFrames
+            && secondsSinceGrowth >= autoStillnessLimit
     }
 
     // MARK: - Event recipe (pure, testable)
 
-    /// Wheel distance for one auto-scroll tick: ~16 % of the region height,
-    /// clamped.
-    nonisolated static func autoScrollStep(forRegionHeight height: CGFloat) -> Int32 {
-        let raw = Int32((max(0, height) * 0.16).rounded())
-        return min(max(raw, minimumStep), maximumStep)
+    /// iShot starts with ten 1-pixel pulses and then sends 5 pixels every 16 ms.
+    nonisolated static func autoScrollStep(pulse: Int) -> Int32 {
+        pulse < 10 ? 1 : 5
+    }
+
+    nonisolated static func wheelPoint(region: CGRect, primaryScreenMaxY: CGFloat) -> CGPoint {
+        let lowerInset = max(min(1, region.height / 2), min(region.height * 0.28, region.height / 2 - 24))
+        return CGPoint(x: region.midX, y: primaryScreenMaxY - region.minY - lowerInset)
     }
 
     /// AppKit's global bottom-left point → Quartz's top-left point. The scroll
@@ -558,14 +321,6 @@ final class ScrollCaptureController {
     /// position would receive the wheel.
     nonisolated static func pointerPoint(region: CGRect, primaryScreenMaxY: CGFloat) -> CGPoint {
         CGPoint(x: region.midX, y: primaryScreenMaxY - region.midY)
-    }
-
-    /// Whether a wheel can be aimed at the page directly. Aiming at the pid keeps
-    /// the hardware cursor where the user left it; the HID-tap fallback moves it,
-    /// so it is only used when no pid could be resolved.
-    nonisolated static func deliversToPID(pid: pid_t?) -> Bool {
-        guard let pid else { return false }
-        return pid > 0
     }
 
     /// Whether the pointer moved far enough that the user is clearly reaching for
@@ -598,19 +353,21 @@ final class ScrollCaptureController {
     nonisolated static func targetWindow(
         in windowInfo: [[String: Any]],
         point: CGPoint,
-        ownPID: pid_t = ProcessInfo.processInfo.processIdentifier
+        ownPID: pid_t = ProcessInfo.processInfo.processIdentifier,
+        capturableOwnWindows: Set<Int> = []
     ) -> (pid: pid_t, windowID: CGWindowID)? {
         for info in windowInfo {
             guard
                 let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue,
                 layer == 0,
                 let owner = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
-                owner != ownPID,
                 let boundsDictionary = info[kCGWindowBounds as String] as? NSDictionary,
                 let bounds = CGRect(dictionaryRepresentation: boundsDictionary as CFDictionary),
                 bounds.contains(point)
             else { continue }
             let number = (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value ?? 0
+            guard !OwnWindowCapture.isCaptureChrome(windowNumber: number, ownerPID: owner,
+                                                   ownPID: ownPID, capturable: capturableOwnWindows) else { continue }
             return (owner, number)
         }
         return nil
@@ -642,7 +399,8 @@ final class ScrollCaptureController {
         in windowInfo: [[String: Any]],
         above pageWindowID: CGWindowID,
         region: CGRect,
-        ownPID: pid_t = ProcessInfo.processInfo.processIdentifier
+        ownPID: pid_t = ProcessInfo.processInfo.processIdentifier,
+        capturableOwnWindows: Set<Int> = []
     ) -> [CGWindowID] {
         var result: [CGWindowID] = []
         for info in windowInfo {
@@ -655,8 +413,10 @@ final class ScrollCaptureController {
                 let bounds = CGRect(dictionaryRepresentation: boundsDictionary as CFDictionary)
             else { continue }
             if number == pageWindowID { break }
-            // Our own panels are excluded wholesale already.
-            guard owner != ownPID else { continue }
+            // Capture chrome is already excluded. Treat a visible main window
+            // overlapping another page like any other content window.
+            guard !OwnWindowCapture.isCaptureChrome(windowNumber: number, ownerPID: owner,
+                                                   ownPID: ownPID, capturable: capturableOwnWindows) else { continue }
             if bounds.intersects(region) { result.append(number) }
         }
         return result
@@ -675,14 +435,15 @@ final class ScrollCaptureController {
     nonisolated static func resolveTarget(
         region: CGRect,
         primaryScreenMaxY: CGFloat,
-        ownPID: pid_t = ProcessInfo.processInfo.processIdentifier
+        ownPID: pid_t = ProcessInfo.processInfo.processIdentifier,
+        capturableOwnWindows: Set<Int> = []
     ) -> (pid: pid_t, windowID: CGWindowID, auxiliary: [CGWindowID])? {
         let raw = CGWindowListCopyWindowInfo(
             [.optionOnScreenOnly],
             kCGNullWindowID
         ) as? [[String: Any]] ?? []
         let point = pointerPoint(region: region, primaryScreenMaxY: primaryScreenMaxY)
-        guard let target = targetWindow(in: raw, point: point, ownPID: ownPID) else {
+        guard let target = targetWindow(in: raw, point: point, ownPID: ownPID, capturableOwnWindows: capturableOwnWindows) else {
             return nil
         }
         // Quartz top-left rectangle for the window-server bounds test.
@@ -696,7 +457,8 @@ final class ScrollCaptureController {
             in: raw,
             above: target.windowID,
             region: quartzRegion,
-            ownPID: ownPID
+            ownPID: ownPID,
+            capturableOwnWindows: capturableOwnWindows
         )
         return (target.pid, target.windowID, auxiliary)
     }
@@ -710,7 +472,8 @@ final class ScrollCaptureController {
     private func resolveTarget() {
         let target = Self.resolveTarget(
             region: region,
-            primaryScreenMaxY: primaryScreenMaxY()
+            primaryScreenMaxY: primaryScreenMaxY(),
+            capturableOwnWindows: OwnWindowCapture.capturableWindowNumbers
         )
         targetPID = target?.pid
         auxiliaryWindowIDs = target?.auxiliary ?? []
@@ -720,49 +483,15 @@ final class ScrollCaptureController {
         )
     }
 
-    /// Deliver one wheel event to the page **without touching the pointer**.
-    ///
-    /// `post(tap: .cghidEventTap)` with an explicit `event.location` moves the
-    /// hardware cursor to that point: the user's pointer was yanked to the
-    /// middle of the captured region on every tick, so they could not reach the
-    /// viewfinder's 停止 button — exactly the "auto scroll keeps stealing my
-    /// mouse" report. Posting to the target pid delivers the same wheel to the
-    /// page and leaves the cursor alone; the location is still set so the app
-    /// hit-tests the right point inside its own window.
+    /// HID routing preserves native app hit-testing for scroll views in browsers
+    /// and restores the pointer to the controls after posting at the region.
     private func post(_ event: CGEvent) {
-        // Measured on a real Chrome window: `postToPid` delivers the event but
-        // most apps do not scroll from it — the page never moved (0 changed
-        // pixels). `post(tap: .cghidEventTap)` scrolls it (345 983 changed
-        // pixels). So the HID tap is the only transport that works, and the
-        // cursor has to be put back afterwards: posting with an explicit
-        // location moves the hardware cursor there, which is what made auto
-        // scroll feel like it had taken the mouse hostage.
         let saved = NSEvent.mouseLocation
         event.post(tap: .cghidEventTap)
         CGWarpMouseCursorPosition(CGPoint(
             x: saved.x,
             y: primaryScreenMaxY() - saved.y
         ))
-        lastDeliveryWasTargeted = false
-    }
-
-    /// True when the last wheel went straight to the page's pid. Posting at the
-    /// HID tap with an explicit location moves the hardware cursor, which is the
-    /// bug this flag exists to keep fixed; the self-test asserts on it.
-    private(set) var lastDeliveryWasTargeted = false
-
-    /// Post exactly one auto-scroll step, ignoring the running-state gates. The
-    /// self-test uses it to observe delivery without a live page.
-    func postOneAutoScrollStepForTesting() {
-        let point = Self.pointerPoint(
-            region: region,
-            primaryScreenMaxY: primaryScreenMaxY()
-        )
-        guard let event = Self.wheelEvent(
-            step: Self.autoScrollStep(forRegionHeight: region.height),
-            at: point
-        ) else { return }
-        post(event)
     }
 
     /// A wheel that somehow still landed on the overlay.
@@ -778,7 +507,7 @@ final class ScrollCaptureController {
     /// loop (measured: 799 wheel deliveries for 16 physical ones) in which the
     /// page received almost nothing.
     func forwardWheel(_ event: NSEvent) {
-        guard isRunning else { return }
+        guard isRunning, stitchedHeight > 0, !awaitingResumedViewport else { return }
         onPassthrough?(true)
         DebugLog.log(
             "scroll: wheel still hit the overlay (delta=\(event.scrollingDeltaY)) "
@@ -786,8 +515,28 @@ final class ScrollCaptureController {
         )
     }
 
-    private func postScrollStep() {
-        guard canAutoScroll, isRunning else { return }
+    /// Preserve the phase, precision and momentum of the first wheel event that
+    /// hits the central button. Its small window becomes transparent for the
+    /// rest of the gesture. A stamped event cannot be forwarded a second time.
+    nonisolated static func retargetControlWheel(_ event: CGEvent, to point: CGPoint) -> CGEvent? {
+        let forwarded: Int64 = 0x554E53435748
+        guard event.type == .scrollWheel, event.getIntegerValueField(.eventSourceUserData) != forwarded,
+              let copy = event.copy() else { return nil }
+        copy.location = point
+        copy.setIntegerValueField(.eventSourceUserData, value: forwarded)
+        return copy
+    }
+
+    func forwardControlWheel(_ event: NSEvent) {
+        guard isRunning, stitchedHeight > 0, !awaitingResumedViewport, targetPID != nil, canAutoScroll,
+              let cg = event.cgEvent,
+              let copy = Self.retargetControlWheel(cg, to: Self.wheelPoint(region: region, primaryScreenMaxY: primaryScreenMaxY()))
+        else { return }
+        post(copy)
+    }
+
+    private func postScrollStep(_ distance: Int32) {
+        guard isAutoScrolling, isRunning, stitchedHeight > 0 else { return }
 
         // Moving the pointer stops auto scroll. The old behaviour posted at a
         // fixed location *and* moved the cursor there, so "reach for 停止" was
@@ -801,13 +550,19 @@ final class ScrollCaptureController {
         }
         lastAutoScrollPointer = mouse
 
-        let point = Self.pointerPoint(
+        let point = Self.wheelPoint(
             region: region,
             primaryScreenMaxY: primaryScreenMaxY()
         )
-        let step = Self.autoScrollStep(forRegionHeight: region.height)
+        // A slow or interrupted capture must not let the independent wheel run
+        // several viewports ahead of the last sample.
+        let remaining = max(1, Int(region.height / 3)) - wheelPixelsSinceSample
+        guard consecutiveFailures == 0, rejectedFrames == 0, remaining > 0 else { return }
+        let step = min(distance, Int32(remaining))
         guard let event = Self.wheelEvent(step: step, at: point) else { return }
+        wheelPixelsSinceSample += Int(step)
         post(event)
+        schedule?.wheelMoved()
     }
 
     // MARK: - Lifecycle
@@ -818,8 +573,7 @@ final class ScrollCaptureController {
         await worker.composedImage()
     }
 
-    /// Tell the session how large the viewfinder's band should be, in points.
-    /// Called when the pod is placed (and again if the box is resized).
+    /// Update preview resolution when the selection or display scale changes.
     func setPreviewBandSize(_ size: CGSize) {
         guard size.width >= 16, size.height >= 16, size != previewBandSize else { return }
         previewBandSize = size
@@ -829,37 +583,18 @@ final class ScrollCaptureController {
     func start() {
         guard !isRunning else { return }
         isRunning = true
-        worker.reset()
-        worker.setBandSize(previewBandSize)
-        sampledFrameCount = 0
-        stitchedHeight = 0
-        pageGrew = false
-        appendedFrameCount = 0
-        stationaryStreak = 0
-        lastFrame = nil
-        consecutiveFailures = 0
-        stopReason = nil
+        resetSamplingState()
         isAutoScrolling = false
         isComposing = false
-        lastGrowthAt = Date()
         resolveTarget()
-        // The overlay is click-through for the **whole** session, iShot's
-        // `setIgnoresMouseEvents:YES`. The page underneath and the user's own
-        // trackpad are then two parties that never involve us: every wheel is
-        // routed straight to the window under the cursor, which is the page.
-        //
-        // Toggling this around individual events does not work. A panel that is
-        // key re-captures the next wheel, and a re-posted copy lands back on the
-        // same window, so the session ends up feeding itself instead of the
-        // page. Controls live in the viewfinder's own window, so nothing the
-        // user needs to click is behind the transparent panel.
-        onPassthrough?(true)
+        // Keep the page covered until the sampler owns the original viewport.
+        // A wheel during ScreenCaptureKit discovery must not skip its first rows.
+        hint = Self.preparingHint
         onUpdate?(nil, false, false)
         DebugLog.log(
             "scroll: start region=\(NSStringFromRect(region)) interval=\(interval) "
                 + "autoScrollAvailable=\(canAutoScroll) "
-                + "step=\(Self.autoScrollStep(forRegionHeight: region.height)) "
-                + "manualStill=\(Self.manualStillnessLimit)s "
+                + "wheel=1…5px/16ms "
                 + "autoStill=\(Self.autoStillnessLimit)s"
         )
         startSamplingLoop()
@@ -869,12 +604,12 @@ final class ScrollCaptureController {
     /// are terminal: there is no room left to append, so offering 继续 would be
     /// a button that cannot keep its promise.
     var canResume: Bool {
-        guard !isRunning, pageGrew else { return false }
+        guard !isRunning, sampledFrameCount > 0 else { return false }
         guard let stopReason else { return false }
         switch stopReason {
-        case .user, .bottomReached:
-            return sampledFrameCount < maxFrames
-                && stitchedHeight < ScrollStitcher.maximumOutputHeight
+        case .user, .bottomReached, .captureInterrupted:
+            return frameBudget.frames < maxFrames
+                && !reachedHeightLimit && stitchedHeight < ScrollStitcher.maximumOutputHeight
         case .frameLimit, .heightLimit:
             return false
         }
@@ -891,18 +626,21 @@ final class ScrollCaptureController {
     /// stillness it just reset.
     func resume() {
         guard canResume else { return }
+        generation = UUID()
+        readFrame = nil
+        hint = Self.preparingHint
+        awaitingResumedViewport = true
+        rejectedFrames = 0
         isRunning = true
         stopReason = nil
         consecutiveFailures = 0
         stationaryStreak = 0
         isAutoScrolling = false
         isComposing = false
-        lastGrowthAt = Date()
+        lastMotionAt = Date()
         resolveTarget()
-        // Click-through and activation travel together again: resuming without
-        // handing the wheel back to the page would restart the capture on a
-        // page that cannot move (the original "滑不动").
-        onPassthrough?(true)
+        // Re-establish capture at the current position before allowing another
+        // flick. ScreenCaptureKit may need a new display filter after editing.
         onUpdate?(lastFrame, pageGrew, false)
         DebugLog.log(
             "scroll: resume frames=\(sampledFrameCount) height=\(stitchedHeight) "
@@ -913,24 +651,41 @@ final class ScrollCaptureController {
     }
 
     private func startSamplingLoop() {
+        stopSamplingTriggers()
+        let session = generation
+        let (signals, signal) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        frameSignal = signal
+        schedule = ScrollSamplingSchedule(interval: interval) { signal.yield(()) }
+        // The target app receives manual wheel input directly. Observe it to
+        // capture a quick flick promptly and re-read after the compositor settles.
+        // The timer remains the fallback for keyboard/programmatic scrolling.
+        let observe: @MainActor (NSEvent) -> Void = { [weak self] event in
+            guard let self, generation == session, isRunning, stitchedHeight > 0,
+                  event.scrollingDeltaY != 0, isAutoScrolling || region.contains(NSEvent.mouseLocation) else { return }
+            schedule?.wheelMoved()
+        }
+        localWheelMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { event in
+            MainActor.assumeIsolated { observe(event) }
+            return event
+        }
+        globalWheelMonitor = NSEvent.addGlobalMonitorForEvents(matching: .scrollWheel) { event in
+            MainActor.assumeIsolated { observe(event) }
+        }
         task = Task { @MainActor [weak self] in
-            // Give the compositor a moment before the first sample.
-            try? await Task.sleep(nanoseconds: 180_000_000)
-            while !Task.isCancelled {
-                guard let self, self.isRunning else { return }
-                let started = Date()
-                await self.captureFrame()
-                guard self.isRunning else { return }
+            for await _ in signals {
+                guard !Task.isCancelled, let self, self.isRunning, self.generation == session else { return }
+                await self.captureFrame(session: session)
+                guard self.isRunning, self.generation == session, !Task.isCancelled else { return }
 
-                if self.sampledFrameCount >= self.maxFrames {
+                if self.frameBudget.frames >= self.maxFrames {
                     self.finish(reason: .frameLimit)
                     return
                 }
-                if self.stitchedHeight >= ScrollStitcher.maximumOutputHeight {
+                if self.reachedHeightLimit || self.stitchedHeight >= ScrollStitcher.maximumOutputHeight {
                     self.finish(reason: .heightLimit)
                     return
                 }
-                let still = Date().timeIntervalSince(self.lastGrowthAt)
+                let still = Date().timeIntervalSince(self.lastMotionAt)
                 let drive: ScrollCaptureController.ScrollDrive =
                     self.isAutoScrolling ? .auto : .manual
                 if Self.shouldAutoFinish(
@@ -952,52 +707,106 @@ final class ScrollCaptureController {
                     self.finish(reason: .bottomReached)
                     return
                 }
-                if self.isAutoScrolling {
-                    self.postScrollStep()
+                if self.isAutoScrolling, self.sampledFrameCount > 0 {
+                    if !self.pageGrew, self.stationaryStreak >= Self.stillnessFrames,
+                       still >= max(2, self.interval * 4) {
+                        self.stopAutoScroll()
+                        self.hint = "页面未移动，请在选区内手动滚动。"
+                    }
                 }
-                // Sampling must keep up with a fast flick: subtract the time the
-                // capture itself took instead of adding the interval on top.
-                let spent = Date().timeIntervalSince(started)
-                let remaining = max(0.01, self.interval - spent)
-                try? await Task.sleep(nanoseconds: UInt64(remaining * 1_000_000_000))
             }
         }
+    }
+
+    private func stopSamplingTriggers() {
+        frameSignal?.finish()
+        frameSignal = nil
+        schedule?.stop()
+        schedule = nil
+        if let localWheelMonitor { NSEvent.removeMonitor(localWheelMonitor) }
+        if let globalWheelMonitor { NSEvent.removeMonitor(globalWheelMonitor) }
+        localWheelMonitor = nil
+        globalWheelMonitor = nil
     }
 
     /// The overlay's handles moved or resized the box. The old rows were
     /// captured at a different origin/width, so keeping them would produce a
     /// seam; the stitch starts over while the session keeps running.
     func updateRegion(_ rect: CGRect) {
-        guard rect != region, rect.width >= 1, rect.height >= 1 else { return }
+        guard isRunning, rect != region, rect.width >= 1, rect.height >= 1 else { return }
+        let continueAuto = isAutoScrolling || autoStartPending
+        if stitchedHeight > 0 { onPassthrough?(false) }
         region = rect
+        task?.cancel()
+        resetSamplingState()
         resolveTarget()
-        worker.reset()
+        isAutoScrolling = false
+        autoStartPending = continueAuto
+        hint = Self.preparingHint
+        onUpdate?(nil, false, false)
+        startSamplingLoop()
+        DebugLog.log("scroll: region changed → \(NSStringFromRect(rect)), stitch restarted")
+    }
+
+    private func resetSamplingState() {
+        generation = UUID()
+        autoStartPending = false
+        awaitingResumedViewport = false
+        readFrame = nil
+        worker = ScrollStitchWorker()
+        worker.setBandSize(previewBandSize)
         sampledFrameCount = 0
         stitchedHeight = 0
+        stitchedImage = nil
         pageGrew = false
+        reachedHeightLimit = false
         appendedFrameCount = 0
+        frameBudget = ScrollFrameBudget()
         stationaryStreak = 0
-        lastFrame = nil
+        rejectedFrames = 0
         consecutiveFailures = 0
-        lastGrowthAt = Date()
-        onUpdate?(nil, false, isAutoScrolling)
-        DebugLog.log("scroll: region changed → \(NSStringFromRect(rect)), stitch restarted")
+        lastFrame = nil
+        stopReason = nil
+        hint = nil
+        lastMotionAt = Date()
     }
 
     /// Start posting wheel events for the page, iShot's "Auto Scroll".
     func startAutoScroll() {
-        guard isRunning, canAutoScroll else { return }
+        guard isRunning, !isAutoScrolling else { return }
+        guard canAutoScroll else {
+            hint = "自动滚动需辅助功能权限，可手动滚动。"
+            return
+        }
+        guard stitchedHeight > 0, !awaitingResumedViewport else {
+            autoStartPending = true
+            return
+        }
+        hint = nil
+        stationaryStreak = 0
         isAutoScrolling = true
+        wheelPixelsSinceSample = 0
         lastAutoScrollPointer = NSEvent.mouseLocation
-        lastGrowthAt = Date()
-        // Already transparent since `start()`. Re-asserted so a caller that
-        // began a run from a non-standard path still ends up click-through.
-        onPassthrough?(true)
+        lastMotionAt = Date()
+        let session = generation
+        wheelTask?.cancel()
+        wheelTask = Task { @MainActor [weak self] in
+            var pulse = 0
+            while !Task.isCancelled {
+                guard let self, generation == session, isRunning, isAutoScrolling else { return }
+                postScrollStep(Self.autoScrollStep(pulse: pulse))
+                pulse = min(10, pulse + 1)
+                try? await Task.sleep(for: Self.wheelInterval)
+            }
+        }
         onUpdate?(lastFrame, pageGrew, true)
         DebugLog.log("scroll: auto scroll engaged target=\(targetPID.map(String.init) ?? "nil")")
     }
 
     func stopAutoScroll() {
+        autoStartPending = false
+        wheelTask?.cancel()
+        wheelTask = nil
         guard isAutoScrolling else { return }
         isAutoScrolling = false
         // Transparency belongs to the session, not to Auto Scroll: handing it
@@ -1015,73 +824,66 @@ final class ScrollCaptureController {
     func finish(reason: StopReason = .user) {
         guard isRunning else { return }
         stopReason = reason
+        stopSamplingTriggers()
+        wheelTask?.cancel()
+        wheelTask = nil
         isRunning = false
         isAutoScrolling = false
         onPassthrough?(false)
-        task?.cancel()
+        let samplingTask = task
+        samplingTask?.cancel()
         task = nil
-        let count = sampledFrameCount
-        DebugLog.log(
-            "scroll: finish reason=\(reason) frames=\(count) "
-                + "appended=\(appendedFrameCount) height=\(stitchedHeight) "
-                + "resumable=\(canResume)"
-        )
-
-        guard count > 0 else {
-            onCancel?("没有抓到任何画面，请再试一次。")
-            return
-        }
-        // A page that never moved would otherwise produce a one-screen
-        // "long" image and look like nothing happened.
-        guard pageGrew else {
-            onCancel?("没有检测到滚动：这个窗口可能不可滚动，或滚动方向不对。")
-            return
-        }
         isComposing = true
+        let session = generation
         Task { @MainActor [weak self] in
             guard let self else { return }
+            await samplingTask?.value
+            guard self.generation == session else { return }
+            // The finger can finish its last scroll between two ticks. Include
+            // that viewport before composing, including a quick one-screen capture.
+            if reason == .user {
+                await self.captureFrame(session: session)
+            }
+            guard self.generation == session else { return }
+            self.readFrame = nil
             let composed = await self.worker.composedImage()
+            guard self.generation == session else { return }
             self.isComposing = false
             guard let image = composed else {
-                self.onCancel?("拼接结果为空，请再试一次。")
+                self.onCancel?("没有抓到画面，请检查屏幕录制权限后重试。")
                 return
             }
-            // A resume during the compose owns the result now; delivering this
-            // image would freeze the card on a picture the session has already
-            // grown past.
-            guard !self.isRunning else { return }
             self.stitchedImage = image
-            DebugLog.log(
-                "scroll: delivered frames=\(count) "
-                    + "output=\(image.width)×\(image.height) reason=\(reason)"
-            )
-            self.onFinish?(image, self.screen.backingScaleFactor, count)
+            switch reason {
+            case .captureInterrupted: self.hint = "采样中断，已保留捕获的内容。"
+            case .heightLimit: self.hint = "已达到长图尺寸上限，可保存当前结果。"
+            case .frameLimit: self.hint = "已达到拼接帧数上限，可保存当前结果。"
+            case .user, .bottomReached: self.hint = nil
+            }
+            self.onFinish?(image, self.screen.backingScaleFactor, self.sampledFrameCount)
         }
     }
 
-    /// Discard the session. The reason is user-facing when non-nil.
     func cancel(_ reason: String? = nil) {
-        guard isRunning else { return }
-        let count = sampledFrameCount
-        isRunning = false
-        isAutoScrolling = false
-        onPassthrough?(false)
-        task?.cancel()
-        task = nil
-        DebugLog.log("scroll: cancelled after \(count) frame(s) reason=\(reason ?? "-")")
+        guard isRunning || isComposing else { return }
+        abandon()
         onCancel?(reason)
     }
 
-    /// Stop the loop without reporting anything. Used when the user closes the
-    /// overlay (which already reports its own cancel) or draws a fresh box.
+    /// Invalidate both an in-flight screen capture and a pending final compose.
     func abandon() {
-        guard isRunning else { return }
+        stopSamplingTriggers()
+        wheelTask?.cancel()
+        wheelTask = nil
+        generation = UUID()
+        let wasRunning = isRunning
         isRunning = false
+        if wasRunning { onPassthrough?(false) }
         isAutoScrolling = false
-        onPassthrough?(false)
+        isComposing = false
         task?.cancel()
         task = nil
-        DebugLog.log("scroll: abandoned after \(sampledFrameCount) frame(s)")
+        readFrame = nil
     }
 
     // MARK: - Sampling
@@ -1092,9 +894,11 @@ final class ScrollCaptureController {
     /// synthetic frames by the self test — the decision is about *what the
     /// stitcher saw*, and that is exactly what this function consumes.
     func record(_ step: ScrollStitchWorker.Step) {
+        wheelPixelsSinceSample = 0
         sampledFrameCount = step.frameCount
         stitchedHeight = step.height
         pageGrew = step.grew
+        reachedHeightLimit = step.reachedHeightLimit
         lastFrame = step.frame
         // Fed by what the stitcher actually decided, not by the clock alone: a
         // `rejected` sample (size mismatch, capture hiccup) is not evidence
@@ -1102,15 +906,30 @@ final class ScrollCaptureController {
         // extending it.
         switch step.outcome {
         case .appended:
+            rejectedFrames = 0
+            hint = nil
             appendedFrameCount += 1
+            frameBudget.recordGrowth(at: .now, interval: interval)
             stationaryStreak = 0
-            lastGrowthAt = Date()
+            lastMotionAt = Date()
         case .first:
             stationaryStreak = 0
-            lastGrowthAt = Date()
+            lastMotionAt = Date()
+            if isRunning {
+                if hint == Self.preparingHint { hint = nil }
+                onPassthrough?(true)
+                if autoStartPending {
+                    autoStartPending = false
+                    startAutoScroll()
+                }
+            }
         case .stationary:
+            rejectedFrames = 0
             stationaryStreak += 1
         case .retraced:
+            rejectedFrames = 0
+            lastMotionAt = Date()
+            hint = nil
             // The frame is content we already have — the page is moving back up
             // (or down through captured rows). Not growth, but not stillness
             // either: a session that counted it would end three seconds after
@@ -1118,25 +937,77 @@ final class ScrollCaptureController {
             stationaryStreak = 0
         case .rejected:
             stationaryStreak = 0
+            lastMotionAt = Date()
+            rejectedFrames += 1
+            if rejectedFrames >= 2 {
+                stopAutoScroll()
+                hint = "请向上回滚少许，再慢慢向下滚动。"
+            }
+        }
+        if awaitingResumedViewport, isRunning {
+            awaitingResumedViewport = false
+            onPassthrough?(true)
+            if step.outcome == .rejected {
+                autoStartPending = false
+                hint = "请向上回滚少许，再慢慢向下滚动。"
+            } else {
+                hint = nil
+                if autoStartPending {
+                    autoStartPending = false
+                    startAutoScroll()
+                }
+            }
         }
     }
 
-    private func captureFrame() async {
-        guard isRunning else { return }
+    private func makeFrameReader() async throws -> FrameReader {
+        let exclusions = Set(auxiliaryWindowIDs)
+        if let prepareReader {
+            return try await prepareReader(region, screen, includeCursor, exclusions)
+        }
+        let signal = frameSignal
+        let request = try await ScreenCapture.prepareArea(
+            region, on: screen, includeCursor: includeCursor, excludingOwnWindows: true,
+            excludingWindowIDs: exclusions, includingOwnWindowNumbers: OwnWindowCapture.capturableWindowNumbers,
+            includeOffscreenWindowsInFilter: true
+        )
+        try Task.checkCancellation()
+        guard isRunning else { return { try await request.capture().image } }
+        let stream = try? await ScrollFrameStream.start(request) { signal?.yield(()) }
+        return { [weak self] in
+            // Return/Copy can arrive between two compositor deliveries. The
+            // final read takes a fresh snapshot of the same filtered crop.
+            if self?.isRunning == true, let image = await stream?.image() { return image }
+            return try await request.capture().image
+        }
+    }
+
+    private func captureFrame(session: UUID) async {
+        guard generation == session else { return }
         do {
             let captureStart = Date()
-            let shot = try await ScreenCapture.captureArea(
-                region,
-                on: screen,
-                includeCursor: includeCursor,
-                excludingOwnWindows: true,
-                excludingWindowIDs: Set(auxiliaryWindowIDs)
-            )
-            guard isRunning else { return }
+            if readFrame == nil {
+                let reader = try await makeFrameReader()
+                guard generation == session else { return }
+                readFrame = reader
+            }
+            guard let readFrame else { return }
+            var image = try await readFrame()
+            guard generation == session else { return }
+            if isRunning, sampledFrameCount == 0, ScrollStitcher.isUniformPreview(image) {
+                // Let a loading window or its first post-activation paint settle
+                // before that image becomes the reference for the whole capture.
+                try? await Task.sleep(for: .milliseconds(60))
+                if isRunning, generation == session, !Task.isCancelled,
+                   let settled = try? await readFrame(), settled.width == image.width, settled.height == image.height {
+                    image = settled
+                }
+                guard generation == session else { return }
+            }
             let capturedAt = Date()
             consecutiveFailures = 0
-            let step = await worker.process(shot.image)
-            guard isRunning else { return }
+            let step = await worker.process(image)
+            guard generation == session else { return }
             let mainEnd = Date()
             ScrollPerf.log(String(
                 format: "frame=%d capture=%.2f stitch=%.2f band=%.2f main=%.2f rows=%d",
@@ -1147,25 +1018,25 @@ final class ScrollCaptureController {
                 mainEnd.timeIntervalSince(capturedAt) * 1000,
                 step.height
             ))
-            // Measure the screen-pinned bands once, from the first two frames,
-            // and shrink the region to the scrolling body. Doing it before the
-            // stitch accumulates anything keeps the output free of repeated
-            // title/tab/status bars.
             record(step)
-            onFrame?(shot.image, step.outcome, step.lastOverlap)
-            onUpdate?(step.frame, step.grew, isAutoScrolling)
+            onFrame?(image, step.outcome, step.lastOverlap)
+            if isRunning { onUpdate?(step.frame, step.grew, isAutoScrolling) }
         } catch {
+            guard generation == session, isRunning, !Task.isCancelled else { return }
+            readFrame = nil
             consecutiveFailures += 1
+            lastMotionAt = Date()
             // A failed capture is a missing observation, not a still page.
             stationaryStreak = 0
             DebugLog.log(
                 "scroll: capture failed (\(consecutiveFailures)): \(error.localizedDescription)"
             )
-            // Transient failures happen while the page is animating; only give
-            // up when nothing has worked yet.
-            if sampledFrameCount == 0, consecutiveFailures >= 3 {
-                let message = error.localizedDescription
-                cancel("连续 3 次抓取失败：\(message)")
+            if consecutiveFailures >= 3 {
+                if sampledFrameCount > 0 {
+                    finish(reason: .captureInterrupted)
+                } else {
+                    cancel("无法捕获选区：\(error.localizedDescription)")
+                }
             }
         }
     }
