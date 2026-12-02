@@ -57,7 +57,7 @@ struct MosaicSource {
             image: image,
             blockSizePixels: max(2, (blockPoints * max(imageScale.width, 1)).rounded()),
             pixelRect: { normalized in
-                guard selection.width >= 1, selection.height >= 1,
+                guard !selection.isEmpty,
                       viewSize.width > 0, viewSize.height > 0 else { return nil }
 
                 // Normalised (top-left inside the selection) → overlay points

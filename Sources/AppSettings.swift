@@ -882,10 +882,10 @@ final class AppSettings {
         didSet { defaults.set(timeOfDelayScreenshots, forKey: Key.timeOfDelayScreenshots) }
     }
     /// Initial selection for the preset-size mode, in points.
-    var presetCaptureWidth: Int {
+    var presetCaptureWidth: Double {
         didSet { defaults.set(presetCaptureWidth, forKey: Key.presetCaptureWidth) }
     }
-    var presetCaptureHeight: Int {
+    var presetCaptureHeight: Double {
         didSet { defaults.set(presetCaptureHeight, forKey: Key.presetCaptureHeight) }
     }
 
@@ -1198,14 +1198,12 @@ final class AppSettings {
         URL(fileURLWithPath: (captureDirectoryPath as NSString).expandingTildeInPath, isDirectory: true)
     }
 
-    /// Preset selection size with the UI's own bounds applied. The settings
-    /// fields accept free text; clamping here keeps a zero or a 9000 pt value
-    /// from producing a degenerate or off-screen selection.
+    /// Preserve fractional points until the target display snaps the preset to its pixels.
     var presetCaptureSize: CGSize {
-        CGSize(
-            width: CGFloat(min(max(presetCaptureWidth, Int(PresetSelection.minimumSide)), 10_000)),
-            height: CGFloat(min(max(presetCaptureHeight, Int(PresetSelection.minimumSide)), 10_000))
-        )
+        func dimension(_ value: Double) -> CGFloat {
+            value.isFinite && value > 0 ? min(value, 10_000) : 1
+        }
+        return CGSize(width: dimension(presetCaptureWidth), height: dimension(presetCaptureHeight))
     }
 
     /// Delay options offered by the settings picker.
@@ -1549,8 +1547,8 @@ final class AppSettings {
         showCrosshair = defaults.bool(forKey: Key.showCrosshair)
         showLoupe = defaults.bool(forKey: Key.showLoupe)
         timeOfDelayScreenshots = defaults.integer(forKey: Key.timeOfDelayScreenshots)
-        presetCaptureWidth = defaults.integer(forKey: Key.presetCaptureWidth)
-        presetCaptureHeight = defaults.integer(forKey: Key.presetCaptureHeight)
+        presetCaptureWidth = defaults.double(forKey: Key.presetCaptureWidth)
+        presetCaptureHeight = defaults.double(forKey: Key.presetCaptureHeight)
         showInDock = defaults.bool(forKey: Key.showInDock)
         menuBarIconVisible = defaults.bool(forKey: Key.menuBarIconVisible)
         menuBarItemOrder = defaults.stringArray(forKey: Key.menuBarItemOrder) ?? []
@@ -1799,8 +1797,8 @@ final class AppSettings {
         showCrosshair = defaults.bool(forKey: Key.showCrosshair)
         showLoupe = defaults.bool(forKey: Key.showLoupe)
         timeOfDelayScreenshots = defaults.integer(forKey: Key.timeOfDelayScreenshots)
-        presetCaptureWidth = defaults.integer(forKey: Key.presetCaptureWidth)
-        presetCaptureHeight = defaults.integer(forKey: Key.presetCaptureHeight)
+        presetCaptureWidth = defaults.double(forKey: Key.presetCaptureWidth)
+        presetCaptureHeight = defaults.double(forKey: Key.presetCaptureHeight)
         showInDock = defaults.bool(forKey: Key.showInDock)
         menuBarIconVisible = defaults.bool(forKey: Key.menuBarIconVisible)
         menuBarItemOrder = defaults.stringArray(forKey: Key.menuBarItemOrder) ?? []

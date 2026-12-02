@@ -733,7 +733,8 @@ final class ScrollCaptureController {
     /// captured at a different origin/width, so keeping them would produce a
     /// seam; the stitch starts over while the session keeps running.
     func updateRegion(_ rect: CGRect) {
-        guard isRunning, rect != region, rect.width >= 1, rect.height >= 1 else { return }
+        let pixel = SelectionBorderView.minimumSide(forScale: screen.backingScaleFactor)
+        guard isRunning, rect != region, rect.width >= pixel, rect.height >= pixel else { return }
         let continueAuto = isAutoScrolling || autoStartPending
         if stitchedHeight > 0 { onPassthrough?(false) }
         region = rect

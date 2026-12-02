@@ -1039,7 +1039,7 @@ final class CaptureCoordinator {
             report(CaptureError.noDisplay)
             return
         }
-        let rect = PresetSelection.rect(for: settings.presetCaptureSize, on: screen.frame)
+        let rect = PresetSelection.rect(for: settings.presetCaptureSize, on: screen.frame, scale: screen.backingScaleFactor)
         DebugLog.log(
             "capture: preset \(Int(rect.width))×\(Int(rect.height)) at \(NSStringFromRect(rect))"
         )
@@ -2073,11 +2073,8 @@ final class CaptureCoordinator {
     // MARK: - Geometry helpers
 
     static func screen(containing rect: CGRect) -> NSScreen? {
-        NSScreen.screens.first { screen in
-            let intersection = screen.frame.intersection(rect)
-            return intersection.width >= SelectionBorderView.minimumSide
-                && intersection.height >= SelectionBorderView.minimumSide
-        } ?? NSScreen.screens.first { $0.frame.intersects(rect) }
+        NSScreen.screens.first { $0.frame.contains(CGPoint(x: rect.midX, y: rect.midY)) }
+            ?? NSScreen.screens.first { !$0.frame.intersection(rect).isEmpty }
             ?? NSScreen.main
     }
 

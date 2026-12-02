@@ -93,6 +93,8 @@ enum OverlaySelfTest {
             return result()
         }
         if focused == "capture-offscreen" {
+            runSmallSelectionTests()
+            runPresetSizeTests()
             runWindowCropOffscreenTests()
             await runScrollFrameOutputTests()
             runCaptureToolbarLayoutTests(into: outputDirectory)
@@ -858,12 +860,12 @@ enum OverlaySelfTest {
             CGRect(x: 250, y: 130, width: 300, height: 300)
         )
 
-        // 5. Shrink below the minimum: clamp at 40×40, never flip.
+        // 5. Place the moving corner one point from the fixed corner.
         drag(from: CGPoint(x: 550, y: 430), to: CGPoint(x: 251, y: 131))
         expect(
-            "top-right shrink clamps",
+            "top-right shrink reaches one point",
             overlay.selectionRectForTesting,
-            CGRect(x: 250, y: 130, width: 40, height: 40)
+            CGRect(x: 250, y: 130, width: 1, height: 1)
         )
 
         // 6. New box past the screen edge is clamped inside.
@@ -1068,6 +1070,109 @@ enum OverlaySelfTest {
     }
 
     // MARK: - Editable window crops
+
+    private static func runSmallSelectionTests() {
+        let canvas = CGRect(x: 0, y: 0, width: 160, height: 100)
+        let candidate = WindowCandidate(windowNumber: 901, bounds: canvas, layer: 0, ownerPID: 1,
+                                        ownerName: "Fixture", isOwnedBySelf: false)
+
+        func surface(scale: CGFloat) -> CaptureOverlayView {
+            let overlay = CaptureOverlayView(frame: canvas, mode: .region, showCrosshair: false,
+                                            rendersOffscreen: true, baseImageScale: CGSize(width: scale, height: scale))
+            overlay.setWindowPickCandidatesForTesting([candidate])
+            return overlay
+        }
+        func colour(_ x: Int, _ y: Int) -> (UInt8, UInt8, UInt8) {
+            (UInt8(truncatingIfNeeded: x), UInt8(truncatingIfNeeded: y), UInt8(truncatingIfNeeded: x + y))
+        }
+
+        let picker = surface(scale: 1)
+        click(picker, at: CGPoint(x: 60, y: 40))
+        check("tiny-region: clicking without dragging still selects the window",
+              picker.selectionRectForTesting == canvas)
+
+        for scale: CGFloat in [1, 2] {
+            let side = 1 / scale
+            let start = CGPoint(x: 20, y: 20)
+            let top = CGPoint(x: canvas.maxX, y: canvas.maxY)
+            let fixtures: [(String, CGPoint, CGPoint, CGRect)] = [
+                ("one physical pixel", start, CGPoint(x: start.x + side, y: start.y + side),
+                 CGRect(origin: start, size: CGSize(width: side, height: side))),
+                ("single column at the right edge", top, CGPoint(x: top.x, y: top.y - 17),
+                 CGRect(x: top.x - side, y: top.y - 17, width: side, height: 17)),
+                ("single row at the top edge", top, CGPoint(x: top.x - 11, y: top.y),
+                 CGRect(x: top.x - 11, y: top.y - side, width: 11, height: side))
+            ]
+            guard let source = makePixelImage(width: Int(canvas.width * scale), height: Int(canvas.height * scale),
+                                              pixel: colour) else {
+                check("tiny-region: synthetic source created", false)
+                return
+            }
+            for (name, from, to, expected) in fixtures {
+                let overlay = surface(scale: scale)
+                var delivered: CGRect?
+                overlay.onConfirm = { rect, _, action in if action == .copyClosing { delivered = rect } }
+                drag(overlay, from: from, to: to)
+                overlay.keyDown(with: keyEvent(keyCode: 36, modifiers: []))
+                let label = "tiny-region: " + name + " at " + String(Int(scale)) + "×"
+                check(label + " goes from mouse drag to Return", delivered == expected)
+                guard let delivered,
+                      let image = CaptureOverlayController.crop(CapturedScreenshot(image: source, scale: scale),
+                                                                localRect: delivered, screenSize: canvas.size) else {
+                    check(label + " crops successfully", false)
+                    continue
+                }
+                let x = Int(expected.minX * scale)
+                let y = Int((canvas.height - expected.maxY) * scale)
+                let width = Int(expected.width * scale)
+                let height = Int(expected.height * scale)
+                check(label + " exports exact dimensions and both end pixels",
+                      image.width == width && image.height == height
+                        && pixelMatches(image, x: 0, y: 0, expected: colour(x, y), tolerance: 0).0
+                        && pixelMatches(image, x: width - 1, y: height - 1,
+                                        expected: colour(x + width - 1, y + height - 1), tolerance: 0).0)
+            }
+        }
+
+        let border = SelectionBorderView(frame: canvas)
+        border.pixelScale = 2
+        let narrow = CGRect(x: 40, y: 25, width: 0.5, height: 3.5)
+        border.setSelection(narrow)
+        border.performDrag(from: CGPoint(x: narrow.midX, y: narrow.midY),
+                           to: CGPoint(x: narrow.midX + 9, y: narrow.midY + 12), in: canvas)
+        let moved = narrow.offsetBy(dx: 9, dy: 12)
+        check("tiny-region: dragging the centre of a narrow box moves it intact", border.selectionRect == moved)
+        border.performDrag(from: CGPoint(x: moved.maxX, y: moved.maxY),
+                           to: CGPoint(x: moved.maxX + 3, y: moved.maxY + 5), in: canvas)
+        check("tiny-region: the nearest corner resizes a box with overlapping handle targets",
+              border.selectionRect == CGRect(origin: moved.origin, size: CGSize(width: 3.5, height: 8.5)))
+
+        let scroll = surface(scale: 2)
+        var scrollRegion: CGRect?
+        scroll.onStartScroll = { scrollRegion = $0 }
+        drag(scroll, from: CGPoint(x: narrow.minX, y: narrow.minY), to: CGPoint(x: narrow.maxX, y: narrow.maxY))
+        scroll.keyDown(with: keyEvent(keyCode: 1, modifiers: [], characters: "s"))
+        check("tiny-region: the S shortcut starts a long capture with the exact selection", scrollRegion == narrow)
+
+        let preset = PresetSelection.rect(for: CGSize(width: 0.5, height: 3.5), on: canvas, scale: 2)
+        check("tiny-region: a Retina preset keeps its one-by-seven-pixel size",
+              preset.size == CGSize(width: 0.5, height: 3.5) && canvas.contains(preset))
+
+        let editor = CaptureOverlayView(frame: CGRect(origin: .zero, size: canvasSize), mode: .region,
+                                       showCrosshair: false, rendersOffscreen: true,
+                                       baseImageScale: CGSize(width: 2, height: 2))
+        let initial = CGRect(x: 400, y: 300, width: 120, height: 80)
+        editor.applySelectionForTesting(initial)
+        let indicator = editor.indicatorFrameForTesting
+        click(editor, at: CGPoint(x: indicator.midX, y: indicator.midY))
+        editor.setSizeEditValuesForTesting(width: "0.5", height: "7")
+        editor.keyDown(with: keyEvent(keyCode: 36, modifiers: []))
+        let exact = editor.selectionRectForTesting
+        check("tiny-region: the precision fields accept one physical pixel on Retina",
+              exact.width == 0.5 && exact.height == 7
+                && abs(exact.midX - initial.midX) <= 0.25 && abs(exact.midY - initial.midY) <= 0.25,
+              format(exact))
+    }
 
     private static func runWindowCropOffscreenTests() {
         let canvas = CGRect(x: 0, y: 0, width: 1200, height: 900)
@@ -3089,7 +3194,7 @@ enum OverlaySelfTest {
         )
         check(
             "ocr wiring: auto-confirm keeps the selection",
-            overlay.selectionRectForTesting.width >= SelectionBorderView.minimumSide,
+            overlay.selectionRectForTesting.size == CGSize(width: 500, height: 400),
             "selection=\(format(overlay.selectionRectForTesting))"
         )
 
@@ -7473,7 +7578,7 @@ enum OverlaySelfTest {
             "selection=\(format(emptyOverlay.selectionRectForTesting))"
         )
 
-        // 4. 3.9 pt is still a tap and clears the border's minimum-size box.
+        // 4. A dragged event over a window can select a narrow strip of that window.
         let wobbleOverlay = makeOverlay()
         wobbleOverlay.setWindowPickCandidatesForTesting([everywhere])
         var wobblePicks: [CGWindowID] = []
@@ -7484,13 +7589,13 @@ enum OverlaySelfTest {
             wobbleOverlay.mouseUp(with: event(.leftMouseUp, at: CGPoint(x: 303.9, y: 300)))
         }
         check(
-            "single-tap: a 3.9 pt wobble selects without exporting",
+            "single-tap: a short horizontal drag selects without exporting",
             wobblePicks.isEmpty,
             "ids=\(wobblePicks.map(String.init).joined(separator: ","))"
         )
         check(
-            "single-tap: the wobble leaves no 40×40 box behind",
-            wobbleOverlay.selectionRectForTesting == canvas,
+            "single-tap: a short horizontal drag keeps the requested length",
+            sameRect(wobbleOverlay.selectionRectForTesting, CGRect(x: 300, y: 300, width: 3.9, height: 1)),
             "selection=\(format(wobbleOverlay.selectionRectForTesting))"
         )
 
@@ -7507,9 +7612,8 @@ enum OverlaySelfTest {
             "picks=\(beyondPicks)"
         )
         check(
-            "single-tap: 4.1 pt creates the border's 40 pt minimum box",
-            beyondOverlay.selectionRectForTesting.width == 40
-                && beyondOverlay.selectionRectForTesting.height == 40,
+            "single-tap: a 4.1 pt drag creates a one-pixel-high strip",
+            sameRect(beyondOverlay.selectionRectForTesting, CGRect(x: 300, y: 300, width: 4.1, height: 1)),
             "selection=\(format(beyondOverlay.selectionRectForTesting))"
         )
 
@@ -7564,9 +7668,8 @@ enum OverlaySelfTest {
         existingOverlay.mouseDragged(with: event(.leftMouseDragged, at: CGPoint(x: 106, y: 100)))
         existingOverlay.mouseUp(with: event(.leftMouseUp, at: CGPoint(x: 106, y: 100)))
         check(
-            "single-tap: a drag outside an existing selection starts a new minimum box",
-            existingOverlay.selectionRectForTesting.width == 40
-                && existingOverlay.selectionRectForTesting.height == 40,
+            "single-tap: dragging outside a selection replaces it with the requested strip",
+            sameRect(existingOverlay.selectionRectForTesting, CGRect(x: 100, y: 100, width: 6, height: 1)),
             "selection=\(format(existingOverlay.selectionRectForTesting))"
         )
         check(
@@ -14005,15 +14108,15 @@ enum OverlaySelfTest {
 
         let tiny = PresetSelection.rect(for: CGSize(width: 10, height: 10), on: main)
         check(
-            "preset: a tiny preset is raised to the 40 pt minimum",
-            tiny == CGRect(x: 700, y: 430, width: 40, height: 40),
+            "preset: a 10-point preset keeps its dimensions",
+            tiny == CGRect(x: 715, y: 445, width: 10, height: 10),
             "rect=\(format(tiny))"
         )
 
         let zero = PresetSelection.rect(for: CGSize(width: 0, height: 0), on: main)
         check(
-            "preset: zero size becomes a valid 40×40 selection",
-            zero.width == 40 && zero.height == 40 && main.contains(zero),
+            "preset: zero size becomes a single pixel at 1×",
+            zero.width == 1 && zero.height == 1 && main.contains(zero),
             "rect=\(format(zero))"
         )
 
@@ -14886,7 +14989,7 @@ enum OverlaySelfTest {
         settings.presetCaptureHeight = 20_000
         check(
             "wiring: preset size helper clamps edited values",
-            settings.presetCaptureSize.width == PresetSelection.minimumSide
+            settings.presetCaptureSize.width == 1
                 && settings.presetCaptureSize.height == 10_000,
             "size=\(settings.presetCaptureSize)"
         )
@@ -16109,18 +16212,18 @@ enum OverlaySelfTest {
                           normal])?.windowNumber == 302
         )
 
-        // 6. A 20 pt floating window is below the 40 pt minimum.
+        // 6. A small candidate must still contain the pointer.
         let tooltip = candidate(501, CGRect(x: 450, y: 350, width: 20, height: 20), name: "Tooltip")
         check(
-            "instant picker: windows smaller than 40 pt are skipped",
+            "instant picker: a small window away from the pointer is skipped",
             pick(middle, [tooltip, normal])?.windowNumber == 302,
             "result=\(pick(middle, [tooltip, normal])?.windowNumber ?? -1)"
         )
         check(
-            "instant picker: a 40 pt window is large enough",
+            "instant picker: a 20 pt window under the pointer is selectable",
             pick(
                 middle,
-                [candidate(502, CGRect(x: 480, y: 380, width: 40, height: 40))]
+                [candidate(502, CGRect(x: 490, y: 390, width: 20, height: 20))]
             )?.windowNumber == 502
         )
 
@@ -19677,13 +19780,13 @@ enum OverlaySelfTest {
             bounds
         )
         expect(
-            "size-chip geometry: 10×10 clamps to the 40 pt minimum",
+            "size-chip geometry: 10×10 preserves size and centre",
             SelectionBorderView.centeredResize(
                 initial,
                 to: CGSize(width: 10, height: 10),
                 within: bounds
             ),
-            CGRect(x: 700, y: 440, width: 40, height: 40)
+            CGRect(x: 715, y: 455, width: 10, height: 10)
         )
         expect(
             "size-chip geometry: a box grown against an edge shifts inside",
@@ -19830,10 +19933,10 @@ enum OverlaySelfTest {
         overlay.setSizeEditValuesForTesting(width: "10", height: "10")
         overlay.keyDown(with: keyEvent(keyCode: 36, modifiers: []))
         check(
-            "size-chip: undersized input clamps to 40×40",
+            "size-chip: 10×10 input takes effect exactly",
             sameRect(
                 overlay.selectionRectForTesting,
-                CGRect(x: 700, y: 440, width: 40, height: 40)
+                CGRect(x: 715, y: 455, width: 10, height: 10)
             ),
             format(overlay.selectionRectForTesting)
         )

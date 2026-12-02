@@ -718,7 +718,7 @@ final class CaptureOverlayController {
         guard !didFinish, deliveringRegionOn == nil else { return }
         let global = Self.globalRect(localRect, on: screen)
 
-        if let snapshot, let cropped = Self.crop(snapshot, localRect: localRect, on: screen) {
+        if let snapshot, let cropped = Self.crop(snapshot, localRect: localRect, screenSize: screen.frame.size) {
             onCopyKeeping?(global, annotations, CapturedScreenshot(
                 image: cropped,
                 scale: snapshot.scale
@@ -746,32 +746,11 @@ final class CaptureOverlayController {
     /// Crop the selection out of a full-screen snapshot. The snapshot is
     /// screen-sized in pixels; the selection is bottom-left points local to
     /// that screen.
-    static func crop(
-        _ snapshot: CapturedScreenshot,
-        localRect: CGRect,
-        on screen: NSScreen
-    ) -> CGImage? {
-        guard screen.frame.width > 0, screen.frame.height > 0 else { return nil }
-        let scaleX = CGFloat(snapshot.image.width) / screen.frame.width
-        let scaleY = CGFloat(snapshot.image.height) / screen.frame.height
-
-        let left = (localRect.minX * scaleX).rounded()
-        let top = ((screen.frame.height - localRect.maxY) * scaleY).rounded()
-        let pixelRect = CGRect(
-            x: left, y: top,
-            width: (localRect.maxX * scaleX).rounded() - left,
-            height: ((screen.frame.height - localRect.minY) * scaleY).rounded() - top
-        )
-
-        let bounds = CGRect(
-            x: 0,
-            y: 0,
-            width: CGFloat(snapshot.image.width),
-            height: CGFloat(snapshot.image.height)
-        )
-        let clipped = pixelRect.intersection(bounds)
-        guard !clipped.isNull, clipped.width >= 1, clipped.height >= 1 else { return nil }
-        return snapshot.image.cropping(to: clipped)
+    static func crop(_ snapshot: CapturedScreenshot, localRect: CGRect, screenSize: CGSize) -> CGImage? {
+        let frame = CGRect(origin: .zero, size: screenSize)
+        let pixels = CGSize(width: snapshot.image.width, height: snapshot.image.height)
+        guard let region = ScreenCapture.pixelRect(for: localRect, in: frame, pixelSize: pixels) else { return nil }
+        return snapshot.image.cropping(to: region)
     }
 
     // MARK: - Finish
@@ -921,7 +900,7 @@ final class CaptureOverlayController {
     var panelWindowNumbersForTesting: [Int] { entries.map(\.panel.windowNumber) }
 
     private static func selectedShot(_ snapshot: CapturedScreenshot?, _ rect: CGRect, _ screen: NSScreen) -> CapturedScreenshot? {
-        guard let snapshot, let image = crop(snapshot, localRect: rect, on: screen) else { return nil }
+        guard let snapshot, let image = crop(snapshot, localRect: rect, screenSize: screen.frame.size) else { return nil }
         return CapturedScreenshot(image: image, scale: snapshot.scale)
     }
 
@@ -989,11 +968,7 @@ final class CaptureOverlayController {
             height: globalRect.height
         )
         let clipped = local.intersection(CGRect(origin: .zero, size: screen.frame.size))
-        guard clipped.width >= SelectionBorderView.minimumSide,
-              clipped.height >= SelectionBorderView.minimumSide else {
-            return nil
-        }
-        return clipped
+        return clipped.isEmpty ? nil : clipped
     }
 
     static func globalRect(_ localRect: CGRect, on screen: NSScreen) -> CGRect {

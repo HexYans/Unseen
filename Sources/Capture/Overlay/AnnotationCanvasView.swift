@@ -82,7 +82,7 @@ final class AnnotationCanvasView: NSView {
     // MARK: - Drawing
 
     override func draw(_ dirtyRect: NSRect) {
-        guard selectionRect.width >= 1, selectionRect.height >= 1 else { return }
+        guard !selectionRect.isEmpty else { return }
         guard !annotations.isEmpty || draft != nil, let context = NSGraphicsContext.current?.cgContext else { return }
 
         // NSView is bottom-left origin. Move to the selection's top-left and

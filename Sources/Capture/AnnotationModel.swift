@@ -534,7 +534,7 @@ enum AnnotationRenderer {
         in context: CGContext
     ) {
         let destination = rect(from: points[0], to: points[points.count - 1])
-        guard destination.width >= 1, destination.height >= 1 else { return }
+        guard !destination.isEmpty else { return }
 
         if let source,
            let pixelRect = source.pixelRect(annotation.boundingRectNormalized),

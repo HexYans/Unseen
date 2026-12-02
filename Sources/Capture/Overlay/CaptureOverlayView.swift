@@ -280,6 +280,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     private var suppressMouseUp = false
     /// Mouse-down origin for the click-vs-drag decision.
     private var pressOrigin: CGPoint?
+    private var draggedSelection = false
     /// The selection as it was at mouse-down, so mouse-up can tell a real
     /// gesture (which may freeze the crosshair) from a bare click.
     private var pressSelectionRect: CGRect = .zero
@@ -326,11 +327,8 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     /// View-space point the picker was opened at. The chosen emoji lands here.
     private var pendingStickerAnchor: CGPoint?
 
-    /// Anything shorter than this between mouse-down and mouse-up is a click,
-    /// not a drag. 4 pt sits below AppKit's own drag slop (3–5 pt depending on
-    /// the pointing device) and far below `SelectionBorderView.minimumSide`
-    /// (40 pt), so a click never leaves a stray box and a deliberate 50 pt drag
-    /// is unambiguously a region drag.
+    /// Allow slight pointer movement while clicking a window. An explicit
+    /// rectangle drag is handled separately down to one physical pixel.
     static let singleTapSlop: CGFloat = 4
 
     // MARK: - Init
@@ -367,6 +365,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         self.recordingMode = recordingMode
         self.toolbar = CaptureToolbarView(offscreen: rendersOffscreen)
         super.init(frame: frame)
+        selectionBorder.pixelScale = max(1, baseImageScale.width)
 
         // Recording is its own toolbar: 开始录制 / 取消 / handle, no annotation
         // tools and no copy-save-OCR-pin. Set before the first layout so the
@@ -502,7 +501,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
             self?.annotationsChanged()
         }
 
-        if let prefilledSelection, prefilledSelection.width >= 1, prefilledSelection.height >= 1 {
+        if let prefilledSelection, !prefilledSelection.isEmpty {
             selectionBorder.setSelection(prefilledSelection)
         }
 
@@ -706,7 +705,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         // handle drag moves the annotations with the selection.
         annotationCanvas.selectionRect = rect
 
-        let hasChrome = rect.width >= 2 && rect.height >= 2
+        let hasChrome = !rect.isEmpty
         indicator.isHidden = !hasChrome
         crosshair.isHidden = !crosshairWanted
 
@@ -758,7 +757,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     /// the window it is tracking as its source rectangle.
     var committedRect: CGRect? {
         let selection = selectionBorder.selectionRect
-        if selectionBorder.hasSelection, selection.width >= 1, selection.height >= 1 {
+        if selectionBorder.hasSelection {
             return selection
         }
         if let armedWindowPick, !selectionBorder.hasSelection {
@@ -872,8 +871,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         let rect = selectionBorder.selectionRect
         guard showCrosshair,
               !windowConfirmationOnly,
-              rect.width >= 2,
-              rect.height >= 2
+              !rect.isEmpty
         else {
             unfreezeCrosshair()
             return
@@ -936,7 +934,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     /// repeatedly). The border, handles, chip and viewfinder all follow, so what
     /// the user sees is exactly what is being captured.
     func applyTrimmedScrollRegion(_ rect: CGRect) {
-        guard isScrollActive, rect.width >= 1, rect.height >= 1 else { return }
+        guard isScrollActive, !rect.isEmpty else { return }
         selectionBorder.setSelection(rect)
         lastNotifiedScrollRect = rect
         // Keep the frozen cross on the same corner of the *new* box.
@@ -1052,7 +1050,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     func updateScrollProgress(_ preview: ScrollPreviewFrame?) {
         guard isScrollActive, scrollMode else { return }
         let region = selectionBorder.selectionRect
-        guard let preview, preview.documentSize.width > 0, region.height >= 1 else {
+        guard let preview, preview.documentSize.width > 0, region.height > 0 else {
             scrollProgressRatio = 0
             return
         }
@@ -1176,7 +1174,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         scrollWheelButton.isHidden = externalScrollControls || !isScrollActive || rect.isEmpty
             || (scrollPhase == .finished && !scrollPod.isResumable)
         guard isScrollActive, scrollPreviewEnabled,
-              rect.width >= 2, rect.height >= 2 else {
+              !rect.isEmpty else {
             scrollPod.isHidden = true
             return
         }
@@ -1258,7 +1256,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
 
     private func freezeCrosshair(for rect: CGRect, releasedAt point: CGPoint) {
         guard showCrosshair, !windowConfirmationOnly,
-              rect.width >= 2, rect.height >= 2 else {
+              !rect.isEmpty else {
             unfreezeCrosshair()
             return
         }
@@ -1273,7 +1271,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     /// Put the frozen cross on the corner `frozenCorner` names, for the
     /// selection as it is *now*.
     private func applyFrozenCrosshair(for rect: CGRect) {
-        guard let frozenCorner, rect.width >= 1, rect.height >= 1 else { return }
+        guard let frozenCorner, !rect.isEmpty else { return }
         let corner = CGPoint(
             x: frozenCorner.onMaxX ? rect.maxX : rect.minX,
             y: frozenCorner.onMinY ? rect.minY : rect.maxY
@@ -1466,9 +1464,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         // paint, not confirm a capture the user did not ask for.
         if event.clickCount >= 2, currentTool == .move {
             let rect = selectionBorder.selectionRect
-            if rect.width >= SelectionBorderView.minimumSide,
-               rect.height >= SelectionBorderView.minimumSide,
-               rect.contains(point) {
+            if rect.contains(point) {
                 if isScrollActive {
                     _ = handleScrollKey(36)
                 } else {
@@ -1517,7 +1513,8 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
 
         // Remembered only for the box-creating path; handle/move/paint
         // branches above return before this and must not arm window picking.
-        pressOrigin = allowsWindowPick ? point : nil
+        pressOrigin = point
+        draggedSelection = false
         pressHadSelection = selectionBorder.hasSelection
         pressSelectionRect = selectionBorder.selectionRect
         // A drag is a new gesture: the cross goes back to following the pointer
@@ -1559,15 +1556,12 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
             armedWindowPick = nil
         }
 
-        // iShot's magnet: only a brand-new box snaps (moving/resizing keeps
-        // the border view's exact maths), and each axis is independent.
-        if selectionBorder.isCreatingSelection, !snapTargets.isEmpty {
-            point = SelectionSnapping.snap(point, targets: snapTargets)
-        }
-        if selectionBorder.isCreatingSelection,
-           let lockedAspect,
-           let origin = pressOrigin {
-            point = AspectLock.adjust(anchor: origin, point: point, ratio: lockedAspect)
+        if selectionBorder.isCreatingSelection, let origin = pressOrigin {
+            if max(abs(point.x - origin.x), abs(point.y - origin.y)) >= selectionBorder.pixelSide {
+                draggedSelection = true
+            }
+            if !draggedSelection { return }
+            point = creationEndpoint(from: origin, to: point)
         }
         if !crosshair.isFrozen {
             crosshair.point = point
@@ -1576,6 +1570,19 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
 
         selectionBorder.continueInteraction(to: point)
         layoutSelection()
+    }
+
+    /// Leave short axes where the user put them: a nearby edge must not
+    /// swallow a narrow strip or turn it into a larger crop.
+    private func creationEndpoint(from origin: CGPoint, to point: CGPoint) -> CGPoint {
+        var end = point
+        if !snapTargets.isEmpty {
+            let snapped = SelectionSnapping.snap(point, targets: snapTargets)
+            if abs(point.x - origin.x) > SelectionSnapping.threshold { end.x = snapped.x }
+            if abs(point.y - origin.y) > SelectionSnapping.threshold { end.y = snapped.y }
+        }
+        if let lockedAspect { end = AspectLock.adjust(anchor: origin, point: end, ratio: lockedAspect) }
+        return end
     }
 
     override func mouseUp(with event: NSEvent) {
@@ -1625,17 +1632,10 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         let origin = pressOrigin
         pressOrigin = nil
         pressHadSelection = false
-        // The final edge must land on the same magnet as the drag did.
         var interactionPoint = point
-        if wasCreating, !snapTargets.isEmpty {
-            interactionPoint = SelectionSnapping.snap(point, targets: snapTargets)
-        }
-        if wasCreating, let lockedAspect, let origin = origin {
-            interactionPoint = AspectLock.adjust(
-                anchor: origin,
-                point: interactionPoint,
-                ratio: lockedAspect
-            )
+        let tapped = !draggedSelection && origin.map { Self.isWindowPickTap(from: $0, to: point) } == true
+        if wasCreating, let origin {
+            interactionPoint = tapped ? origin : creationEndpoint(from: origin, to: point)
         }
         selectionBorder.endInteraction(at: interactionPoint)
         layoutSelection()
@@ -1653,21 +1653,9 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
             )
         }
 
-        // A click (rather than a drag) means "capture the window under the
-        // pointer". The decision lives here, at the event router: the border
-        // view is only asked to clear the box its own minimum-size rule may
-        // have grown out of a sub-4 pt wobble, and its drag semantics are
-        // untouched.
-        //
-        // iShot does not veto this when a box already exists, and neither do we
-        // any more: `hadSelection` used to turn the tap into "start a new box",
-        // which is why single-click window capture appeared dead. `wasCreating`
-        // still keeps a click *inside* the box a move gesture.
-        if allowsWindowPick,
-           wasCreating,
-           !hadSelectionAtPress,
-           let origin,
-           Self.isWindowPickTap(from: origin, to: point) {
+        // Preserve window picking on a click while allowing a deliberate
+        // one-pixel region drag over that same window.
+        if allowsWindowPick, wasCreating, !hadSelectionAtPress, tapped {
             if Self.clickTimingEnabled, let press = pressStartedAt {
                 DebugLog.log(String(
                     format: "timing: mouseUp %.1f ms after mouseDown (press duration)",
@@ -1708,7 +1696,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
 
     private var selectionIsValid: Bool {
         guard let rect = committedRect else { return false }
-        return rect.width >= 1 && rect.height >= 1
+        return !rect.isEmpty
     }
 
     private func canPaint(at point: CGPoint) -> Bool {
@@ -1903,7 +1891,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
             return
         }
 
-        guard let rect = committedRect, rect.width >= 1, rect.height >= 1 else {
+        guard let rect = committedRect, !rect.isEmpty else {
             window?.makeFirstResponder(self)
             return
         }
@@ -2010,8 +1998,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         commitTextInput()
         dismissStickerPicker()
         indicator.beginEditing(
-            width: Int(rect.width.rounded()),
-            height: Int(rect.height.rounded())
+            width: rect.width, height: rect.height
         )
         installSizeEditKeyMonitor()
         indicator.focusField(0)
@@ -2040,10 +2027,9 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         if sizeEditActive { commitSizeEdit() }
         guard let rect = committedRect else { return }
         let target = CGSize(
-            width: max(1, rect.width + delta),
-            height: max(1, rect.height + delta)
+            width: rect.width + delta, height: rect.height + delta
         )
-        let resized = SelectionBorderView.centeredResize(rect, to: target, within: bounds)
+        let resized = SelectionBorderView.centeredResize(rect, to: target, within: bounds, pixelSide: selectionBorder.pixelSide)
         // Same rule as the chip editor: an armed window that gets an explicit
         // rectangle becomes an ordinary selection.
         armedWindowPick = nil
@@ -2091,8 +2077,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     /// Commit the typed size and leave the editor.
     ///
     /// Empty or non-numeric axes keep their current value; the whole rectangle
-    /// is then clamped by `SelectionBorderView.centeredResize` (40 pt minimum,
-    /// screen maximum, centre anchored).
+    /// is then fitted to the screen around its original centre.
     private func commitSizeEdit() {
         guard sizeEditActive, let rect = committedRect else {
             finishSizeEditing()
@@ -2101,10 +2086,8 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         let values = indicator.editingValues()
         finishSizeEditing()
 
-        var size = rect.size
-        if let width = values.width { size.width = CGFloat(width) }
-        if let height = values.height { size.height = CGFloat(height) }
-        let resized = SelectionBorderView.centeredResize(rect, to: size, within: bounds)
+        let size = CGSize(width: values.width ?? rect.width, height: values.height ?? rect.height)
+        let resized = SelectionBorderView.centeredResize(rect, to: size, within: bounds, pixelSide: selectionBorder.pixelSide)
 
         // Editing an armed window promotes it to a real selection: the user
         // just asked for an exact rectangle, so the window identity no longer
@@ -2194,7 +2177,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     /// `AnnotationStore.nextCounterValue`, which applies the "highest + 1"
     /// rule including badges that were undone.
     private func placeCounter(at point: CGPoint) {
-        guard let rect = committedRect, rect.width >= 1, rect.height >= 1 else { return }
+        guard let rect = committedRect, !rect.isEmpty else { return }
         let normalized = AnnotationCanvasView.normalized(point, in: rect)
         let value = annotationStore.nextCounterValue
         let style = style(for: .counter)
@@ -2211,7 +2194,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
 
     /// Drop the picked emoji at the anchor the picker was opened at.
     private func placeSticker(_ emoji: String, at point: CGPoint) {
-        guard let rect = committedRect, rect.width >= 1, rect.height >= 1 else { return }
+        guard let rect = committedRect, !rect.isEmpty else { return }
         let normalized = AnnotationCanvasView.normalized(point, in: rect)
         let annotation = Annotation(
             tool: .sticker,
@@ -2688,7 +2671,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
                 lockedAspect = ratio
                 if selectionBorder.hasSelection {
                     selectionBorder.setSelection(
-                        AspectLock.fit(selectionBorder.selectionRect, ratio: ratio, within: bounds)
+                        AspectLock.fit(selectionBorder.selectionRect, ratio: ratio, within: bounds, pixelSide: selectionBorder.pixelSide)
                     )
                 }
             }
@@ -2713,7 +2696,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
            selectionBorder.hasSelection,
            textInputField == nil {
             let pixels: CGFloat = event.modifierFlags.contains(.shift) ? 10 : 1
-            let step = pixels / (window?.backingScaleFactor ?? 1)
+            let step = pixels * selectionBorder.pixelSide
             let dx: CGFloat = event.keyCode == 123 ? -step : (event.keyCode == 124 ? step : 0)
             let dy: CGFloat = event.keyCode == 125 ? -step : (event.keyCode == 126 ? step : 0)
             nudgeSelection(dx: dx, dy: dy)
@@ -2795,7 +2778,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     private func nudgeSelection(dx: CGFloat, dy: CGFloat) {
         guard !isEditingLongImage else { return }
         var rect = selectionBorder.selectionRect
-        guard rect.width >= 1, rect.height >= 1 else { return }
+        guard !rect.isEmpty else { return }
         let maxX = max(bounds.minX, bounds.maxX - rect.width)
         let maxY = max(bounds.minY, bounds.maxY - rect.height)
         rect.origin.x = min(max(rect.origin.x + dx, bounds.minX), maxX)
@@ -2806,7 +2789,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
 
     private func confirmCopy() {
         commitTextInput()
-        guard let rect = committedRect, rect.width >= 1, rect.height >= 1 else { return }
+        guard let rect = committedRect, !rect.isEmpty else { return }
         onConfirm?(rect, annotationsForExport, .copyClosing)
     }
 
@@ -2815,7 +2798,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     /// into the stream's source rect.
     private func confirmRecording() {
         commitTextInput()
-        guard let rect = committedRect, rect.width >= 1, rect.height >= 1 else { return }
+        guard let rect = committedRect, !rect.isEmpty else { return }
         onConfirm?(rect, annotationsForExport, .record)
     }
 
@@ -2830,7 +2813,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         // Clicking a toolbar button is "done" for the size editor; commit
         // before the action reads the rectangle.
         if sizeEditActive { commitSizeEdit() }
-        guard let rect = committedRect, rect.width >= 1, rect.height >= 1 else { return }
+        guard let rect = committedRect, !rect.isEmpty else { return }
 
         if action == .scroll {
             guard toolbar.canStartScroll, let onStartScroll else { return }
@@ -3028,8 +3011,8 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
             return window.layer >= 0 && window.layer != 24 && window.layer != 25
                 && !window.ownerName.isEmpty && !WindowPicker.isSystemOverlay(ownerName: window.ownerName)
                 && (!owned || capturable.contains(window.windowNumber))
-                && window.bounds.width >= SelectionBorderView.minimumSide
-                && window.bounds.height >= SelectionBorderView.minimumSide
+                && window.bounds.width >= selectionBorder.pixelSide
+                && window.bounds.height >= selectionBorder.pixelSide
         }
     }
 
@@ -3751,7 +3734,7 @@ final class CrosshairView: NSView {
         frozenRect: CGRect?,
         gap: CGFloat = 5
     ) -> [(CGPoint, CGPoint)] {
-        guard let rect = frozenRect, rect.width >= 1, rect.height >= 1 else {
+        guard let rect = frozenRect, !rect.isEmpty else {
             return [
                 (CGPoint(x: bounds.minX, y: point.y), CGPoint(x: point.x - gap, y: point.y)),
                 (CGPoint(x: point.x + gap, y: point.y), CGPoint(x: bounds.maxX, y: point.y)),

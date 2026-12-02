@@ -620,6 +620,20 @@ enum ScreenCapture {
                                includingOwnWindowNumbers: includingOwnWindowNumbers, content: content)
     }
 
+    /// Snap an AppKit selection to image pixels, measured from the image's top left.
+    /// The live reader and the frozen snapshot share these edge and clipping rules.
+    nonisolated static func pixelRect(for rect: CGRect, in frame: CGRect, pixelSize: CGSize) -> CGRect? {
+        let clipped = rect.intersection(frame)
+        guard !clipped.isEmpty, !frame.isEmpty, pixelSize.width >= 1, pixelSize.height >= 1 else { return nil }
+        let scaleX = pixelSize.width / frame.width
+        let scaleY = pixelSize.height / frame.height
+        let left = min(((clipped.minX - frame.minX) * scaleX).rounded(), pixelSize.width - 1)
+        let top = min(((frame.maxY - clipped.maxY) * scaleY).rounded(), pixelSize.height - 1)
+        let right = max(left + 1, ((clipped.maxX - frame.minX) * scaleX).rounded())
+        let bottom = max(top + 1, ((frame.maxY - clipped.minY) * scaleY).rounded())
+        return CGRect(x: left, y: top, width: right - left, height: bottom - top)
+    }
+
     private static func prepareArea(
         _ globalRect: CGRect, on screen: NSScreen, includeCursor: Bool,
         excludingOwnWindows: Bool, excludingWindowIDs: Set<CGWindowID>,
@@ -629,36 +643,12 @@ enum ScreenCapture {
             throw CaptureError.noDisplay
         }
 
-        let clipped = globalRect.intersection(screen.frame)
-        guard !clipped.isNull, clipped.width >= 1, clipped.height >= 1 else {
+        let scale = screen.backingScaleFactor
+        let pixelSize = CGSize(width: (screen.frame.width * scale).rounded(),
+                               height: (screen.frame.height * scale).rounded())
+        guard let pixels = pixelRect(for: globalRect, in: screen.frame, pixelSize: pixelSize) else {
             throw CaptureError.noDisplay
         }
-
-        // AppKit global coordinates are bottom-left; ScreenCaptureKit's
-        // `sourceRect` is display-local with a top-left origin.
-        let localTopLeft = CGRect(
-            x: clipped.minX - screen.frame.minX,
-            y: screen.frame.maxY - clipped.maxY,
-            width: clipped.width,
-            height: clipped.height
-        )
-        let scale = screen.backingScaleFactor
-
-        // The user's rectangle, snapped to the display's **device-pixel grid**.
-        //
-        // A free-hand drag lands on fractional points (the pointer is sampled
-        // continuously: 100.5 pt is an ordinary origin on a 2× display), and
-        // ScreenCaptureKit maps `sourceRect` onto `width × height` with a
-        // resampling filter. A rect whose edges sit between pixels therefore
-        // smears every edge across two pixels: measured with a 1 px vertical
-        // line and an 800.5 pt selection, the line came back as two ~45 % grey
-        // columns (113/116) and the bitmap was 1599×1199 instead of 1600×1200.
-        let pixelLeft = (localTopLeft.minX * scale).rounded()
-        let pixelTop = (localTopLeft.minY * scale).rounded()
-        let pixelRight = (localTopLeft.maxX * scale).rounded()
-        let pixelBottom = (localTopLeft.maxY * scale).rounded()
-        let pixelWidth = max(1, Int(pixelRight - pixelLeft))
-        let pixelHeight = max(1, Int(pixelBottom - pixelTop))
 
         // Ask for a whole-*point* rectangle that contains those pixels.
         //
@@ -667,12 +657,10 @@ enum ScreenCapture {
         // back 1:1. The request is grown outward to the next whole point, which
         // adds at most one point per edge, and the crop below cuts that sliver
         // off again without any filtering.
-        let screenPixelsWide = screen.frame.width * scale
-        let screenPixelsHigh = screen.frame.height * scale
-        let requestLeft = max(0, (pixelLeft / scale).rounded(.down) * scale)
-        let requestTop = max(0, (pixelTop / scale).rounded(.down) * scale)
-        let requestRight = min(screenPixelsWide, (pixelRight / scale).rounded(.up) * scale)
-        let requestBottom = min(screenPixelsHigh, (pixelBottom / scale).rounded(.up) * scale)
+        let requestLeft = (pixels.minX / scale).rounded(.down) * scale
+        let requestTop = (pixels.minY / scale).rounded(.down) * scale
+        let requestRight = min(pixelSize.width, (pixels.maxX / scale).rounded(.up) * scale)
+        let requestBottom = min(pixelSize.height, (pixels.maxY / scale).rounded(.up) * scale)
         let requestWidth = max(1, Int(requestRight - requestLeft))
         let requestHeight = max(1, Int(requestBottom - requestTop))
 
@@ -699,12 +687,7 @@ enum ScreenCapture {
             ))
         }
         let filter = SCContentFilter(display: display, excludingWindows: excludedWindows)
-        let cropRect = CGRect(
-            x: pixelLeft - requestLeft,
-            y: pixelTop - requestTop,
-            width: CGFloat(pixelWidth),
-            height: CGFloat(pixelHeight)
-        )
+        let cropRect = pixels.offsetBy(dx: -requestLeft, dy: -requestTop)
         return AreaRequest(filter: filter, configuration: configuration, crop: cropRect, scale: scale)
     }
 

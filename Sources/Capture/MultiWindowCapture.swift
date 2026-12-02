@@ -140,25 +140,16 @@ enum MultiWindowComposer {
 /// (bottom-left origin), clamped so a preset larger than the display still
 /// produces a valid selection instead of a negative origin.
 enum PresetSelection {
-    static let minimumSide: CGFloat = 40
-
-    /// Centred `size` inside `screenFrame`, clamped to the screen and never
-    /// below the 40 pt selection minimum.
-    static func rect(for size: CGSize, on screenFrame: CGRect) -> CGRect {
-        guard screenFrame.width >= 1, screenFrame.height >= 1 else {
-            return CGRect(x: 0, y: 0, width: minimumSide, height: minimumSide)
-        }
-
-        let maxWidth = max(minimumSide, screenFrame.width)
-        let maxHeight = max(minimumSide, screenFrame.height)
-        let width = min(max(size.width.rounded(), minimumSide), maxWidth)
-        let height = min(max(size.height.rounded(), minimumSide), maxHeight)
-
-        let x = screenFrame.minX + ((screenFrame.width - width) / 2).rounded()
-        let y = screenFrame.minY + ((screenFrame.height - height) / 2).rounded()
+    /// Size is entered in points. Only the target display knows the size of a pixel.
+    static func rect(for size: CGSize, on screenFrame: CGRect, scale: CGFloat = 1) -> CGRect {
+        guard !screenFrame.isEmpty else { return .zero }
+        let pixel = SelectionBorderView.minimumSide(forScale: scale)
+        func snap(_ points: CGFloat) -> CGFloat { (points / pixel).rounded() * pixel }
+        let width = min(screenFrame.width, max(pixel, snap(size.width)))
+        let height = min(screenFrame.height, max(pixel, snap(size.height)))
+        let x = screenFrame.minX + snap((screenFrame.width - width) / 2)
+        let y = screenFrame.minY + snap((screenFrame.height - height) / 2)
         return CGRect(x: x, y: y, width: width, height: height)
-            .intersection(screenFrame)
-            .integral
     }
 }
 

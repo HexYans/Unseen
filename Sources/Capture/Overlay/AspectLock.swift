@@ -34,12 +34,7 @@ enum AspectLock {
         var width = abs(dx)
         var height = abs(dy)
 
-        if width < 1, height < 1 { return point }
-        if height < 1 {
-            height = width / ratio
-        } else if width < 1 {
-            width = height * ratio
-        } else if width / height > ratio {
+        if width > height * ratio {
             height = width / ratio
         } else {
             width = height * ratio
@@ -53,29 +48,19 @@ enum AspectLock {
 
     /// Resize an existing rectangle to `ratio`, anchored at its top-left corner
     /// and clamped to `bounds` without flipping.
-    static func fit(_ rect: CGRect, ratio: CGFloat, within bounds: CGRect) -> CGRect {
-        guard ratio > 0, rect.width >= 1, rect.height >= 1 else { return rect }
-        var width = rect.width
-        var height = width / ratio
-        if height < SelectionBorderView.minimumSide {
-            height = SelectionBorderView.minimumSide
-            width = height * ratio
-        }
-        if rect.minX + width > bounds.maxX {
-            width = max(SelectionBorderView.minimumSide, bounds.maxX - rect.minX)
-            height = width / ratio
-        }
-        if rect.minY + height > bounds.maxY {
-            height = max(SelectionBorderView.minimumSide, bounds.maxY - rect.minY)
-            width = height * ratio
-        }
-        width = min(width, bounds.width)
-        height = min(height, bounds.height)
+    static func fit(
+        _ rect: CGRect, ratio: CGFloat, within bounds: CGRect,
+        pixelSide: CGFloat = SelectionBorderView.minimumSide
+    ) -> CGRect {
+        guard ratio > 0, !rect.isEmpty, !bounds.isEmpty else { return rect }
+        let minWidth = max(pixelSide, pixelSide * ratio)
+        let availableWidth = min(bounds.maxX - rect.minX, (bounds.maxY - rect.minY) * ratio)
+        let width = min(max(minWidth, min(rect.width, availableWidth)), bounds.width, bounds.height * ratio)
+        let height = width / ratio
         return CGRect(
-            x: rect.minX,
-            y: rect.minY,
-            width: max(SelectionBorderView.minimumSide, width),
-            height: max(SelectionBorderView.minimumSide, height)
+            x: min(max(rect.minX, bounds.minX), bounds.maxX - width),
+            y: min(max(rect.minY, bounds.minY), bounds.maxY - height),
+            width: width, height: height
         )
     }
 }

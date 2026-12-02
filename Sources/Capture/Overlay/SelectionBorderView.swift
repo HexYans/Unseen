@@ -41,8 +41,11 @@ enum SelectionBorderStyle {
     static let borderWidth: CGFloat = 1
 
     static func strokeOutline(_ rect: CGRect, radius: CGFloat = 0) {
-        let r = min(radius, rect.width / 2, rect.height / 2)
-        let path = NSBezierPath(roundedRect: rect, xRadius: r, yRadius: r)
+        // A centred stroke would paint over a one-pixel row or column.
+        let outline = min(rect.width, rect.height) <= 2 * borderWidth
+            ? rect.insetBy(dx: -borderWidth / 2, dy: -borderWidth / 2) : rect
+        let r = min(radius, outline.width / 2, outline.height / 2)
+        let path = NSBezierPath(roundedRect: outline, xRadius: r, yRadius: r)
         borderColor.setStroke()
         path.lineWidth = borderWidth
         path.stroke()
@@ -76,7 +79,14 @@ final class SelectionBorderView: NSView {
         case highlight
     }
 
-    static let minimumSide: CGFloat = 40
+    nonisolated static let minimumSide: CGFloat = 1
+    nonisolated static func minimumSide(forScale scale: CGFloat) -> CGFloat {
+        minimumSide / max(1, scale)
+    }
+
+    var pixelScale: CGFloat = 1
+    var pixelSide: CGFloat { Self.minimumSide(forScale: window?.backingScaleFactor ?? pixelScale) }
+
     static let handleRadius: CGFloat = 5
     static let handleHitRadius: CGFloat = 9
 
@@ -138,18 +148,14 @@ final class SelectionBorderView: NSView {
     /// user framed stays where they framed it, and typing a number grows/shrinks
     /// symmetrically instead of dragging one edge across the content.
     ///
-    /// Two clamps, in this order:
-    /// 1. **size** — never below `minimumSide` (the same 40 pt the handles
-    ///    enforce) and never larger than the screen, so `5000 × 5000` becomes a
-    ///    full-screen selection instead of an impossible rectangle;
-    /// 2. **position** — a grown box that would poke past an edge is shifted
-    ///    back inside *without* shrinking. Only then does the centre move, which
-    ///    is unavoidable when the requested box is already against the edge.
-    static func centeredResize(_ rect: CGRect, to size: CGSize, within bounds: CGRect) -> CGRect {
-        let maxWidth = max(minimumSide, bounds.width)
-        let maxHeight = max(minimumSide, bounds.height)
-        let width = min(max(size.width, minimumSide), maxWidth)
-        let height = min(max(size.height, minimumSide), maxHeight)
+    /// Fit the requested dimensions inside the display and keep at least one
+    /// backing pixel on each axis. At an edge the centre can shift to fit.
+    static func centeredResize(
+        _ rect: CGRect, to size: CGSize, within bounds: CGRect, pixelSide: CGFloat = minimumSide
+    ) -> CGRect {
+        guard !bounds.isEmpty else { return .zero }
+        let width = min(max(size.width, pixelSide), bounds.width)
+        let height = min(max(size.height, pixelSide), bounds.height)
         let centre = CGPoint(x: rect.midX, y: rect.midY)
 
         var result = CGRect(
@@ -166,7 +172,7 @@ final class SelectionBorderView: NSView {
     }
 
     var hasSelection: Bool {
-        selectionRect.width >= 1 && selectionRect.height >= 1
+        !selectionRect.isEmpty
     }
 
     // MARK: - Handle geometry
@@ -199,6 +205,14 @@ final class SelectionBorderView: NSView {
     /// handles on a tiny selection behave predictably.
     func handle(at point: CGPoint) -> BorderHandle? {
         guard hasSelection else { return nil }
+        // Reserve the central portion for moving a narrow selection even when
+        // the eight normal hit targets overlap.
+        let radius = Self.handleHitRadius
+        if min(selectionRect.width, selectionRect.height) <= 2 * radius {
+            let interior = selectionRect.insetBy(dx: min(radius, selectionRect.width / 4),
+                                                dy: min(radius, selectionRect.height / 4))
+            if interior.contains(point) { return nil }
+        }
         var best: (handle: BorderHandle, distance: CGFloat)?
         for (handle, centre) in handleCentres(for: selectionRect) {
             let dx = point.x - centre.x
@@ -267,19 +281,6 @@ final class SelectionBorderView: NSView {
     }
 
     func endInteraction(at point: CGPoint) {
-        if case .creating(let anchor) = dragMode {
-            // A click without a drag must not leave a 40×40 box behind.
-            let dx = point.x - anchor.x
-            let dy = point.y - anchor.y
-            if (dx * dx + dy * dy).squareRoot() < 2 {
-                setSelection(.zero)
-                dragMode = .idle
-                activeHandle = nil
-                isCreatingSelection = false
-                needsDisplay = true
-                return
-            }
-        }
         continueInteraction(to: point)
         dragMode = .idle
         activeHandle = nil
@@ -315,19 +316,19 @@ final class SelectionBorderView: NSView {
         var maxY = original.maxY
 
         // Edge handles only touch one axis. `min`/`max` clamp the moving edge
-        // against the *opposite* edge, so overshooting stops at 40 pt instead
+        // against the opposite edge, so overshooting stops at one pixel instead
         // of swapping the two edges (the old "selection flips inside out" bug).
         if handle.movesLeftEdge {
-            minX = max(interactionBounds.minX, min(point.x, maxX - Self.minimumSide))
+            minX = max(interactionBounds.minX, min(point.x, maxX - pixelSide))
         }
         if handle.movesRightEdge {
-            maxX = min(interactionBounds.maxX, max(point.x, minX + Self.minimumSide))
+            maxX = min(interactionBounds.maxX, max(point.x, minX + pixelSide))
         }
         if handle.movesBottomEdge {
-            minY = max(interactionBounds.minY, min(point.y, maxY - Self.minimumSide))
+            minY = max(interactionBounds.minY, min(point.y, maxY - pixelSide))
         }
         if handle.movesTopEdge {
-            maxY = min(interactionBounds.maxY, max(point.y, minY + Self.minimumSide))
+            maxY = min(interactionBounds.maxY, max(point.y, minY + pixelSide))
         }
 
         return CGRect(
@@ -339,39 +340,18 @@ final class SelectionBorderView: NSView {
     }
 
     private func creationRect(from anchor: CGPoint, to point: CGPoint) -> CGRect {
-        var minX = min(anchor.x, point.x)
-        var maxX = max(anchor.x, point.x)
-        var minY = min(anchor.y, point.y)
-        var maxY = max(anchor.y, point.y)
-
-        // Enforce the minimum in the direction the user is dragging, so a tiny
-        // drag grows away from the anchor instead of collapsing to a point.
-        if maxX - minX < Self.minimumSide {
-            if point.x >= anchor.x {
-                maxX = anchor.x + Self.minimumSide
-            } else {
-                minX = anchor.x - Self.minimumSide
-            }
-        }
-        if maxY - minY < Self.minimumSide {
-            if point.y >= anchor.y {
-                maxY = anchor.y + Self.minimumSide
-            } else {
-                minY = anchor.y - Self.minimumSide
-            }
-        }
-
-        var rect = CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
-        // Shift a box that grew past the edge back inside, preserving size.
-        if rect.maxX > interactionBounds.maxX {
-            rect.origin.x = interactionBounds.maxX - rect.width
-        }
-        if rect.maxY > interactionBounds.maxY {
-            rect.origin.y = interactionBounds.maxY - rect.height
-        }
-        if rect.minX < interactionBounds.minX { rect.origin.x = interactionBounds.minX }
-        if rect.minY < interactionBounds.minY { rect.origin.y = interactionBounds.minY }
-        return rect
+        guard anchor != point, !interactionBounds.isEmpty else { return .zero }
+        let dx = point.x - anchor.x
+        let dy = point.y - anchor.y
+        let width = min(interactionBounds.width, max(abs(dx), pixelSide))
+        let height = min(interactionBounds.height, max(abs(dy), pixelSide))
+        let x = dx < 0 ? anchor.x - width : anchor.x
+        let y = dy < 0 ? anchor.y - height : anchor.y
+        return CGRect(
+            x: min(max(x, interactionBounds.minX), interactionBounds.maxX - width),
+            y: min(max(y, interactionBounds.minY), interactionBounds.maxY - height),
+            width: width, height: height
+        )
     }
 
     private func clampToBounds(_ point: CGPoint) -> CGPoint {

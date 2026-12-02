@@ -48,7 +48,12 @@ final class SizeIndicatorView: NSView, NSTextFieldDelegate {
         let width = isEditing ? 116 : max(82, ceil(label))
         return CGSize(width: 2 * Self.padding + width + Self.sliderWidth, height: isEditing ? 24 : Self.height)
     }
-    static func text(for size: CGSize) -> String { "\(Int(size.width.rounded())) × \(Int(size.height.rounded()))" }
+    private static func dimensionText(_ value: CGFloat) -> String {
+        Double(value).formatted(.number.grouping(.never).precision(.fractionLength(0...2)))
+    }
+    static func text(for size: CGSize) -> String {
+        "\(dimensionText(size.width)) × \(dimensionText(size.height))"
+    }
     override func hitTest(_ point: NSPoint) -> NSView? {
         let hit = super.hitTest(point)
         if hit === slider { return onCornerRadiusChanged == nil ? nil : slider }
@@ -93,12 +98,12 @@ final class SizeIndicatorView: NSView, NSTextFieldDelegate {
         let y = min(max(upper, screenBounds.minY + inset), screenBounds.maxY - size.height - inset)
         return CGRect(origin: CGPoint(x: x, y: y), size: size)
     }
-    func beginEditing(width: Int, height: Int) {
+    func beginEditing(width: CGFloat, height: CGFloat) {
         guard !isEditing else { return }
         isEditing = true
         activeField = 0
         fields = [width, height].enumerated().map { index, value in
-            let field = NSTextField(string: String(value))
+            let field = NSTextField(string: Self.dimensionText(value))
             field.font = Self.font
             field.alignment = .center
             field.textColor = .white
@@ -155,10 +160,17 @@ final class SizeIndicatorView: NSView, NSTextFieldDelegate {
         guard fields.count == 2 else { return ("", "") }
         return (fields[0].stringValue, fields[1].stringValue)
     }
-    func editingValues() -> (width: Int?, height: Int?) {
+    func editingValues() -> (width: CGFloat?, height: CGFloat?) {
+        func number(_ string: String) -> CGFloat? {
+            let raw = string.trimmingCharacters(in: .whitespacesAndNewlines)
+            let scanner = Scanner(string: raw)
+            scanner.locale = Locale.current
+            let localized = scanner.scanDouble()
+            guard let value = scanner.isAtEnd ? localized : Double(raw), value.isFinite else { return nil }
+            return CGFloat(value)
+        }
         let values = editingTextValues
-        return (Int(values.width.trimmingCharacters(in: .whitespacesAndNewlines)),
-                Int(values.height.trimmingCharacters(in: .whitespacesAndNewlines)))
+        return (number(values.width), number(values.height))
     }
     func setEditingValuesForTesting(width: String, height: String) {
         guard fields.count == 2 else { return }
