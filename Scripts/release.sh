@@ -284,4 +284,11 @@ echo "      sha256:  $SHA"
 echo "      version: $NEW_SHORT (build $NEW_BUILD)"
 echo "      app:     $APP"
 echo
-echo "Next: git add Resources/Info.plist && git commit -m \"release: $NEW_SHORT\""
+echo "将 Resources/Info.plist 随对应的功能或修复一起提交，然后为该提交打标签 v${NEW_SHORT}。"
+if previous_tag="$(git describe --tags --abbrev=0 --match 'v[0-9]*' 2>/dev/null)"; then
+  change="$(git log --no-merges -1 --format=%s --extended-regexp \
+    --grep='^(feat|fix|perf)(\([^)]+\))?!?: .+' "$previous_tag..HEAD")"
+  if [ -n "$change" ]; then
+    printf '若单独提交版本更新，建议标题为 chore(release): %s（v%s）\n' "${change#*: }" "$NEW_SHORT"
+  fi
+fi
