@@ -114,6 +114,7 @@ enum OverlaySelfTest {
             runFactoryProfileTests(into: outputDirectory)
             runShadowContourTests()
             await runWindowContourDeliveryTests(into: outputDirectory)
+            runWindowHighlightStyleTests(into: outputDirectory)
             runLongShadowExportTest()
             runClipboardPanelFocusTests()
             runShortcutProfileTests()
@@ -1761,7 +1762,9 @@ enum OverlaySelfTest {
                 check("loupe: pixel grid preserves upright source rows", (top?.r ?? 0) > (top?.b ?? 0)
                       && (bottom?.b ?? 0) > (bottom?.r ?? 0))
                 let border = sample(frame.minX + 1, frame.midY)
-                check("loupe: the square frame uses the selection blue", (border?.b ?? 0) > 230 && (border?.r ?? 255) < 85)
+                check("loupe: the square frame uses a dark neutral surface",
+                      border.map { (25...75).contains($0.r) && abs($0.r - $0.g) <= 2 && abs($0.r - $0.b) <= 2 } == true,
+                      "border=\(String(describing: border))")
                 writePNG(image, to: directory.appendingPathComponent("loupe-grid.png"))
             }
         }
@@ -9047,7 +9050,7 @@ enum OverlaySelfTest {
     // MARK: - The window highlight is the region selection's outline
 
     /// The window pick used to paint the system accent. It must instead be the
-    /// region selection's own outline: the same dark halo and white border,
+    /// region selection's own light grey outline,
     /// from the same `SelectionBorderStyle` constants. Two independent proofs:
     /// the palette `draw` reads, and a pixel-for-pixel render comparison.
     private static func runWindowHighlightStyleTests(into directory: URL) {
@@ -9070,36 +9073,27 @@ enum OverlaySelfTest {
                     + "region=\(SelectionBorderStyle.borderColor)/\(SelectionBorderStyle.borderWidth)"
             )
         }
-        check(
-            "highlight: neither the outline nor the halo is the system accent",
-            SelectionBorderStyle.borderColor != NSColor.controlAccentColor
-                && SelectionBorderStyle.borderColor != NSColor.controlAccentColor,
-            "border=\(SelectionBorderStyle.borderColor) "
-                + "halo=\(SelectionBorderStyle.borderColor) "
-                + "accent=\(NSColor.controlAccentColor)"
-        )
-
         // 2. One rectangle, two renderers, identical ground and geometry.
         let ground = CGRect(x: 0, y: 0, width: 1000, height: 700)
         let rect = CGRect(x: 260, y: 220, width: 480, height: 300)
         let grey = NSColor(calibratedWhite: 0.55, alpha: 1)
 
-        let regionGround = FlatGroundView(frame: ground)
-        regionGround.color = grey
         let regionBorder = SelectionBorderView(frame: ground)
-        regionGround.addSubview(regionBorder)
-        regionBorder.setSelection(rect)
+        let dragEnd = CGPoint(x: rect.maxX, y: rect.maxY)
+        regionBorder.beginInteraction(at: rect.origin, screenBounds: ground)
+        regionBorder.continueInteraction(to: dragEnd)
+        let dragging = renderInk(regionBorder, scale: 2, ground: grey)?.image
+        regionBorder.endInteraction(at: dragEnd)
 
-        let windowGround = FlatGroundView(frame: ground)
-        windowGround.color = grey
         let windowHighlight = WindowHighlightView(frame: ground)
         windowHighlight.entries = [
             WindowHighlightView.Entry(frame: rect, selected: true, hovered: true)
         ]
-        windowGround.addSubview(windowHighlight)
+        windowHighlight.hint = "窗口截图"
 
-        guard let regionImage = renderImage(of: regionGround),
-              let windowImage = renderImage(of: windowGround) else {
+        guard let dragging,
+              let regionImage = renderInk(regionBorder, scale: 2, ground: grey)?.image,
+              let windowImage = renderInk(windowHighlight, scale: 2, ground: grey)?.image else {
             check("highlight: render the region/window comparison pair", false)
             return
         }
@@ -9117,45 +9111,61 @@ enum OverlaySelfTest {
         // and edge midpoints) and of the window order badge.
         let edgeX = rect.minX + rect.width * 0.3
         let edgePoint = CGPoint(x: edgeX, y: rect.maxY)
-        let haloPoint = CGPoint(x: edgeX, y: rect.maxY + 1.5)
+        let outsidePoint = CGPoint(x: edgeX, y: rect.maxY + 1.5)
         let groundPoint = CGPoint(x: edgeX, y: rect.maxY + 7)
 
         let regionEdge = sample(regionImage, edgePoint)
         let windowEdge = sample(windowImage, edgePoint)
-        let regionHalo = sample(regionImage, haloPoint)
-        let windowHalo = sample(windowImage, haloPoint)
+        let regionOutside = sample(regionImage, outsidePoint)
+        let windowOutside = sample(windowImage, outsidePoint)
         let plainGround = sample(regionImage, groundPoint)
+        let dragEdge = sample(dragging, edgePoint)
+        let gripPoint = CGPoint(x: rect.minX + 8, y: rect.maxY + 2)
+        let dragGrip = sample(dragging, gripPoint)
+        let selectedGrip = sample(regionImage, gripPoint)
+
+        func isLightGrey(_ pixel: (r: Int, g: Int, b: Int, a: Int)?) -> Bool {
+            pixel.map { (210...235).contains($0.r) && abs($0.r - $0.g) <= 2 && abs($0.r - $0.b) <= 2 } == true
+        }
+        check("highlight: the edge and grips stay light grey when the drag ends",
+              [dragEdge, regionEdge, dragGrip, selectedGrip].allSatisfy(isLightGrey),
+              "drag=\(String(describing: dragEdge)) edge=\(String(describing: regionEdge)) "
+                + "grips=\(String(describing: dragGrip))/\(String(describing: selectedGrip))")
+
+        let resizedEnd = CGPoint(x: rect.maxX + 20, y: rect.maxY + 20)
+        regionBorder.beginInteraction(at: dragEnd, screenBounds: ground)
+        regionBorder.continueInteraction(to: resizedEnd)
+        let resized = renderInk(regionBorder, scale: 2, ground: .white)?.image
+        regionBorder.endInteraction(at: resizedEnd)
+        let resizedEdge = resized.flatMap { sample($0, CGPoint(x: edgeX, y: resizedEnd.y)) }
+        let resizedOutside = resized.flatMap { sample($0, CGPoint(x: edgeX, y: resizedEnd.y + 1.5)) }
+        check("highlight: resizing keeps the light grey edge on a white background",
+              regionBorder.selectionRect.maxY == resizedEnd.y && regionBorder.selectionRect.maxX == resizedEnd.x
+                && isLightGrey(resizedEdge) && resizedOutside?.r == 255,
+              "edge=\(String(describing: resizedEdge)) outside=\(String(describing: resizedOutside))")
+
+        let chip = SizeIndicatorView(frame: CGRect(x: 0, y: 0, width: 200, height: SizeIndicatorView.height))
+        let chipImage = renderInk(chip, scale: 2, ground: .white)?.image
+        let chipFill = chipImage.flatMap { pixel($0, x: 10, y: 20) }
+        check("highlight: the dimension chip has a dark neutral surface behind its white text",
+              chipFill.map { (25...75).contains($0.r) && abs($0.r - $0.g) <= 2 && abs($0.r - $0.b) <= 2 } == true,
+              "fill=\(String(describing: chipFill))")
 
         check(
-            "highlight: both outlines are the same white border",
-            regionEdge != nil && windowEdge != nil
-                && regionEdge!.r >= 235 && regionEdge!.g >= 235 && regionEdge!.b >= 235
-                && windowEdge!.r >= 235 && windowEdge!.g >= 235 && windowEdge!.b >= 235
-                && abs(regionEdge!.r - windowEdge!.r) <= 2
-                && abs(regionEdge!.g - windowEdge!.g) <= 2
-                && abs(regionEdge!.b - windowEdge!.b) <= 2,
+            "highlight: both outlines use the same light grey",
+            isLightGrey(windowEdge) && regionEdge?.r == windowEdge?.r
+                && regionEdge?.g == windowEdge?.g && regionEdge?.b == windowEdge?.b,
             "region=\(String(describing: regionEdge)) window=\(String(describing: windowEdge))"
         )
         check(
-            "highlight: both outlines are neutral, never accent blue",
-            regionEdge != nil && windowEdge != nil
-                && windowEdge!.b <= windowEdge!.r + 2
-                && regionEdge!.b <= regionEdge!.r + 2,
-            "region=\(String(describing: regionEdge)) window=\(String(describing: windowEdge))"
-        )
-        check(
-            "highlight: both outlines carry the same dark halo",
-            regionHalo != nil && windowHalo != nil && plainGround != nil
-                && abs(regionHalo!.r - windowHalo!.r) <= 2
-                && abs(regionHalo!.g - windowHalo!.g) <= 2
-                && abs(regionHalo!.b - windowHalo!.b) <= 2
-                && windowHalo!.r < plainGround!.r - 20,
-            "region=\(String(describing: regionHalo)) window=\(String(describing: windowHalo)) "
+            "highlight: the background just outside both outlines is unchanged",
+            plainGround != nil && regionOutside?.r == plainGround?.r && windowOutside?.r == plainGround?.r,
+            "region=\(String(describing: regionOutside)) window=\(String(describing: windowOutside)) "
                 + "ground=\(String(describing: plainGround))"
         )
 
         // Whole-image neutrality: every colour this view can paint (ground,
-        // white wash, white border, black halo, badge chrome) is grey, so any
+        // outline, badge and hint) is grey, so any
         // blue (or any tint at all) is a regression.
         var maxChannelSpread = 0
         var offPixels = 0

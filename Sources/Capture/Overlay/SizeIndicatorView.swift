@@ -2,7 +2,6 @@ import AppKit
 
 /// Width, height and corner radius occupy a single 20 pt ruler at the upper-left edge.
 final class SizeIndicatorView: NSView, NSTextFieldDelegate {
-    static let blue = NSColor(srgbRed: 43/255, green: 171/255, blue: 1, alpha: 1)
     static let height: CGFloat = 20
     private static let font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
     private static let sliderWidth: CGFloat = 94
@@ -70,7 +69,7 @@ final class SizeIndicatorView: NSView, NSTextFieldDelegate {
         fields[1].frame = CGRect(x: times.frame.maxX, y: 2, width: width, height: bounds.height - 4)
     }
     override func draw(_ dirtyRect: NSRect) {
-        Self.blue.setFill()
+        SelectionBorderStyle.plateColor.setFill()
         NSBezierPath(roundedRect: bounds, xRadius: 3.5, yRadius: 3.5).fill()
         guard !isEditing else { return }
         let value = text as NSString
@@ -182,7 +181,7 @@ final class SizeIndicatorView: NSView, NSTextFieldDelegate {
 private final class RadiusSliderCell: NSSliderCell {
     override func drawBar(inside rect: NSRect, flipped: Bool) {
         let bar = CGRect(x: rect.minX + 2, y: rect.midY - 1.5, width: rect.width - 4, height: 3)
-        NSColor.black.withAlphaComponent(0.13).setFill()
+        NSColor.white.withAlphaComponent(0.24).setFill()
         NSBezierPath(roundedRect: bar, xRadius: 1.5, yRadius: 1.5).fill()
     }
     override func drawKnob(_ knobRect: NSRect) {

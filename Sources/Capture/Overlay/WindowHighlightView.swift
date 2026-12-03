@@ -17,7 +17,7 @@ final class WindowHighlightView: NSView {
     /// How one entry's outline is painted.
     ///
     /// `isMatchedToSelection` means "use `SelectionBorderStyle` verbatim": the
-    /// same dark halo and white border a dragged region gets. The window under
+    /// same light grey border a dragged region gets. The window under
     /// the pointer and an armed/selected window both take it; in multi-window
     /// mode the not-yet-clicked windows get the faint neutral outline instead.
     struct OutlineStyle {
@@ -90,8 +90,7 @@ final class WindowHighlightView: NSView {
 
             let style = Self.outlineStyle(selected: entry.selected, hovered: entry.hovered)
             if style.isMatchedToSelection {
-                // Exactly the region selection's outline (halo + white border),
-                // read from the one shared definition.
+                // Draw the same outline as a region selection.
                 SelectionBorderStyle.strokeOutline(entry.frame)
                 if entry.selected { SelectionBorderStyle.drawCornerGrips(entry.frame) }
             } else {
@@ -113,7 +112,7 @@ final class WindowHighlightView: NSView {
             let badge = NSBezierPath(
                 ovalIn: CGRect(x: centre.x - 10, y: centre.y - 10, width: 20, height: 20)
             )
-            SelectionBorderStyle.borderColor.setFill()
+            SelectionBorderStyle.plateColor.setFill()
             badge.fill()
             NSColor.white.withAlphaComponent(0.16).setStroke()
             badge.lineWidth = 1
@@ -176,7 +175,7 @@ final class WindowHighlightView: NSView {
             xRadius: frame.height / 2,
             yRadius: frame.height / 2
         )
-        SelectionBorderStyle.borderColor.setFill()
+        SelectionBorderStyle.plateColor.setFill()
         capsule.fill()
         NSColor.white.withAlphaComponent(0.16).setStroke()
         capsule.lineWidth = 1

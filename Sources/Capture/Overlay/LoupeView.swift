@@ -69,7 +69,7 @@ final class LoupeView: NSView {
         let visible = source.intersection(CGRect(x: 0, y: 0, width: image.width, height: image.height))
         cg.saveGState()
         cg.clip(to: card)
-        SizeIndicatorView.blue.setFill()
+        SelectionBorderStyle.plateColor.setFill()
         card.fill()
         NSColor(white: 0.25, alpha: 1).setFill()
         picture.fill()
@@ -88,14 +88,14 @@ final class LoupeView: NSView {
             grid.move(to: CGPoint(x: picture.minX, y: picture.minY + delta))
             grid.line(to: CGPoint(x: picture.maxX, y: picture.minY + delta))
         }
-        SizeIndicatorView.blue.withAlphaComponent(0.55).setStroke()
+        NSColor.white.withAlphaComponent(0.28).setStroke()
         grid.lineWidth = 0.4
         grid.stroke()
-        SizeIndicatorView.blue.withAlphaComponent(0.4).setFill()
+        NSColor.white.withAlphaComponent(0.16).setFill()
         CGRect(x: picture.midX - 2.5, y: picture.minY, width: 5, height: size).fill()
         CGRect(x: picture.minX, y: picture.midY - 2.5, width: size, height: 5).fill()
         let target = NSBezierPath(rect: CGRect(x: picture.midX - 2.5, y: picture.midY - 2.5, width: 5, height: 5))
-        SizeIndicatorView.blue.setStroke()
+        SelectionBorderStyle.borderColor.setStroke()
         target.lineWidth = 1.3
         target.stroke()
         let x = min(max(0, Int(source.midX)), image.width - 1)

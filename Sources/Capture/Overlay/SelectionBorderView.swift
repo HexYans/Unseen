@@ -37,7 +37,8 @@ enum BorderHandle: CaseIterable, Hashable {
 
 /// Pixel measurements of the selection outline at 2× backing scale.
 enum SelectionBorderStyle {
-    static let borderColor = NSColor(srgbRed: 43 / 255, green: 171 / 255, blue: 1, alpha: 1)
+    static let borderColor = NSColor(srgbRed: 0.87, green: 0.87, blue: 0.87, alpha: 1)
+    static let plateColor = NSColor(srgbRed: 0.17, green: 0.17, blue: 0.17, alpha: 1)
     static let borderWidth: CGFloat = 1
 
     static func strokeOutline(_ rect: CGRect, radius: CGFloat = 0) {
