@@ -542,6 +542,26 @@ final class AppModel {
         reload()
     }
 
+    func setAlbumWatching(_ enabled: Bool, chooseFolder: () -> URL?) {
+        if enabled {
+            let path = (settings.watchedFolderPath as NSString).expandingTildeInPath
+            var isDirectory: ObjCBool = false
+            if path.isEmpty || !FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory)
+                || !isDirectory.boolValue {
+                if let folder = chooseFolder() { watchAlbumFolder(folder) }
+                return
+            }
+        }
+        settings.autoImportEnabled = enabled
+        albumSettingsDidChange()
+    }
+
+    func watchAlbumFolder(_ folder: URL) {
+        settings.watchedFolderPath = (folder.path as NSString).abbreviatingWithTildeInPath
+        settings.autoImportEnabled = true
+        albumSettingsDidChange()
+    }
+
     /// Called after any 相册 · 监听文件夹 setting changes, so the watcher picks up
     /// a new folder, a new recursion flag or the master switch immediately
     /// instead of on the next launch.

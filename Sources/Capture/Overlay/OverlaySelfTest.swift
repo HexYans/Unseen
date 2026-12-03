@@ -58,7 +58,7 @@ enum OverlaySelfTest {
     }
 
     static var isOffscreenOnly: Bool {
-        isRequested && ["appearance-offscreen", "capture-appearance", "capture-offscreen", "scroll-appearance", "window-crop-offscreen"].contains(environment["UNSEEN_OVERLAY_TEST_FOCUS"] ?? "")
+        isRequested && ["album-offscreen", "appearance-offscreen", "capture-appearance", "capture-offscreen", "scroll-appearance", "window-crop-offscreen"].contains(environment["UNSEEN_OVERLAY_TEST_FOCUS"] ?? "")
     }
 
     @discardableResult
@@ -86,6 +86,11 @@ enum OverlaySelfTest {
         AppearanceRuntime.backgroundStyle = .solid
 
         let focused = environment["UNSEEN_OVERLAY_TEST_FOCUS"]
+        if focused == "album-offscreen" {
+            await runAlbumWatcherTests()
+            check("photos: the offscreen test has no visible windows", !NSApp.windows.contains { $0.isVisible })
+            return result()
+        }
         if focused == "appearance-offscreen" {
             runWindowChromeTests()
             runPinToolbarTests()
@@ -9319,19 +9324,19 @@ enum OverlaySelfTest {
         defer { defaults.removePersistentDomain(forName: suiteName) }
         let settings = AppSettings(defaults: defaults)
         check(
-            "style: the background defaults to 实色",
-            settings.backgroundStyle == "solid" && settings.backgroundStyleValue == .solid
+            "style: the background defaults to 液态玻璃",
+            settings.backgroundStyle == "liquidGlass" && settings.backgroundStyleValue == .liquidGlass
         )
-        settings.backgroundStyle = "liquidGlass"
+        settings.backgroundStyle = "solid"
         check(
             "style: the background round-trips through UserDefaults",
-            defaults.string(forKey: AppSettings.Key.backgroundStyle) == "liquidGlass"
-                && settings.backgroundStyleValue == .liquidGlass
+            defaults.string(forKey: AppSettings.Key.backgroundStyle) == "solid"
+                && settings.backgroundStyleValue == .solid
         )
         settings.resetAll()
         check(
-            "style: resetAll restores 实色",
-            settings.backgroundStyleValue == .solid
+            "style: resetAll restores 液态玻璃",
+            settings.backgroundStyleValue == .liquidGlass
         )
     }
 
@@ -13265,8 +13270,6 @@ enum OverlaySelfTest {
         }
         defer { defaults.removePersistentDomain(forName: suiteName) }
         let settings = AppSettings(defaults: defaults)
-        settings.autoImportEnabled = true
-        settings.watchedFolderPath = watched.path
         settings.autoImportKeepOriginal = true
         settings.autoImportOnlyImages = true
         settings.autoImportOpenPanel = false
@@ -13277,8 +13280,22 @@ enum OverlaySelfTest {
         model.stopMonitoring()
         defer { model.folderWatcher.stop(); model.stopMonitoring() }
 
+        check("photos: a fresh install starts with an empty folder and monitoring off",
+              settings.watchedFolderPath.isEmpty && !settings.autoImportEnabled && !model.folderWatcher.isWatching)
+        var pickerCalls = 0
+        model.setAlbumWatching(true) { pickerCalls += 1; return nil }
+        check("photos: the first enable asks for a folder and cancel leaves monitoring off",
+              pickerCalls == 1 && settings.watchedFolderPath.isEmpty && !model.folderWatcher.isWatching)
+        settings.watchedFolderPath = root.appendingPathComponent("missing", isDirectory: true).path
+        model.setAlbumWatching(true) { pickerCalls += 1; return watched }
+        check("photos: a stale path prompts again and accepting the folder starts monitoring",
+              pickerCalls == 2 && settings.autoImportEnabled && model.folderWatcher.isWatching
+                && (settings.watchedFolderPath as NSString).expandingTildeInPath == watched.path)
+        model.setAlbumWatching(false) { pickerCalls += 1; return nil }
+        model.setAlbumWatching(true) { pickerCalls += 1; return nil }
+        check("photos: re-enabling a usable saved folder does not prompt", pickerCalls == 2 && model.folderWatcher.isWatching)
+
         // 1. Turning the feature on must not Hoover up what was already there.
-        model.folderWatcher.restart(watching: watched.path)
         await model.folderWatcher.scanNowAndWait()
         let savedAfterBaseline = await fake.savedCount
         check(
@@ -13290,7 +13307,10 @@ enum OverlaySelfTest {
         // 2. A file that appears afterwards is written to 照片.
         let fileNew = watched.appendingPathComponent("shot-new.png")
         try? png.write(to: fileNew)
-        await model.folderWatcher.scanNowAndWait()
+        let deadline = ContinuousClock.now + .seconds(FolderWatcher.scanInterval * 2)
+        while ContinuousClock.now < deadline, model.album.isEmpty {
+            try? await Task.sleep(for: .milliseconds(25))
+        }
         let savedAfterNew = await fake.savedCount
         let namesAfterNew = await fake.savedFilenames
         check(
@@ -15013,11 +15033,12 @@ enum OverlaySelfTest {
         )
         check(
             "defaults: watching waits for each user to choose a folder and capture uses their desktop",
-            settings.autoImportEnabled && settings.watchedFolderPath.isEmpty && settings.captureDirectoryPath == "~/Desktop"
+            !settings.autoImportEnabled && settings.watchedFolderPath.isEmpty && settings.captureDirectoryPath == "~/Desktop"
         )
         check(
             "wiring: the export / glass / annotation defaults match the preference file",
-            settings.exportCornerRadius == 12
+            settings.backgroundStyleValue == .liquidGlass
+                && settings.exportCornerRadius == 12
                 && settings.exportShadowSize == 28
                 && settings.glassOpacity == GlassOpacityRuntime.defaultValue
                 && settings.panelOpacity == GlassOpacityRuntime.panelDefaultValue
@@ -15031,20 +15052,20 @@ enum OverlaySelfTest {
                 + "line=\(settings.annotationLineWidth) interval=\(settings.scrollCaptureInterval)"
         )
 
-        settings.backgroundStyle = "liquidGlass"
+        settings.backgroundStyle = "solid"
         settings.retentionDays = 7
         settings.ignorePasswordManagers = true
-        settings.autoImportEnabled = false
+        settings.autoImportEnabled = true
         let reopened = AppSettings(defaults: defaults)
         check("defaults: saved choices survive reopening",
-              reopened.backgroundStyleValue == .liquidGlass && reopened.retentionDays == 7
+              reopened.backgroundStyleValue == .solid && reopened.retentionDays == 7
                 && reopened.effectiveIgnores.isSuperset(of: AppSettings.knownPasswordManagers)
-                && !reopened.autoImportEnabled)
+                && reopened.autoImportEnabled)
         reopened.resetAll()
         check("defaults: reset restores appearance, privacy, retention and folder import",
-              reopened.backgroundStyleValue == .solid && reopened.glassOpacity == 0 && reopened.panelOpacity == 0.05
+              reopened.backgroundStyleValue == .liquidGlass && reopened.glassOpacity == 0 && reopened.panelOpacity == 0.05
                 && reopened.retentionDays == 0 && !reopened.ignorePasswordManagers && !reopened.ignoreConcealed
-                && reopened.autoImportEnabled && reopened.watchedFolderPath.isEmpty)
+                && !reopened.autoImportEnabled && reopened.watchedFolderPath.isEmpty)
     }
 
     private static func runFeatureWiringTests(into directory: URL) {

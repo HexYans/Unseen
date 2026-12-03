@@ -482,9 +482,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// The standard panel renders `版本 1.1.7 (5)` when AppKit can read both
     /// version keys: the parenthesised part is `CFBundleVersion`, the build
     /// counter the release script bumps. That number only matters to the build
-    /// and the signature, so it is suppressed here; `Info.plist` still carries
-    /// it. The intro is one line on purpose — the panel is a name card, not a
-    /// feature list.
+    /// and the signature, so it is suppressed here; `Info.plist` still carries it.
     @objc func showAbout() {
         let shortVersion = Bundle.main.object(
             forInfoDictionaryKey: "CFBundleShortVersionString"
@@ -492,11 +490,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.orderFrontStandardAboutPanel(options: [
             .applicationName: "Unseen",
             .applicationVersion: shortVersion,
-            .version: "",
-            .credits: NSAttributedString(
-                string: "截图工具+剪贴板",
-                attributes: [.font: NSFont.systemFont(ofSize: 11)]
-            )
+            .version: ""
         ])
     }
 

@@ -18,7 +18,7 @@ enum AppearanceRuntime {
     /// Mirrors 外观 → 背景. Glass surfaces read it while they are built, so the
     /// three background tiers do not have to be threaded through every call.
     /// 纯色 turns every glass surface into an opaque card.
-    static var backgroundStyle: AppBackgroundStyle = .solid
+    static var backgroundStyle: AppBackgroundStyle = .defaultValue
 }
 
 extension View {

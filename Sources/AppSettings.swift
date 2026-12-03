@@ -14,6 +14,8 @@ enum AppBackgroundStyle: String, CaseIterable, Identifiable, Sendable {
     case translucent
     case liquidGlass
 
+    static let defaultValue: AppBackgroundStyle = .liquidGlass
+
     /// The order 外观 → 主题 → 风格 draws the three previews in: glass first,
     /// then the blur, then the opaque plate (实色). Kept separate from
     /// `allCases` so the storage / preference order stays put.
@@ -1409,7 +1411,7 @@ final class AppSettings {
     }
 
     var backgroundStyleValue: AppBackgroundStyle {
-        AppBackgroundStyle(rawValue: backgroundStyle) ?? .solid
+        AppBackgroundStyle(rawValue: backgroundStyle) ?? .defaultValue
     }
 
     /// Push the current appearance into the runtime after launch.
@@ -1500,7 +1502,7 @@ final class AppSettings {
             Key.instantCaptureVisualCue: true,
             Key.instantCaptureAlsoSave: false,
             // Watching starts once a user chooses their own folder.
-            Key.autoImportEnabled: true,
+            Key.autoImportEnabled: false,
             Key.watchedFolderPath: "",
             Key.autoImportKeepOriginal: true,
             Key.autoImportRespectSubfolders: false,
@@ -1539,7 +1541,7 @@ final class AppSettings {
             Key.pinCommandScrollOpacity: true,
             Key.pinScrollInverted: false,
             Key.appearanceStyle: "glass",
-            Key.backgroundStyle: AppBackgroundStyle.solid.rawValue,
+            Key.backgroundStyle: AppBackgroundStyle.defaultValue.rawValue,
             Key.monochromeIcons: true,
             Key.glassOpacity: GlassOpacityRuntime.defaultValue,
             Key.panelOpacity: GlassOpacityRuntime.panelDefaultValue,
@@ -1672,7 +1674,7 @@ final class AppSettings {
         pinCommandScrollOpacity = defaults.bool(forKey: Key.pinCommandScrollOpacity)
         pinScrollInverted = defaults.bool(forKey: Key.pinScrollInverted)
         appearanceStyle = defaults.string(forKey: Key.appearanceStyle) ?? "glass"
-        backgroundStyle = defaults.string(forKey: Key.backgroundStyle) ?? AppBackgroundStyle.solid.rawValue
+        backgroundStyle = defaults.string(forKey: Key.backgroundStyle) ?? AppBackgroundStyle.defaultValue.rawValue
         monochromeIcons = defaults.bool(forKey: Key.monochromeIcons)
         glassOpacity = Self.clampedGlassOpacity(defaults.double(forKey: Key.glassOpacity))
         panelOpacity = Self.clampedPanelOpacity(defaults.double(forKey: Key.panelOpacity))
@@ -1934,7 +1936,7 @@ final class AppSettings {
         pinCommandScrollOpacity = defaults.bool(forKey: Key.pinCommandScrollOpacity)
         pinScrollInverted = defaults.bool(forKey: Key.pinScrollInverted)
         appearanceStyle = defaults.string(forKey: Key.appearanceStyle) ?? "glass"
-        backgroundStyle = defaults.string(forKey: Key.backgroundStyle) ?? AppBackgroundStyle.solid.rawValue
+        backgroundStyle = defaults.string(forKey: Key.backgroundStyle) ?? AppBackgroundStyle.defaultValue.rawValue
         monochromeIcons = defaults.bool(forKey: Key.monochromeIcons)
         glassOpacity = Self.clampedGlassOpacity(defaults.double(forKey: Key.glassOpacity))
         panelOpacity = Self.clampedPanelOpacity(defaults.double(forKey: Key.panelOpacity))

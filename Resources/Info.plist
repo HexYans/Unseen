@@ -19,9 +19,9 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.4.3</string>
+	<string>1.4.6</string>
 	<key>CFBundleVersion</key>
-	<string>44</string>
+	<string>46</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>14.0</string>
 	<key>LSApplicationCategoryType</key>
@@ -34,7 +34,7 @@
 	<key>LSUIElement</key>
 	<false/>
 	<key>NSHumanReadableCopyright</key>
-	<string>Hex Yans</string>
+	<string>hexyans</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
 	<string>把截图自动保存到「照片」App。只会添加图片，不会读取或修改你的其他照片。</string>
 	<key>NSCameraUsageDescription</key>

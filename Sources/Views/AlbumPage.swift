@@ -44,13 +44,13 @@ struct AlbumPage: View {
                         : (model.settings.watchedFolderPath as NSString).abbreviatingWithTildeInPath
                 ) {
                     HStack(spacing: 6) {
-                        if !model.settings.watchedFolderPath.isEmpty {
+                        if model.folderWatcher.isWatching {
                             NeutralCapsuleButton(title: "扫描", help: "立刻扫描一次，不用等下一次轮询") {
                                 model.folderWatcher.scanNow()
                             }
                         }
                         NeutralCapsuleButton(title: "选择…", help: "选择要监听的文件夹") {
-                            chooseWatchedFolder()
+                            if let folder = chooseWatchedFolder() { model.watchAlbumFolder(folder) }
                         }
                     }
                 }
@@ -59,15 +59,15 @@ struct AlbumPage: View {
 
                 GroupRow(
                     symbol: "eye.fill",
-                    color: model.settings.autoImportEnabled ? .green : .gray,
+                    color: model.folderWatcher.isWatching ? .green : .gray,
                     title: "开启监听",
                     subtitle: model.settings.autoImportEnabled
                         ? watcherStatusText
-                        : "关闭时不会读取任何文件"
+                        : (model.settings.watchedFolderPath.isEmpty ? "开启后选择要监听的文件夹" : "关闭时不会读取任何文件")
                 ) {
                     toggle(Binding(
-                        get: { model.settings.autoImportEnabled },
-                        set: { model.settings.autoImportEnabled = $0; model.albumSettingsDidChange() }
+                        get: { model.folderWatcher.isWatching },
+                        set: { model.setAlbumWatching($0, chooseFolder: chooseWatchedFolder) }
                     ))
                 }
 
@@ -194,8 +194,7 @@ struct AlbumPage: View {
             .toggleStyle(NeutralSwitchStyle())
     }
 
-    /// Picking a folder implies intent, so arm the watcher in the same click.
-    private func chooseWatchedFolder() {
+    private func chooseWatchedFolder() -> URL? {
         let panel = NSOpenPanel()
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
@@ -203,14 +202,11 @@ struct AlbumPage: View {
         panel.canCreateDirectories = true
         panel.prompt = "监听此文件夹"
         panel.message = "选择截图保存到的文件夹"
-        if !model.settings.watchedFolderPath.isEmpty {
-            panel.directoryURL = URL(
-                fileURLWithPath: (model.settings.watchedFolderPath as NSString).expandingTildeInPath
-            )
+        let path = (model.settings.watchedFolderPath as NSString).expandingTildeInPath
+        var isDirectory: ObjCBool = false
+        if !path.isEmpty, FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory), isDirectory.boolValue {
+            panel.directoryURL = URL(fileURLWithPath: path, isDirectory: true)
         }
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        model.settings.watchedFolderPath = url.path
-        if !model.settings.autoImportEnabled { model.settings.autoImportEnabled = true }
-        model.albumSettingsDidChange()
+        return panel.runModal() == .OK ? panel.url : nil
     }
 }
