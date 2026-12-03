@@ -4,7 +4,12 @@ import AppKit
 final class SizeIndicatorView: NSView, NSTextFieldDelegate {
     static let height: CGFloat = 20
     private static let font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
+    private static let percentageFont = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+    private static let percentageFormat: FloatingPointFormatStyle<Double>.Percent = .percent.precision(.fractionLength(0))
+    private static let percentageWidth = ceil((1.0.formatted(percentageFormat) as NSString)
+        .size(withAttributes: [.font: percentageFont]).width)
     private static let sliderWidth: CGFloat = 94
+    private static let radiusControlsWidth = sliderWidth + 4 + percentageWidth
     private static let padding: CGFloat = 7
 
     var text = "" { didSet { if text != oldValue { needsDisplay = true; needsLayout = true } } }
@@ -13,12 +18,22 @@ final class SizeIndicatorView: NSView, NSTextFieldDelegate {
     var onFieldAction: (() -> Void)?
     var onPreferredSizeChange: (() -> Void)?
     var onCornerRadiusChanged: ((CGFloat) -> Void)? { didSet { needsLayout = true } }
-    var cornerRadiusValue: CGFloat = 0 { didSet { slider.doubleValue = Double(cornerRadiusValue) } }
+    var cornerRadiusValue: CGFloat = 0 {
+        didSet {
+            slider.doubleValue = Double(cornerRadiusValue)
+            slider.setAccessibilityValueDescription(radiusPercentage)
+            needsDisplay = true
+        }
+    }
+    private var radiusPercentage: String {
+        (Double(cornerRadiusValue) / AppSettings.maxExportCornerRadius).formatted(Self.percentageFormat)
+    }
     private lazy var slider: NSSlider = {
         let slider = NSSlider()
         slider.cell = RadiusSliderCell()
         slider.minValue = 0
         slider.maxValue = AppSettings.maxExportCornerRadius
+        slider.doubleValue = Double(cornerRadiusValue)
         slider.isContinuous = true
         slider.controlSize = .small
         slider.focusRingType = .none
@@ -26,6 +41,7 @@ final class SizeIndicatorView: NSView, NSTextFieldDelegate {
         slider.action = #selector(radiusChanged(_:))
         slider.toolTip = "截图圆角"
         slider.setAccessibilityLabel("截图圆角")
+        slider.setAccessibilityValueDescription(radiusPercentage)
         return slider
     }()
     private var fields: [NSTextField] = []
@@ -45,7 +61,7 @@ final class SizeIndicatorView: NSView, NSTextFieldDelegate {
     var preferredSize: CGSize {
         let label = (text as NSString).size(withAttributes: [.font: Self.font]).width
         let width = isEditing ? 116 : max(82, ceil(label))
-        return CGSize(width: 2 * Self.padding + width + Self.sliderWidth, height: isEditing ? 24 : Self.height)
+        return CGSize(width: 2 * Self.padding + width + Self.radiusControlsWidth, height: isEditing ? 24 : Self.height)
     }
     private static func dimensionText(_ value: CGFloat) -> String {
         Double(value).formatted(.number.grouping(.never).precision(.fractionLength(0...2)))
@@ -60,7 +76,7 @@ final class SizeIndicatorView: NSView, NSTextFieldDelegate {
     }
     override func layout() {
         super.layout()
-        let end = max(0, bounds.width - Self.sliderWidth - Self.padding)
+        let end = max(0, bounds.width - Self.radiusControlsWidth - Self.padding)
         slider.frame = CGRect(x: end + 3, y: (bounds.height - 18) / 2, width: Self.sliderWidth - 3, height: 18)
         guard fields.count == 2 else { return }
         let width = (end - Self.padding - 13) / 2
@@ -71,11 +87,18 @@ final class SizeIndicatorView: NSView, NSTextFieldDelegate {
     override func draw(_ dirtyRect: NSRect) {
         SelectionBorderStyle.plateColor.setFill()
         NSBezierPath(roundedRect: bounds, xRadius: 3.5, yRadius: 3.5).fill()
+        let percentage = radiusPercentage as NSString
+        let percentageAttributes: [NSAttributedString.Key: Any] = [
+            .font: Self.percentageFont, .foregroundColor: SelectionBorderStyle.borderColor
+        ]
+        let percentageSize = percentage.size(withAttributes: percentageAttributes)
+        percentage.draw(at: CGPoint(x: bounds.maxX - Self.padding - percentageSize.width,
+                                    y: (bounds.height - percentageSize.height) / 2), withAttributes: percentageAttributes)
         guard !isEditing else { return }
         let value = text as NSString
         let attrs: [NSAttributedString.Key: Any] = [.font: Self.font, .foregroundColor: NSColor.white]
         let size = value.size(withAttributes: attrs)
-        let labelWidth = bounds.width - Self.sliderWidth - 2 * Self.padding
+        let labelWidth = bounds.width - Self.radiusControlsWidth - 2 * Self.padding
         value.draw(at: CGPoint(x: Self.padding + (labelWidth - size.width) / 2, y: (bounds.height - size.height) / 2), withAttributes: attrs)
     }
     @objc private func radiusChanged(_ sender: NSSlider) {

@@ -20123,11 +20123,30 @@ enum OverlaySelfTest {
         runAnnotationStyleBarTests(into: directory)
         let ruler = SizeIndicatorView(frame: .zero)
         ruler.text = SizeIndicatorView.text(for: selection.size)
+        ruler.cornerRadiusValue = AppSettings.defaultExportCornerRadius
         let frame = ruler.placement(for: selection, screenBounds: canvas.bounds, avoiding: toolbar.frame)
         check("size ruler: aligns to the upper-left outside the picture", frame.minX == selection.minX && frame.minY == selection.maxY + 5)
         ruler.frame = frame
         canvas.addSubview(ruler)
         ruler.layoutSubtreeIfNeeded()
+        if let slider = ruler.subviews.compactMap({ $0 as? NSSlider }).first {
+            let percentFormat: FloatingPointFormatStyle<Double>.Percent = .percent.precision(.fractionLength(0))
+            check("size ruler: the factory roundness is shown as 30 percent",
+                  slider.doubleValue == 12 && slider.accessibilityValueDescription() == 0.3.formatted(percentFormat))
+            var changedRadius: CGFloat?
+            ruler.onCornerRadiusChanged = { changedRadius = $0 }
+            let originalSize = ruler.preferredSize
+            for fraction in [0.0, 0.5, 1.0] {
+                slider.doubleValue = fraction * AppSettings.maxExportCornerRadius
+                slider.sendAction(slider.action, to: slider.target)
+                check("size ruler: the live percentage tracks the slider at \(fraction.formatted(percentFormat))",
+                      changedRadius == slider.doubleValue && ruler.preferredSize == originalSize
+                        && slider.accessibilityValueDescription() == fraction.formatted(percentFormat))
+            }
+            ruler.cornerRadiusValue = AppSettings.defaultExportCornerRadius
+        } else {
+            check("size ruler: the corner radius slider is present", false)
+        }
         if let bitmap = ruler.bitmapImageRepForCachingDisplay(in: ruler.bounds) {
             ruler.cacheDisplay(in: ruler.bounds, to: bitmap)
             if let image = bitmap.cgImage { writePNG(image, to: directory.appendingPathComponent("editor-size-ruler.png")) }
