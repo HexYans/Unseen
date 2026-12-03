@@ -157,7 +157,6 @@ final class AppSettings {
         static let pinScrollInverted = "pinScrollInverted"
         static let appearanceStyle = "appearanceStyle"
         static let backgroundStyle = "backgroundStyle"
-        static let appearanceTheme = "appearanceTheme"
         static let monochromeIcons = "monochromeIcons"
         static let glassOpacity = "glassOpacity"
         /// 外观 → 主题 → 板块不透明度: the three column cards' layer. Same units
@@ -680,7 +679,7 @@ final class AppSettings {
             GlobalShortcutFields(\.colorPickerHotKeyKeyCode, \.colorPickerHotKeyModifiers, .colorPicker,
                                  (Key.colorPickerHotKeyKeyCode, Key.colorPickerHotKeyModifiers))
         case .keyDisplay:
-            GlobalShortcutFields(\.keyDisplayHotKeyKeyCode, \.keyDisplayHotKeyModifiers, .unbound,
+            GlobalShortcutFields(\.keyDisplayHotKeyKeyCode, \.keyDisplayHotKeyModifiers, .keyDisplay,
                                  (Key.keyDisplayHotKeyKeyCode, Key.keyDisplayHotKeyModifiers))
         case .beautify:
             GlobalShortcutFields(\.beautifyHotKeyKeyCode, \.beautifyHotKeyModifiers, .beautify,
@@ -976,11 +975,8 @@ final class AppSettings {
     /// a Retina capture; beyond that the padding starts to dominate the image.
     static let maxExportCornerRadius: Double = 40
     static let maxExportShadowSize: Double = 40
-    /// Defaults chosen to match iShot's neutral starting point (fillet and
-    /// shadow enabled, radius 0 until the user asks for one) while keeping this
-    /// app's existing output byte-identical until a toggle is flipped.
     static let defaultExportCornerRadius: Double = 12
-    static let defaultExportShadowSize: Double = 12
+    static let defaultExportShadowSize: Double = 28
 
     /// No custom status-menu labels ship: the menu bar draws each entry's
     /// canonical `MenuBarEntry.title`. A user who renamed a row keeps their
@@ -1074,7 +1070,15 @@ final class AppSettings {
 
     // MARK: - 滚图
 
-    /// Seconds between samples. Clamped by `ScrollCaptureController`.
+    static let scrollCaptureIntervals: [TimeInterval] = [0.1, 0.2, 0.35, 0.5, 1.0]
+
+    private static func storedScrollCaptureInterval(in defaults: UserDefaults) -> TimeInterval {
+        let stored = defaults.double(forKey: Key.scrollCaptureInterval)
+        // Older plists can contain a Float; match its precision for the segmented control.
+        return scrollCaptureIntervals.first { Double(Float($0)) == stored } ?? stored
+    }
+
+    /// Seconds between checks when the page is still.
     var scrollCaptureInterval: Double {
         didSet { defaults.set(scrollCaptureInterval, forKey: Key.scrollCaptureInterval) }
     }
@@ -1368,10 +1372,6 @@ final class AppSettings {
     }
     /// 外观 → 主题 → 板块不透明度. The three vertical column cards — their coat,
     /// their depth plate and the grouped slabs / list insets nested inside them.
-    ///
-    /// Defaults to `GlassOpacityRuntime.panelDefaultValue` (the same 8 % the one
-    /// shared slider shipped with), which reproduces the pre-split card stack
-    /// exactly: an untouched install looks identical.
     var panelOpacity: Double {
         didSet {
             defaults.set(panelOpacity, forKey: Key.panelOpacity)
@@ -1412,38 +1412,21 @@ final class AppSettings {
         AppBackgroundStyle(rawValue: backgroundStyle) ?? .solid
     }
 
-    /// `light` / `dark` / `system`
-    var appearanceTheme: String {
-        didSet {
-            defaults.set(appearanceTheme, forKey: Key.appearanceTheme)
-            AppearanceRuntime.colorScheme = preferredColorScheme
-        }
-    }
-
     /// Push the current appearance into the runtime after launch.
     func applyAppearance() {
         AppearanceRuntime.useGlass = appearanceStyle == "glass"
-        AppearanceRuntime.colorScheme = preferredColorScheme
         AppearanceRuntime.monochromeIcons = monochromeIcons
         applyRuntimeDefaults()
     }
 
-    var preferredColorScheme: ColorScheme? {
-        switch appearanceTheme {
-        case "light": .light
-        case "dark": .dark
-        default: nil
-        }
-    }
-
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
+        // Older installations offered a theme selector. Backups now skip this key.
+        defaults.removeObject(forKey: "appearanceTheme")
 
         // Shipping preferences. Only keys that were never written fall back to
         // these, so a stored value — anything an existing user has ever
         // touched — always wins, and a default can move without a migration.
-        //
-        // The appearance pair ships as 液态玻璃.
         //
         // `register(defaults:)` lands in the *registration* domain, never in
         // the persistent one, so nothing is written to disk and an existing
@@ -1451,9 +1434,9 @@ final class AppSettings {
         defaults.register(defaults: [
             Key.pollInterval: 0.4,
             Key.maxItems: 1000,
-            Key.retentionDays: 30,
-            Key.ignoreConcealed: true,
-            Key.ignorePasswordManagers: true,
+            Key.retentionDays: 0,
+            Key.ignoreConcealed: false,
+            Key.ignorePasswordManagers: false,
             Key.captureImages: true,
             Key.maxImageBytes: 8 * 1024 * 1024,
             Key.autoPaste: true,
@@ -1495,8 +1478,8 @@ final class AppSettings {
             Key.fullScreenHotKeyKeyCode: Int(HotKeyConfiguration.fullScreenCapture.keyCode),
             Key.fullScreenHotKeyModifiers: Int(HotKeyConfiguration.fullScreenCapture.modifiers),
             Key.keyDisplayHotKeyEnabled: true,
-            Key.keyDisplayHotKeyKeyCode: Int(HotKeyConfiguration.unbound.keyCode),
-            Key.keyDisplayHotKeyModifiers: Int(HotKeyConfiguration.unbound.modifiers),
+            Key.keyDisplayHotKeyKeyCode: Int(HotKeyConfiguration.keyDisplay.keyCode),
+            Key.keyDisplayHotKeyModifiers: Int(HotKeyConfiguration.keyDisplay.modifiers),
             Key.capturePresetHotKeyKeyCode: Int(HotKeyConfiguration.capturePreset.keyCode),
             Key.capturePresetHotKeyModifiers: Int(HotKeyConfiguration.capturePreset.modifiers),
             Key.delayCaptureHotKeyKeyCode: Int(HotKeyConfiguration.delayCapture.keyCode),
@@ -1516,9 +1499,8 @@ final class AppSettings {
             Key.instantCaptureSound: true,
             Key.instantCaptureVisualCue: true,
             Key.instantCaptureAlsoSave: false,
-            // 相册 · 监听文件夹：off by default, and keep原文件 so turning it
-            // on never deletes anything the user did not ask to delete.
-            Key.autoImportEnabled: false,
+            // Watching starts once a user chooses their own folder.
+            Key.autoImportEnabled: true,
             Key.watchedFolderPath: "",
             Key.autoImportKeepOriginal: true,
             Key.autoImportRespectSubfolders: false,
@@ -1538,10 +1520,10 @@ final class AppSettings {
             Key.captureDirectoryPath: "~/Desktop",
             Key.captureFormat: "png",
             Key.captureSound: true,
-            Key.captureCursor: true,
-            Key.captureCornerRadiusEnabled: false,
+            Key.captureCursor: false,
+            Key.captureCornerRadiusEnabled: true,
             Key.captureCornerRadius: AppSettings.defaultExportCornerRadius,
-            Key.captureShadowEnabled: false,
+            Key.captureShadowEnabled: true,
             Key.captureShadowSize: AppSettings.defaultExportShadowSize,
             Key.showCrosshair: true,
             Key.showLoupe: true,
@@ -1557,8 +1539,7 @@ final class AppSettings {
             Key.pinCommandScrollOpacity: true,
             Key.pinScrollInverted: false,
             Key.appearanceStyle: "glass",
-            Key.backgroundStyle: "liquidGlass",
-            Key.appearanceTheme: "system",
+            Key.backgroundStyle: AppBackgroundStyle.solid.rawValue,
             Key.monochromeIcons: true,
             Key.glassOpacity: GlassOpacityRuntime.defaultValue,
             Key.panelOpacity: GlassOpacityRuntime.panelDefaultValue,
@@ -1691,8 +1672,7 @@ final class AppSettings {
         pinCommandScrollOpacity = defaults.bool(forKey: Key.pinCommandScrollOpacity)
         pinScrollInverted = defaults.bool(forKey: Key.pinScrollInverted)
         appearanceStyle = defaults.string(forKey: Key.appearanceStyle) ?? "glass"
-        backgroundStyle = defaults.string(forKey: Key.backgroundStyle) ?? "liquidGlass"
-        appearanceTheme = defaults.string(forKey: Key.appearanceTheme) ?? "system"
+        backgroundStyle = defaults.string(forKey: Key.backgroundStyle) ?? AppBackgroundStyle.solid.rawValue
         monochromeIcons = defaults.bool(forKey: Key.monochromeIcons)
         glassOpacity = Self.clampedGlassOpacity(defaults.double(forKey: Key.glassOpacity))
         panelOpacity = Self.clampedPanelOpacity(defaults.double(forKey: Key.panelOpacity))
@@ -1705,7 +1685,7 @@ final class AppSettings {
         annotationToolHotKeys = AppSettings.normalizedAnnotationToolHotKeys(
             defaults.object(forKey: Key.annotationToolHotKeys)
         )
-        scrollCaptureInterval = defaults.double(forKey: Key.scrollCaptureInterval)
+        scrollCaptureInterval = Self.storedScrollCaptureInterval(in: defaults)
         scrollCaptureMaxFrames = defaults.integer(forKey: Key.scrollCaptureMaxFrames)
         scrollCaptureShowsHUD = defaults.bool(forKey: Key.scrollCaptureShowsHUD)
         ocrLanguage = defaults.string(forKey: Key.ocrLanguage) ?? "zh+en"
@@ -1813,6 +1793,8 @@ final class AppSettings {
         Key.togglePinsHotKeyKeyCode, Key.togglePinsHotKeyModifiers,
         Key.openPinsHotKeyKeyCode, Key.openPinsHotKeyModifiers,
         Key.instantCaptureSound, Key.instantCaptureVisualCue, Key.instantCaptureAlsoSave,
+        Key.autoImportEnabled, Key.autoImportKeepOriginal, Key.autoImportRespectSubfolders,
+        Key.autoImportOnlyImages, Key.autoImportOpenPanel,
         Key.recordingFormat, Key.recordingFrameRate, Key.recordingBitrate, Key.recordingMicrophone,
         Key.colorPickerFormat, Key.keyDisplayEnabled, Key.keyDisplayPosition, Key.keyDisplayDuration,
         Key.cameraOverlayEnabled, Key.cameraOverlayPosition, Key.cameraOverlaySize,
@@ -1825,7 +1807,7 @@ final class AppSettings {
         Key.showInDock, Key.menuBarIconVisible,
         Key.menuBarItemOrder, Key.menuBarHiddenItems, Key.menuBarCustomTitles,
         Key.pinScrollZoom, Key.pinCommandScrollOpacity, Key.pinScrollInverted,
-        Key.appearanceStyle, Key.backgroundStyle, Key.appearanceTheme, Key.monochromeIcons,
+        Key.appearanceStyle, Key.backgroundStyle, Key.monochromeIcons,
         Key.glassOpacity, Key.panelOpacity, Key.defaultCaptureMode,
         Key.annotationColorHex, Key.annotationLineWidth, Key.annotationFontSize,
         Key.annotationHiddenTools, Key.annotationToolOrder,
@@ -1846,6 +1828,7 @@ final class AppSettings {
         captureImages = defaults.bool(forKey: Key.captureImages)
         maxImageBytes = defaults.integer(forKey: Key.maxImageBytes)
         autoPaste = defaults.bool(forKey: Key.autoPaste)
+        ignoredBundleIDs = Set(defaults.stringArray(forKey: Key.ignoredBundleIDs) ?? Self.knownPasswordManagers)
         hotKeyEnabled = defaults.bool(forKey: Key.hotKeyEnabled)
         hotKeyKeyCode = defaults.integer(forKey: Key.hotKeyKeyCode)
         hotKeyModifiers = defaults.integer(forKey: Key.hotKeyModifiers)
@@ -1951,8 +1934,7 @@ final class AppSettings {
         pinCommandScrollOpacity = defaults.bool(forKey: Key.pinCommandScrollOpacity)
         pinScrollInverted = defaults.bool(forKey: Key.pinScrollInverted)
         appearanceStyle = defaults.string(forKey: Key.appearanceStyle) ?? "glass"
-        backgroundStyle = defaults.string(forKey: Key.backgroundStyle) ?? "liquidGlass"
-        appearanceTheme = defaults.string(forKey: Key.appearanceTheme) ?? "system"
+        backgroundStyle = defaults.string(forKey: Key.backgroundStyle) ?? AppBackgroundStyle.solid.rawValue
         monochromeIcons = defaults.bool(forKey: Key.monochromeIcons)
         glassOpacity = Self.clampedGlassOpacity(defaults.double(forKey: Key.glassOpacity))
         panelOpacity = Self.clampedPanelOpacity(defaults.double(forKey: Key.panelOpacity))
@@ -1965,7 +1947,7 @@ final class AppSettings {
         annotationToolHotKeys = AppSettings.normalizedAnnotationToolHotKeys(
             defaults.object(forKey: Key.annotationToolHotKeys)
         )
-        scrollCaptureInterval = defaults.double(forKey: Key.scrollCaptureInterval)
+        scrollCaptureInterval = Self.storedScrollCaptureInterval(in: defaults)
         scrollCaptureMaxFrames = defaults.integer(forKey: Key.scrollCaptureMaxFrames)
         scrollCaptureShowsHUD = defaults.bool(forKey: Key.scrollCaptureShowsHUD)
         ocrLanguage = defaults.string(forKey: Key.ocrLanguage) ?? "zh+en"

@@ -58,7 +58,7 @@ enum OverlaySelfTest {
     }
 
     static var isOffscreenOnly: Bool {
-        isRequested && ["capture-appearance", "capture-offscreen", "scroll-appearance", "window-crop-offscreen"].contains(environment["UNSEEN_OVERLAY_TEST_FOCUS"] ?? "")
+        isRequested && ["appearance-offscreen", "capture-appearance", "capture-offscreen", "scroll-appearance", "window-crop-offscreen"].contains(environment["UNSEEN_OVERLAY_TEST_FOCUS"] ?? "")
     }
 
     @discardableResult
@@ -86,6 +86,18 @@ enum OverlaySelfTest {
         AppearanceRuntime.backgroundStyle = .solid
 
         let focused = environment["UNSEEN_OVERLAY_TEST_FOCUS"]
+        if focused == "appearance-offscreen" {
+            runWindowChromeTests()
+            runPinToolbarTests()
+            runPanelCapsuleTests(into: outputDirectory)
+            runHoverHighlightTests(into: outputDirectory)
+            runPreviewPlateTests(into: outputDirectory)
+            runAppearanceTopicTests()
+            runGlassSurfaceTests(into: outputDirectory)
+            check("appearance: all fixtures stayed off the desktop",
+                  NSApp.activationPolicy() == .prohibited && !NSApp.windows.contains { $0.isVisible })
+            return result()
+        }
         if focused == "window-crop-offscreen" {
             runWindowCropOffscreenTests()
             check("window-crop: the harness is prohibited from activating and has no visible windows",
@@ -93,6 +105,11 @@ enum OverlaySelfTest {
             return result()
         }
         if focused == "capture-offscreen" {
+            runCameraPlacementTests()
+            runFactoryProfileTests(into: outputDirectory)
+            runShadowContourTests()
+            await runWindowContourDeliveryTests(into: outputDirectory)
+            runLongShadowExportTest()
             runClipboardPanelFocusTests()
             runShortcutProfileTests()
             runAnnotationToolShortcutTests(into: outputDirectory)
@@ -100,6 +117,7 @@ enum OverlaySelfTest {
             runSmallSelectionTests()
             runPresetSizeTests()
             runWindowCropOffscreenTests()
+            await runPointerTrackingTests()
             await runScrollFrameOutputTests()
             runCaptureToolbarLayoutTests(into: outputDirectory)
             runCaptureEditorRegressions(into: outputDirectory)
@@ -115,6 +133,7 @@ enum OverlaySelfTest {
             runCaptureToolbarLayoutTests(into: outputDirectory)
             runCaptureEditorRegressions(into: outputDirectory)
             runLoupeTests(into: outputDirectory)
+            runScreenshotWorkspaceTests(into: outputDirectory)
             return result()
         }
         if focused == "region-delivery" {
@@ -221,6 +240,8 @@ enum OverlaySelfTest {
         runPresetSizeTests()
         runBeautifyTests(into: outputDirectory)
         runExportDecorationTests(into: outputDirectory)
+        runShadowContourTests()
+        runLongShadowExportTest()
     }
 
     private static func result() -> Int32 {
@@ -741,8 +762,8 @@ enum OverlaySelfTest {
             "order=\(CaptureToolbarAction.allCases.map(\.rawValue))"
         )
         check(
-            "\(name): nine primary tools, undo and direct export commands",
-            overlay.toolbarToolFramesForTesting().count == 9
+            "\(name): all configured tools, undo and direct export commands",
+            overlay.toolbarToolFramesForTesting().map(\.tool) == AnnotationToolbarLayout.visibleTools
                 && overlay.toolbarHistoryFramesForTesting().count == 1
                 && actionFrames.count == 5,
             "tools=\(overlay.toolbarToolFramesForTesting().count) "
@@ -750,7 +771,7 @@ enum OverlaySelfTest {
                 + "actions=\(actionFrames.count)"
         )
         check(
-            "\(name): 另存为 moved into the ⋯ menu",
+            "\(name): 另存为 is available in the toolbar context menu",
             overlay.toolbarMoreMenuTitlesForTesting.contains("另存为…")
                 && !actionFrames.contains { $0.action == .saveAs },
             "menu=\(overlay.toolbarMoreMenuTitlesForTesting) "
@@ -795,8 +816,8 @@ enum OverlaySelfTest {
                 "highlighter=\(highlighter.effectiveLineWidth) pencil=\(pencil.effectiveLineWidth)"
             )
             check(
-                "\(name): highlighter translucent",
-                highlighter.effectiveAlpha > 0 && highlighter.effectiveAlpha <= 0.5,
+                "\(name): a stored highlighter keeps its explicit 35% opacity",
+                abs(highlighter.effectiveAlpha - 0.35) < 0.001,
                 "alpha=\(highlighter.effectiveAlpha)"
             )
         } else {
@@ -918,16 +939,16 @@ enum OverlaySelfTest {
         // The strip got two groups wider; it must still fit the screen.
         check(
             "toolbar width fits the render canvas",
-            CaptureToolbarView.width <= canvasSize.width - 16,
-            "width=\(number(CaptureToolbarView.width)) canvas=\(number(canvasSize.width))"
+            overlay.toolbarFrameForTesting.width <= canvasSize.width - 8,
+            "width=\(number(overlay.toolbarFrameForTesting.width)) canvas=\(number(canvasSize.width))"
         )
 
         // The twelve tool buttons and the two history buttons must be present,
         // non-overlapping, and hit-test to themselves.
         let toolFrames = overlay.toolbarToolFramesForTesting()
-        check("toolbar: the primary strip matches the editor’s drawing order", toolFrames.map(\.tool) == CaptureToolbarView.compactTools)
-        check("toolbar: extra tools remain in the menu", overlay.toolbarMoreMenuTitlesForTesting.contains("序号")
-              && overlay.toolbarMoreMenuTitlesForTesting.contains("贴纸"))
+        check("toolbar: the primary strip follows the configured drawing order", toolFrames.map(\.tool) == AnnotationToolbarLayout.visibleTools)
+        check("toolbar: counter and sticker are direct tools", toolFrames.contains { $0.tool == .counter }
+              && toolFrames.contains { $0.tool == .sticker })
         for item in toolFrames {
             let point = CGPoint(x: item.frame.midX, y: item.frame.midY)
             let target = overlay.hitTest(point) as? CaptureToolbarToolButton
@@ -962,6 +983,11 @@ enum OverlaySelfTest {
     // MARK: - C2. Annotation tool shortcuts (overlay-local, settings-driven)
 
     private static func runShortcutProfileTests() {
+        check("shortcuts: recording is first in the tools group",
+              HotKeyGroup.tools.members == [.record, .ocr, .colorPicker, .keyDisplay])
+        check("shortcuts: scrolling capture sits between full screen and instant capture",
+              HotKeyGroup.capture.members == [.region, .window, .capturePreset, .fullScreen,
+                                              .scroll, .instantWindow, .instantFullScreen, .beautify])
         let name = "UnseenShortcutProfile-\(UUID().uuidString)"
         guard let defaults = UserDefaults(suiteName: name) else {
             check("shortcut-profile: isolated defaults are available", false)
@@ -971,10 +997,15 @@ enum OverlaySelfTest {
 
         let settings = AppSettings(defaults: defaults)
         let expected: [HotKeyBindingID: String] = [
-            .region: "⌥A", .instantWindow: "⌥S", .capturePreset: "⌥D", .delayCapture: "⌥F",
-            .record: "⌥Q", .ocr: "⌥O", .fullScreen: "⌥W", .pinClipboard: "⌥Z",
-            .togglePins: "⌥C", .openPins: "⌥X", .openPanel: "⌘P", .pin: "⇧⌘P", .multiWindow: "⌃⌥⌘M"
+            .region: "⌥A", .window: "⌥S", .capturePreset: "⌥D", .fullScreen: "⌥F",
+            .scroll: "⌥Z", .instantWindow: "⌥X", .instantFullScreen: "⌥C", .beautify: "⌥V",
+            .record: "⌥Q", .ocr: "⌥W", .colorPicker: "⌥E", .keyDisplay: "⌥R",
+            .openPanel: "⌘P", .pin: "⇧⌘P"
         ]
+        check("capture defaults: cursor, decoration, sampling interval and portable folder",
+              !settings.captureCursor && settings.captureCornerRadiusEnabled && settings.exportCornerRadius == 12
+                  && settings.captureShadowEnabled && settings.exportShadowSize == 28
+                  && settings.scrollCaptureInterval == 0.35 && settings.captureDirectoryPath == "~/Desktop")
         func activeBindings(_ settings: AppSettings) -> [HotKeyBindingID: String] {
             var result: [HotKeyBindingID: String] = [:]
             for id in HotKeyBindingID.allCases where id.isGlobal {
@@ -987,24 +1018,31 @@ enum OverlaySelfTest {
         }
         check("shortcut-profile: factory globals match the configured profile and Unseen-only actions",
               activeBindings(settings) == expected, "registered=\(activeBindings(settings))")
-        let digit = HotKeyConfiguration.annotationTool(.rectangle)
+        let digit = HotKeyConfiguration(keyCode: UInt32(kVK_ANSI_3), modifiers: 0)
         check("shortcut-profile: bare annotation numbers cannot register as global shortcuts",
               digit.isAnnotationShortcut && AppSettings.registeredConfiguration(enabled: true, digit) == nil
                   && !HotKeyConfiguration.unbound.isAnnotationShortcut)
         settings.ocrHotKeyKeyCode = Int(kVK_ANSI_9)
         settings.ocrHotKeyModifiers = Int(controlKey | cmdKey)
-        settings.pinClipboardHotKeyKeyCode = Int(HotKeyConfiguration.unbound.keyCode)
-        settings.pinClipboardHotKeyModifiers = 0
+        settings.instantFullScreenHotKeyKeyCode = Int(HotKeyConfiguration.unbound.keyCode)
+        settings.instantFullScreenHotKeyModifiers = 0
         settings.recordHotKeyEnabled = false
         settings.setAnnotationToolConfiguration(.unbound, for: .rectangle)
+        settings.captureDirectoryPath = "/example/screenshots"
+        settings.captureShadowEnabled = false
+        defaults.set(Float(0.35), forKey: AppSettings.Key.scrollCaptureInterval)
         let reopened = AppSettings(defaults: defaults)
+        check("capture defaults: existing folder and decoration override survive a reload",
+              reopened.captureDirectoryPath == "/example/screenshots" && !reopened.captureShadowEnabled)
+        check("capture defaults: the previously stored Float selects the 0.35-second segment",
+              reopened.scrollCaptureInterval == 0.35)
         check("shortcut-profile: reopening preserves a custom binding, explicit clears and a disabled shortcut",
               reopened.ocrHotKeyConfiguration == HotKeyConfiguration(keyCode: UInt32(kVK_ANSI_9), modifiers: UInt32(controlKey | cmdKey))
-                  && reopened.pinClipboardHotKeyConfiguration == .unbound && !reopened.recordHotKeyEnabled
+                  && reopened.instantFullScreenHotKeyConfiguration == .unbound && !reopened.recordHotKeyEnabled
                   && reopened.annotationToolConfiguration(.rectangle) == .unbound)
-        reopened.restoreDefaultHotKey(.pinClipboard)
+        reopened.restoreDefaultHotKey(.instantFullScreen)
         check("shortcut-profile: restoring one shortcut preserves custom keys on unrelated actions",
-              reopened.pinClipboardHotKeyConfiguration == .pinClipboard
+              reopened.instantFullScreenHotKeyConfiguration == .instantFullScreen
                   && reopened.ocrHotKeyConfiguration != .ocr && reopened.annotationToolConfiguration(.rectangle) == .unbound)
         reopened.restoreDefaultHotKeys()
         var expectedAfterReset = expected
@@ -1055,33 +1093,39 @@ enum OverlaySelfTest {
         overlay.keyDown(with: digitEvent(0))
         overlay.applySelectionForTesting(CGRect(x: 200, y: 200, width: 400, height: 300))
 
-        let tools: [AnnotationTool] = [.rectangle, .ellipse, .line, .arrow, .pencil, .mosaic, .text, .note, .highlighter]
-        for (index, tool) in tools.enumerated() {
-            overlay.keyDown(with: digitEvent(index + 1))
-            check("tool hotkey: selected region maps \(index + 1) to \(tool.title)",
+        let digits: [(Int, AnnotationTool)] = [
+            (1, .move), (2, .arrow), (3, .rectangle), (4, .ellipse), (5, .line),
+            (6, .pencil), (7, .highlighter), (8, .mosaic), (9, .text), (0, .note)
+        ]
+        func commandDigit(_ digit: Int) -> NSEvent {
+            keyEvent(keyCode: digitEvent(digit).keyCode, modifiers: .command, characters: String(digit))
+        }
+        for (digit, tool) in digits {
+            overlay.keyDown(with: commandDigit(digit))
+            check("tool hotkey: selected region maps ⌘\(digit) to \(tool.title)",
                   overlay.currentToolForTesting == tool && overlay.lockedAspectForTesting == nil)
         }
 
+        // Bare numbers remain available to users who configured them in a previous version.
         settings.setAnnotationToolConfiguration(
-            HotKeyConfiguration(keyCode: UInt32(kVK_ANSI_P), modifiers: UInt32(optionKey)), for: .pencil
+            HotKeyConfiguration(keyCode: UInt32(kVK_ANSI_5), modifiers: 0), for: .pencil
         )
-        overlay.keyDown(with: keyEvent(keyCode: UInt16(kVK_ANSI_P), modifiers: .option))
-        check("tool hotkey: rebinding the pencil changes the live editor", overlay.currentToolForTesting == .pencil)
+        overlay.keyDown(with: digitEvent(5))
+        check("tool hotkey: a custom bare digit selects a tool inside the crop", overlay.currentToolForTesting == .pencil)
         settings.setAnnotationToolConfiguration(.unbound, for: .pencil)
-        overlay.keyDown(with: digitEvent(4))
+        overlay.keyDown(with: commandDigit(2))
         let crop = overlay.selectionRectForTesting
-        overlay.keyDown(with: keyEvent(keyCode: UInt16(kVK_ANSI_P), modifiers: .option))
         overlay.keyDown(with: digitEvent(5))
         check("tool hotkey: clearing the pencil leaves the current tool and crop intact",
               overlay.currentToolForTesting == .arrow && overlay.selectionRectForTesting == crop
                   && overlay.lockedAspectForTesting == nil)
         settings.resetAnnotationToolHotKeys()
-        overlay.keyDown(with: digitEvent(5))
-        check("tool hotkey: resetting restores bare 5 for the pencil", overlay.currentToolForTesting == .pencil)
+        overlay.keyDown(with: commandDigit(6))
+        check("tool hotkey: resetting restores ⌘6 for the pencil", overlay.currentToolForTesting == .pencil)
 
         let shot = makeOverlay(settings: settings)
         shot.applySelectionForTesting(CGRect(x: 360, y: 240, width: 720, height: 440))
-        shot.keyDown(with: digitEvent(4))
+        shot.keyDown(with: commandDigit(2))
         let canvas = TestCanvasView(frame: CGRect(origin: .zero, size: canvasSize))
         canvas.addSubview(shot)
         shot.layoutSubtreeIfNeeded()
@@ -1285,6 +1329,14 @@ enum OverlaySelfTest {
                 view.selectionHandleCentresForTesting.count == 8 && view.isToolbarVisibleForTesting &&
                 view.armedWindowIDForTesting == nil && !view.isWindowHighlightVisibleForTesting &&
                 windows.isEmpty && exported.isEmpty)
+        check("window-crop: a full selection resolves the original window",
+              view.wholeWindowID(for: rect) == 5150)
+        let covering = WindowCandidate(windowNumber: 5151, bounds: CGRect(x: 300, y: 270, width: 80, height: 80),
+                                       layer: 0, ownerPID: 2, ownerName: "Cover", isOwnedBySelf: false)
+        view.setWindowPickCandidatesForTesting([covering, window])
+        check("window-crop: a smaller floating window does not replace the exact window selection",
+              view.wholeWindowID(for: rect) == 5150)
+        view.setWindowPickCandidatesForTesting([window])
         view.mouseMoved(with: event(.mouseMoved, at: CGPoint(x: 14, y: 14)))
         click(view, at: point)
         check("window-crop: moving away and a later single click inside preserve the crop",
@@ -1293,6 +1345,7 @@ enum OverlaySelfTest {
         let moved = rect.offsetBy(dx: 44, dy: -28)
         check("window-crop: dragging the interior moves the whole crop", view.selectionRectForTesting == moved,
               format(view.selectionRectForTesting))
+        check("window-crop: an adjusted selection keeps its screen pixels", view.wholeWindowID(for: moved) == nil)
         drag(view, from: CGPoint(x: moved.maxX, y: moved.maxY), to: CGPoint(x: moved.maxX + 52, y: moved.maxY + 42))
         let resized = CGRect(origin: moved.origin, size: CGSize(width: moved.width + 52, height: moved.height + 42))
         check("window-crop: a corner handle changes both sides", view.selectionRectForTesting == resized,
@@ -1325,6 +1378,243 @@ enum OverlaySelfTest {
         check("window-crop: Return on the recording entry starts recording", recordActions == [.record])
         check("window-crop: all interaction surfaces were detached views",
               view.window == nil && dedicated.window == nil && recording.window == nil)
+    }
+
+    private static func runPointerTrackingTests() async {
+        let frame = CGRect(x: 0, y: 0, width: 3456, height: 2234)
+        runCrosshairLayerTests()
+        runCapturePointerModeTests()
+
+        let left = WindowCandidate(windowNumber: 71, bounds: CGRect(x: 0, y: 0, width: 150, height: 160),
+                                   layer: 1, ownerPID: 1, ownerName: "Fixture", isOwnedBySelf: false)
+        let right = WindowCandidate(windowNumber: 72, bounds: left.bounds.offsetBy(dx: 150, dy: 0),
+                                    layer: 1, ownerPID: 1, ownerName: "Fixture", isOwnedBySelf: false)
+        let stack = OverlayWindowStack(candidates: [left, right], menubarHeights: [], visibleIDs: [71, 72])
+        let leftPoint = CGPoint(x: left.bounds.midX, y: left.bounds.midY)
+        let rightPoint = CGPoint(x: right.bounds.midX, y: right.bounds.midY)
+        enum Transition: CaseIterable { case move, exit, press, selection, cancel, record }
+        for transition in Transition.allCases {
+            let (started, signal) = AsyncStream<Void>.makeStream()
+            let resume = DispatchSemaphore(value: 0)
+            let probes = OSAllocatedUnfairLock(initialState: [Int]())
+            let picker = WindowHoverPicker(read: { _, _ in
+                signal.yield(())
+                signal.finish()
+                guard !Thread.isMainThread, resume.wait(timeout: .now() + 5) == .success else { return nil }
+                return stack
+            }, measure: { candidate in
+                probes.withLock { $0.append(candidate.windowNumber) }
+                return Thread.isMainThread ? .empty : .content(candidate.bounds)
+            }, clock: { 1 })
+            let view = CaptureOverlayView(frame: left.bounds.union(right.bounds), mode: .region,
+                                          showCrosshair: true, rendersOffscreen: true, recordingMode: transition == .record)
+            view.setHoverPickerForTesting(picker)
+            view.mouseMoved(with: event(.mouseMoved, at: leftPoint))
+            let task = view.hoverTaskForTesting
+            for await _ in started { break }
+            switch transition {
+            case .move:
+                for step in 0..<80 {
+                    view.mouseMoved(with: event(.mouseMoved, at: CGPoint(x: CGFloat(step) + 15, y: 60)))
+                }
+                view.mouseMoved(with: event(.mouseMoved, at: rightPoint))
+                check("pointer: guides reach the latest mouse event while the window query is blocked",
+                      view.crosshairPointForTesting == rightPoint && view.windowHighlightRectForTesting == nil)
+            case .exit: view.mouseExited(with: event(.mouseMoved, at: leftPoint))
+            case .press: view.mouseDown(with: event(.leftMouseDown, at: leftPoint))
+            case .selection: view.applySelectionForTesting(CGRect(x: 10, y: 20, width: 60, height: 90))
+            case .cancel: view.keyDown(with: keyEvent(keyCode: 53, modifiers: []))
+            case .record: view.beginRecordingUIForTesting()
+            }
+            resume.signal()
+            await task?.value
+            if transition == .move {
+                check("pointer: overlapping hover input consumes only the latest queued point",
+                      view.windowHighlightRectForTesting == right.bounds && probes.withLock { $0 } == [71, 72])
+                let again = await picker.pick(at: rightPoint, screenFrame: view.bounds, primaryHeight: view.bounds.height,
+                                              ownWindows: [])
+                check("pointer: a cached layered window needs no repeat bitmap measurement",
+                      again?.target?.candidate.windowNumber == 72 && probes.withLock { $0 } == [71, 72])
+            } else {
+                check("pointer: a late hover result cannot reappear after \(transition)",
+                      view.windowHighlightRectForTesting == nil && view.hoverTaskForTesting == nil)
+            }
+        }
+        let dedicated = CaptureOverlayView(frame: frame, mode: .region, showCrosshair: true,
+                                          rendersOffscreen: true, startsInWindowPick: true)
+        dedicated.setWindowPickCandidatesForTesting(stack.candidates)
+        dedicated.mouseMoved(with: event(.mouseMoved, at: leftPoint))
+        var confirmed: CGWindowID?
+        dedicated.onWindowPicked = { id, _ in confirmed = id }
+        dedicated.setHoverPickerForTesting(WindowHoverPicker(read: { _, _ in stack }, measure: { .content($0.bounds) }))
+        dedicated.mouseMoved(with: event(.mouseMoved, at: rightPoint))
+        dedicated.pressReturnForTesting()
+        check("pointer: Return immediately after crossing windows confirms the current pointer target", confirmed == 72)
+
+        // Exit and re-enter within the same run-loop turn. The cancelled
+        // task never started and must not consume its successor's point.
+        dedicated.mouseMoved(with: event(.mouseMoved, at: rightPoint))
+        dedicated.mouseExited(with: event(.mouseMoved, at: rightPoint))
+        dedicated.mouseMoved(with: event(.mouseMoved, at: leftPoint))
+        await dedicated.hoverTaskForTesting?.value
+        check("pointer: immediately re-entering restores the highlight at the new point",
+              dedicated.windowHighlightRectForTesting == left.bounds)
+
+        let snapping = CaptureOverlayView(frame: frame, mode: .region, showCrosshair: true, rendersOffscreen: true)
+        snapping.setWindowPickCandidatesForTesting([left])
+        let pointer = CGPoint(x: left.bounds.maxX - 2, y: left.bounds.maxY - 2)
+        snapping.mouseDown(with: event(.leftMouseDown, at: CGPoint(x: 22, y: 24)))
+        snapping.mouseDragged(with: event(.leftMouseDragged, at: pointer))
+        check("pointer: the live cross stays on the pointer as the selection snaps to an edge",
+              snapping.crosshairPointForTesting == pointer && snapping.selectionRectForTesting.maxX == left.bounds.maxX)
+    }
+
+    private static func runCrosshairLayerTests() {
+        let view = CrosshairView(frame: CGRect(x: 0, y: 0, width: 320, height: 196))
+        let guide = view.guideLayerForTesting
+        let cursor = view.cursorLayerForTesting
+        let clip = view.guideClipLayerForTesting
+        let old = CGPoint(x: 36, y: 49)
+        let latest = CGPoint(x: 261, y: 132)
+        view.point = old
+        view.exclusionRects = [CGRect(x: 8, y: 14, width: 34, height: 15)]
+        let mask = clip.mask
+        for step in 0..<64 {
+            view.point = CGPoint(x: (step * 111) % 315, y: (step * 61) % 193)
+        }
+        view.point = latest
+        view.point = latest
+        let native = NSCursor.crosshair
+        let hotspot = CGPoint(x: native.hotSpot.x, y: native.image.size.height - native.hotSpot.y)
+        check("pointer: the cursor glyph and guides stay on the same latest hotspot after rapid input",
+              !cursor.isHidden && cursor.contents != nil && cursor.bounds.size == native.image.size
+                && guide.position == latest
+                && cursor.convert(hotspot, to: clip) == latest)
+        check("pointer: moving reuses the same visible guides, glyph and chrome mask without animation",
+              guide === view.guideLayerForTesting && cursor === view.cursorLayerForTesting
+                && mask != nil && clip.mask === mask
+                && [guide, cursor, clip].allSatisfy { $0.animationKeys()?.isEmpty != false })
+
+        func hasInk(_ bitmap: (image: CGImage, bytes: [UInt8], width: Int, height: Int), _ point: CGPoint) -> Bool {
+            let scale = CGFloat(bitmap.width) / view.bounds.width
+            let x = Int((point.x * scale).rounded())
+            let y = Int(((view.bounds.maxY - point.y) * scale).rounded())
+            return luminance(bitmap.bytes, width: bitmap.width, x: x, y: y) > 24
+        }
+        func axesDrawn(horizontal: Bool, vertical: Bool) -> Bool {
+            guard let bitmap = renderInk(view, scale: 2, ground: .black) else { return false }
+            return hasInk(bitmap, CGPoint(x: 24, y: latest.y)) == horizontal
+                && hasInk(bitmap, CGPoint(x: latest.x, y: 32)) == vertical
+                && !hasInk(bitmap, CGPoint(x: old.x, y: 32))
+                && !hasInk(bitmap, CGPoint(x: 24, y: old.y))
+        }
+        check("pointer: both guides reach the new position and leave no trace at the previous position",
+              axesDrawn(horizontal: true, vertical: true))
+        view.trackingAxes = .vertical
+        check("pointer: the vertical guide can move by itself", axesDrawn(horizontal: false, vertical: true))
+        view.trackingAxes = .horizontal
+        check("pointer: the horizontal guide can move by itself", axesDrawn(horizontal: true, vertical: false))
+
+        view.trackingAxes = .both
+        view.showsTrackingCursor = false
+        if let guides = renderInk(view, scale: 2, ground: .black) {
+            check("pointer: both guides run through the hotspot when the cursor glyph is disabled",
+                  cursor.isHidden && hasInk(guides, latest)
+                    && hasInk(guides, CGPoint(x: latest.x - 3, y: latest.y))
+                    && hasInk(guides, CGPoint(x: latest.x, y: latest.y + 3)))
+        } else {
+            check("pointer: the guides alone can be rendered", false)
+        }
+        view.exclusionRects = [CGRect(x: latest.x - 8, y: 30, width: 16, height: 30),
+                               CGRect(x: latest.x - 8, y: 50, width: 16, height: 25)]
+        if let masked = renderInk(view, scale: 2, ground: .black) {
+            check("pointer: toolbar and chip clip their union without restoring ink where they overlap",
+                  [35, 55, 65].allSatisfy { !hasInk(masked, CGPoint(x: latest.x, y: $0)) }
+                    && hasInk(masked, CGPoint(x: latest.x, y: 90)))
+        } else {
+            check("pointer: the clipped guides can be rendered", false)
+        }
+        view.showsTrackingCursor = true
+        let box = CGRect(x: 32, y: 40, width: 180, height: 80)
+        view.frozenRect = box
+        check("pointer: frozen guides meet at the selection corner without another cursor glyph",
+              guide.position == CGPoint(x: box.maxX, y: box.maxY) && cursor.isHidden)
+        view.frozenRect = nil
+        view.point = nil
+        guard let cleared = renderInk(view, scale: 2, ground: .black) else {
+            check("pointer: leaving removes both guides and the cursor glyph", false)
+            return
+        }
+        check("pointer: leaving removes both guides and the cursor glyph",
+              !hasInk(cleared, latest) && !hasInk(cleared, CGPoint(x: latest.x, y: 32))
+                && !hasInk(cleared, CGPoint(x: 24, y: latest.y)))
+    }
+
+    private static func runCapturePointerModeTests() {
+        let canvas = CGRect(x: 0, y: 0, width: 1000, height: 760)
+        let a = CGPoint(x: 210, y: 180)
+        let b = CGPoint(x: 810, y: 500)
+        func surface(guides: Bool = true, recording: Bool = false) -> CaptureOverlayView {
+            CaptureOverlayView(frame: canvas, mode: .region, showCrosshair: guides, rendersOffscreen: true,
+                               windowPickEnabled: false, recordingMode: recording)
+        }
+        let view = surface()
+        view.mouseMoved(with: event(.mouseMoved, at: a))
+        check("pointer: tracking uses one overlay cursor", view.cursorModeForTesting == .overlay)
+        view.mouseDown(with: event(.leftMouseDown, at: a))
+        view.mouseDragged(with: event(.leftMouseDragged, at: b))
+        check("pointer: the active selection drag owns the moving cursor", view.cursorModeForTesting == .overlay)
+        view.mouseUp(with: event(.leftMouseUp, at: b))
+        let center = CGPoint(x: (a.x + b.x) / 2, y: (a.y + b.y) / 2)
+        view.mouseMoved(with: event(.mouseMoved, at: center))
+        check("pointer: releasing restores an independent arrow and pins both guides to the selection",
+              view.cursorModeForTesting == .arrow && view.isCrosshairFrozenForTesting
+                && view.crosshairPointForTesting == b)
+        view.selectToolForTesting(.text)
+        view.mouseMoved(with: event(.mouseMoved, at: center))
+        check("pointer: editing text uses the I-beam", view.cursorModeForTesting == .iBeam)
+        let toolbar = view.toolbarFrameForTesting
+        view.mouseMoved(with: event(.mouseMoved, at: CGPoint(x: toolbar.midX, y: toolbar.midY)))
+        check("pointer: the annotation toolbar uses the normal arrow", view.cursorModeForTesting == .arrow)
+
+        let box = CGRect(x: a.x, y: a.y, width: b.x - a.x, height: b.y - a.y)
+        for (grip, horizontal, vertical) in [
+            (CGPoint(x: a.x, y: center.y), false, true), (CGPoint(x: b.x, y: center.y), false, true),
+            (CGPoint(x: center.x, y: a.y), true, false), (CGPoint(x: center.x, y: b.y), true, false),
+            (b, true, true)
+        ] {
+            let resize = surface()
+            resize.applySelectionForTesting(box)
+            resize.mouseDown(with: event(.leftMouseDown, at: grip))
+            let moved = CGPoint(x: grip.x + 22, y: grip.y - 18)
+            resize.mouseDragged(with: event(.leftMouseDragged, at: moved))
+            let arms = resize.crosshairArmsForTesting
+            check("pointer: the active grip at \(grip) uses its resizing axes through the pointer",
+                  resize.cursorModeForTesting == .overlay
+                    && arms.contains { $0.0.y == moved.y && $0.1.y == moved.y } == horizontal
+                    && arms.contains { $0.0.x == moved.x && $0.1.x == moved.x } == vertical)
+        }
+
+        let off = surface(guides: false)
+        off.mouseMoved(with: event(.mouseMoved, at: a))
+        check("pointer: disabling guides keeps the native aiming cursor",
+              !off.isCrosshairVisibleForTesting && off.cursorModeForTesting == .crosshair)
+        let scroll = surface()
+        scroll.onStartScroll = { _ in }
+        drag(scroll, from: a, to: b)
+        scroll.keyDown(with: keyEvent(keyCode: 1, modifiers: [], characters: "s"))
+        check("pointer: live scrolling releases the cursor to the page",
+              scroll.isScrollActiveForTesting && scroll.cursorModeForTesting == .arrow)
+        let recording = surface(recording: true)
+        drag(recording, from: a, to: b)
+        recording.beginRecordingUIForTesting()
+        check("pointer: recording releases the cursor to the recorded app", recording.cursorModeForTesting == .arrow)
+
+        let exiting = surface()
+        exiting.mouseMoved(with: event(.mouseMoved, at: a))
+        exiting.mouseExited(with: event(.mouseMoved, at: b))
+        check("pointer: leaving the overlay restores a visible system pointer",
+              exiting.cursorModeForTesting != .overlay && exiting.crosshairPointForTesting == nil)
     }
 
     // MARK: - C3. The loupe
@@ -3332,11 +3622,6 @@ enum OverlaySelfTest {
             "size=\(NSStringFromSize(clampedSize))"
         )
         if let window = controller.window, let view = window.contentView {
-            // The offscreen renderer has no glass backdrop, so a dark-mode
-            // window would draw white text on transparency and the PNG would
-            // look empty. Render this one verification image in light mode,
-            // where the selectable NSTextView is legible on white.
-            window.appearance = NSAppearance(named: .aqua)
             controller.prepareContentForTesting()
             if let representation = view.bitmapImageRepForCachingDisplay(in: view.bounds) {
                 view.cacheDisplay(in: view.bounds, to: representation)
@@ -3346,7 +3631,6 @@ enum OverlaySelfTest {
                     copyToVerification(png, named: "ocr-05-result-window.png")
                 }
             }
-            window.appearance = nil
         }
 
         let pasteboard = NSPasteboard(
@@ -3380,8 +3664,8 @@ enum OverlaySelfTest {
         multiBarcode.close()
 
         // Persisted OCR hotkey: same shape as the screenshot hotkey.
-        check("ocr hotkey: the configured profile uses Option-O",
-              HotKeyConfiguration.ocr.displayString == "⌥O")
+        check("ocr hotkey: the configured profile uses Option-W",
+              HotKeyConfiguration.ocr.displayString == "⌥W")
         check(
             "ocr hotkey: action raw value is 4",
             HotKeyAction.ocr.rawValue == 4
@@ -5005,12 +5289,9 @@ enum OverlaySelfTest {
                 drive: .auto, secondsSinceGrowth: 0.2
             )
         )
-        // Sampling has to outrun the page: at iShot's observed ~1500 pt/s a
-        // 0.35 s interval moves more than one screen and the overlap is gone.
         check(
-            "scroll: sampling is fast enough for a fast flick",
-            ScrollCaptureController.defaultInterval <= 0.15
-                && ScrollCaptureController.defaultInterval >= 0.05,
+            "scroll: idle heartbeat uses the configured 0.35-second default",
+            ScrollCaptureController.defaultInterval == 0.35,
             "interval=\(ScrollCaptureController.defaultInterval)"
         )
 
@@ -6728,7 +7009,7 @@ enum OverlaySelfTest {
             "outside: cancelling brings the tracking crosshair back",
             !overlay.isCrosshairFrozenForTesting
                 && overlay.isCrosshairVisibleForTesting
-                && overlay.crosshairArmsForTesting.count == 4,
+                && overlay.crosshairArmsForTesting.count == 2,
             "frozen=\(overlay.isCrosshairFrozenForTesting) "
                 + "arms=\(overlay.crosshairArmsForTesting.count)"
         )
@@ -7026,6 +7307,16 @@ enum OverlaySelfTest {
         return rep.cgImage
     }
 
+    private static func renderImage(of view: NSView, appearance name: NSAppearance.Name) -> CGImage? {
+        guard let appearance = NSAppearance(named: name) else { return nil }
+        let previous = view.appearance
+        defer { view.appearance = previous }
+        view.appearance = appearance
+        var image: CGImage?
+        appearance.performAsCurrentDrawingAppearance { image = renderImage(of: view) }
+        return image
+    }
+
     /// Render one view at an explicit device scale over a known ground.
     ///
     /// `cacheDisplay` uses the backing scale of the window a view is in, which
@@ -7037,16 +7328,19 @@ enum OverlaySelfTest {
         scale: Int,
         ground: NSColor
     ) -> (image: CGImage, bytes: [UInt8], width: Int, height: Int)? {
+        let width = Int(view.bounds.width) * scale
         guard let rep = NSBitmapImageRep(
             bitmapDataPlanes: nil,
-            pixelsWide: Int(view.bounds.width) * scale,
+            pixelsWide: width,
             pixelsHigh: Int(view.bounds.height) * scale,
             bitsPerSample: 8,
             samplesPerPixel: 4,
             hasAlpha: true,
             isPlanar: false,
             colorSpaceName: .deviceRGB,
-            bytesPerRow: 0,
+            // Callers index the returned RGBA buffer by pixel width. A zero stride
+            // lets AppKit add alignment padding (e.g. 128 bytes for 31 pixels).
+            bytesPerRow: 4 * width,
             bitsPerPixel: 0
         ) else { return nil }
         // The logical size has to be in points *before* the context is built:
@@ -7057,7 +7351,11 @@ enum OverlaySelfTest {
         NSGraphicsContext.current = context
         ground.setFill()
         CGRect(origin: .zero, size: view.bounds.size).fill()
-        view.draw(view.bounds)
+        if let crosshair = view as? CrosshairView {
+            crosshair.guideClipLayerForTesting.render(in: context.cgContext)
+        } else {
+            view.draw(view.bounds)
+        }
         NSGraphicsContext.restoreGraphicsState()
         guard let data = rep.bitmapData, let image = rep.cgImage else { return nil }
         let count = rep.bytesPerRow * rep.pixelsHigh
@@ -7690,7 +7988,7 @@ enum OverlaySelfTest {
         //
         //    Once the box is gone, the very same click is a window pick again:
         //    cancelling must not disable single-click window capture.
-        let existingOverlay = makeOverlay()
+        let existingOverlay = makeOverlay(showCrosshair: true)
         existingOverlay.applySelectionForTesting(CGRect(x: 500, y: 400, width: 200, height: 150))
         var existingPicks: [CGWindowID] = []
         existingOverlay.onWindowPicked = { id, _ in existingPicks.append(id) }
@@ -7708,7 +8006,7 @@ enum OverlaySelfTest {
         check(
             "single-tap: cancelling thaws the crosshair instead of pinning the window",
             !existingOverlay.isCrosshairFrozenForTesting
-                && existingOverlay.crosshairArmsForTesting.count == 4,
+                && existingOverlay.crosshairArmsForTesting.count == 2,
             "frozen=\(existingOverlay.isCrosshairFrozenForTesting) "
                 + "arms=\(existingOverlay.crosshairArmsForTesting.count)"
         )
@@ -8154,7 +8452,7 @@ enum OverlaySelfTest {
         let opacity = highlightOverlay.highlighterOpacityForTesting
         check(
             "ishot scroll: the wheel lowers highlighter opacity",
-            opacity < 1 && opacity >= 0.15,
+            AnnotationStyle.opacityRange.contains(opacity) && opacity < AnnotationStyle.defaultStyle(for: .highlighter).opacity,
             "opacity=\(opacity)"
         )
         highlightOverlay.mouseDown(with: event(.leftMouseDown, at: CGPoint(x: 350, y: 350)))
@@ -8162,9 +8460,9 @@ enum OverlaySelfTest {
         highlightOverlay.mouseUp(with: event(.leftMouseUp, at: CGPoint(x: 450, y: 350)))
         check(
             "ishot scroll: the next highlighter stroke uses that opacity",
-            abs((highlightOverlay.lastAnnotationColorForTesting?.alphaComponent ?? -1)
+            abs((highlightOverlay.annotationsForTesting.last?.effectiveAlpha ?? -1)
                 - opacity) < 0.01,
-            "alpha=\(highlightOverlay.lastAnnotationColorForTesting?.alphaComponent ?? -1) "
+            "alpha=\(highlightOverlay.annotationsForTesting.last?.effectiveAlpha ?? -1) "
                 + "opacity=\(opacity)"
         )
 
@@ -8271,7 +8569,7 @@ enum OverlaySelfTest {
 
         // Routing is pure, so this never starts a ScreenCaptureKit capture.
         // Two window entries share one picker but not one surface: `窗口截图`
-        // opens the confirmation overlay, `⌥S` captures immediately.
+        // opens the confirmation overlay, `⌥X` captures immediately.
         check(
             "mode: .window routes to the window confirmation overlay",
             CaptureCoordinator.entry(for: .window) == .windowOverlay,
@@ -8282,7 +8580,7 @@ enum OverlaySelfTest {
             CaptureCoordinator.entry(for: .window) != .regionOverlay
         )
         check(
-            "instant: ⌥S uses immediate window capture",
+            "instant: ⌥X uses immediate window capture",
             CaptureCoordinator.entry(for: .region) == .regionOverlay
                 && InstantCaptureKind.window.title == "即时窗口"
         )
@@ -8350,7 +8648,7 @@ enum OverlaySelfTest {
         // Offscreen proof of the confirmation surface itself: the hovered window
         // is punched out of the veil, outlined, and captioned with its size —
         // never with the window's title or owner name. This is what `窗口截图`
-        // now opens (and what `⌥S` skips).
+        // now opens (and what `⌥X` skips).
         let confirmCanvas = TestCanvasView(frame: canvas)
         let confirmRender = CaptureOverlayView(
             frame: confirmCanvas.bounds,
@@ -8476,7 +8774,7 @@ enum OverlaySelfTest {
             rootView: CaptureModesPreview(selected: .window)
         )
         hosting.frame = CGRect(origin: .zero, size: previewSize)
-        hosting.appearance = NSAppearance(named: .aqua)
+        hosting.appearance = AppearanceRuntime.appearance
         let previewCanvas = TestCanvasView(frame: hosting.frame)
         previewCanvas.addSubview(hosting)
         hosting.layoutSubtreeIfNeeded()
@@ -8947,16 +9245,15 @@ enum OverlaySelfTest {
         wild.opacity = 0
         let clamped = wild.clamped(for: .arrow)
         check(
-            "style: line width clamps to 1…24",
-            clamped.lineWidth == AnnotationStyle.lineWidthRange.upperBound
-                && base.clamped(for: .arrow).lineWidth >= 1
+            "style: stroke width clamps to twice the configured baseline",
+            clamped.lineWidth == 2 * base.lineWidth && base.clamped(for: .arrow) == base
         )
         check(
             "style: font size clamps to 10…72",
             clamped.fontSize == AnnotationStyle.fontSizeRange.lowerBound
         )
         check(
-            "style: highlighter opacity clamps to 0.15…1",
+            "style: opacity can reach zero",
             clamped.opacity == AnnotationStyle.opacityRange.lowerBound
         )
         check(
@@ -8977,7 +9274,7 @@ enum OverlaySelfTest {
         overlay.selectToolForTesting(.arrow)
         var style = AnnotationStyle.defaultStyle(for: .arrow)
         style.color = .systemPink
-        style.lineWidth = 9
+        style.lineWidth = 4.5
         overlay.setStyleForTesting(style, for: .arrow)
         overlay.mouseDown(with: event(.leftMouseDown, at: CGPoint(x: 300, y: 300)))
         overlay.mouseDragged(with: event(.leftMouseDragged, at: CGPoint(x: 450, y: 360)))
@@ -8985,7 +9282,7 @@ enum OverlaySelfTest {
         check(
             "style: a stroke uses the panel colour and line width",
             overlay.lastAnnotationColorForTesting?.isEqual(NSColor.systemPink) == true
-                && overlay.lastAnnotationLineWidthForTesting == 9,
+                && overlay.lastAnnotationLineWidthForTesting == 4.5,
             "color=\(overlay.lastAnnotationColorForTesting.map { "\($0)" } ?? "-") "
                 + "width=\(overlay.lastAnnotationLineWidthForTesting ?? -1)"
         )
@@ -9006,71 +9303,6 @@ enum OverlaySelfTest {
                 + "color=\(overlay.lastAnnotationColorForTesting.map { "\($0)" } ?? "-")"
         )
 
-        print("[style] --- toolbar style button + liquid glass ---")
-        let toolbar = CaptureToolbarView(offscreen: false)
-        let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 1200, height: 80),
-            styleMask: [.borderless],
-            backing: .buffered,
-            defer: false
-        )
-        window.isReleasedWhenClosed = false
-        window.contentView = toolbar
-        toolbar.frame = CGRect(x: 0, y: 0, width: 1200, height: 80)
-        toolbar.layoutSubtreeIfNeeded()
-        window.orderFrontRegardless()
-        toolbar.layoutSubtreeIfNeeded()
-        check(
-            "style: the toolbar exposes a palette button",
-            toolbar.styleButtonFrame != nil,
-            "frame=\(toolbar.styleButtonFrame.map(format) ?? "nil")"
-        )
-        check("style: the active tool anchors its own palette", toolbar.styleButtonFrame != nil)
-        window.orderOut(nil)
-        window.close()
-
-        // Offscreen proof of the panel itself. The palette is six fixed
-        // standards (no system colour panel), so the snapshot selects one of
-        // them and the palette itself is a cheap structural check.
-        check(
-            "style: the annotation palette is the six fixed standards",
-            AnnotationPalette.swatches.map(\.hex) == [
-                "FF3B30", "FF9500", "FFCC00", "34C759", "007AFF", "AF52DE"
-            ],
-            "swatches=\(AnnotationPalette.swatches.map(\.hex))"
-        )
-        var panelStyle = AnnotationStyle.defaultStyle(for: .arrow)
-        panelStyle.color = AnnotationPalette.swatches[0].color
-        panelStyle.lineWidth = 7
-        let hosting = NSHostingView(
-            rootView: AnnotationStylePanel(tool: .arrow, style: panelStyle) { _ in }
-        )
-        hosting.frame = CGRect(x: 0, y: 0, width: 300, height: 300)
-        hosting.appearance = NSAppearance(named: .aqua)
-        let panelCanvas = TestCanvasView(frame: hosting.frame)
-        panelCanvas.addSubview(hosting)
-        hosting.layoutSubtreeIfNeeded()
-        hosting.displayIfNeeded()
-        if let rep = panelCanvas.bitmapImageRepForCachingDisplay(in: panelCanvas.bounds) {
-            panelCanvas.cacheDisplay(in: panelCanvas.bounds, to: rep)
-            if let png = rep.representation(using: .png, properties: [:]) {
-                let url = directory.appendingPathComponent("12-annotation-style.png")
-                do {
-                    try png.write(to: url)
-                    print("[style] wrote \(url.path) (\(rep.pixelsWide)×\(rep.pixelsHigh) px)")
-                    copyToVerification(png, named: "overlay-12-annotation-style.png")
-                    check("style: the panel renders real pixels", png.count > 2_000,
-                          "bytes=\(png.count)")
-                } catch {
-                    check("style: write panel PNG", false, error.localizedDescription)
-                }
-            } else {
-                check("style: encode panel PNG", false)
-            }
-        } else {
-            check("style: render panel bitmap", false)
-        }
-
         print("[style] --- settings background ---")
         check(
             "style: three window backgrounds are offered",
@@ -9087,20 +9319,19 @@ enum OverlaySelfTest {
         defer { defaults.removePersistentDomain(forName: suiteName) }
         let settings = AppSettings(defaults: defaults)
         check(
-            "style: the background defaults to 液态玻璃",
-            settings.backgroundStyle == "liquidGlass"
-                && settings.backgroundStyleValue == .liquidGlass
+            "style: the background defaults to 实色",
+            settings.backgroundStyle == "solid" && settings.backgroundStyleValue == .solid
         )
-        settings.backgroundStyle = "solid"
+        settings.backgroundStyle = "liquidGlass"
         check(
             "style: the background round-trips through UserDefaults",
-            defaults.string(forKey: AppSettings.Key.backgroundStyle) == "solid"
-                && settings.backgroundStyleValue == .solid
+            defaults.string(forKey: AppSettings.Key.backgroundStyle) == "liquidGlass"
+                && settings.backgroundStyleValue == .liquidGlass
         )
         settings.resetAll()
         check(
-            "style: resetAll restores 液态玻璃",
-            settings.backgroundStyle == "liquidGlass"
+            "style: resetAll restores 实色",
+            settings.backgroundStyleValue == .solid
         )
     }
 
@@ -9238,19 +9469,10 @@ enum OverlaySelfTest {
             SelectionStyle.hoverOpacity < SelectionStyle.fillOpacity,
             "hover=\(SelectionStyle.hoverOpacity) selected=\(SelectionStyle.fillOpacity)"
         )
-        let light = SelectionStyle.resolvedFill(for: NSAppearance(named: .aqua)!)
-        let dark = SelectionStyle.resolvedFill(for: NSAppearance(named: .darkAqua)!)
-        check(
-            "chrome: the selection alpha is < 1 in light and dark",
-            light.alphaComponent < 1 && dark.alphaComponent < 1
-                && light.alphaComponent > 0 && dark.alphaComponent > 0,
-            "light=\(light.alphaComponent) dark=\(dark.alphaComponent)"
-        )
-        check(
-            "chrome: the selection is neutral, not a solid accent blue",
-            isNeutral(light) && isNeutral(dark),
-            "light=\(components(light)) dark=\(components(dark))"
-        )
+        let selection = SelectionStyle.resolvedFill
+        check("chrome: the selection uses translucent neutral ink",
+              selection.alphaComponent > 0 && selection.alphaComponent < 1 && isNeutral(selection),
+              "selection=\(components(selection))")
         // ARC owns `window`; letting `close()` perform the legacy
         // `isReleasedWhenClosed` release would over-release it and corrupt the
         // autorelease pool a few checks later.
@@ -10222,7 +10444,7 @@ enum OverlaySelfTest {
         // * all three channels rise by the same amount (a white lift, not a tint);
         // * nothing outside the chip changes (no shadow, and a 1 pt hairline, not
         //   a glow).
-        func renderPinHoverProbe(scheme: ColorScheme, plateGrey: Double) -> CGImage? {
+        func renderPinHoverProbe(plateGrey: Double) -> CGImage? {
             let probeSize = CGSize(width: 64, height: 40)
             let root = ZStack {
                 Color(white: plateGrey)
@@ -10230,10 +10452,10 @@ enum OverlaySelfTest {
                     .frame(width: 22, height: 22)
             }
             .frame(width: probeSize.width, height: probeSize.height)
-            .environment(\.colorScheme, scheme)
+            .environment(\.colorScheme, .dark)
             let hosting = NSHostingView(rootView: root)
             hosting.frame = CGRect(origin: .zero, size: probeSize)
-            hosting.appearance = NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)
+            hosting.appearance = AppearanceRuntime.appearance
             hosting.layoutSubtreeIfNeeded()
             hosting.displayIfNeeded()
             guard let rep = hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds)
@@ -10242,13 +10464,13 @@ enum OverlaySelfTest {
             return rep.cgImage
         }
         /// The plate alone, so the lift is a difference of two real renders.
-        func renderPinPlateOnly(scheme: ColorScheme, plateGrey: Double) -> CGImage? {
+        func renderPinPlateOnly(plateGrey: Double) -> CGImage? {
             let plateRoot = ZStack { Color(white: plateGrey) }
                 .frame(width: 64, height: 40)
-                .environment(\.colorScheme, scheme)
+                .environment(\.colorScheme, .dark)
             let hosting = NSHostingView(rootView: plateRoot)
             hosting.frame = CGRect(origin: .zero, size: CGSize(width: 64, height: 40))
-            hosting.appearance = NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)
+            hosting.appearance = AppearanceRuntime.appearance
             hosting.layoutSubtreeIfNeeded()
             hosting.displayIfNeeded()
             guard let rep = hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds)
@@ -10285,18 +10507,14 @@ enum OverlaySelfTest {
             }
             return best
         }
-        let hoverProbes: [(label: String, scheme: ColorScheme, plate: Double)] = [
-            ("light", .light, 0.55),
-            ("dark", .dark, 0.45),
-        ]
-        for probe in hoverProbes {
-            let plain = renderPinPlateOnly(scheme: probe.scheme, plateGrey: probe.plate)
-            let lit = renderPinHoverProbe(scheme: probe.scheme, plateGrey: probe.plate)
+        for (label, plateGrey) in [("bright", 0.55), ("dark", 0.45)] {
+            let plain = renderPinPlateOnly(plateGrey: plateGrey)
+            let lit = renderPinHoverProbe(plateGrey: plateGrey)
             guard let plain, let lit,
                   let plainBuffer = pixelBuffer(plain),
                   let litBuffer = pixelBuffer(lit)
             else {
-                check("pin-toolbar (\(probe.label)): the hover probe renders", false)
+                check("pin-toolbar (\(label)): the hover probe renders", false)
                 continue
             }
             let centre = (x: plainBuffer.width / 2, y: plainBuffer.height / 2)
@@ -10311,7 +10529,7 @@ enum OverlaySelfTest {
             // one: an equal lift on R, G and B cannot come from `.primary`
             // (which is grey) or from a wash with any hue.
             check(
-                "pin-toolbar (\(probe.label)): hover lifts every channel, white and even",
+                "pin-toolbar (\(label)): hover lifts every channel, white and even",
                 lift.r >= 20 && lift.r <= 40
                     && lift.g >= 20 && lift.g <= 40
                     && lift.b >= 20 && lift.b <= 40
@@ -10324,7 +10542,7 @@ enum OverlaySelfTest {
             // Requirement 4, as a number: the hovered region is brighter than
             // the resting one. A shadow would fail here with a negative lift.
             check(
-                "pin-toolbar (\(probe.label)): hover is brighter, never a shadow",
+                "pin-toolbar (\(label)): hover is brighter, never a shadow",
                 lift.r > 0 && lift.g > 0 && lift.b > 0,
                 "lift=(\(Int(lift.r)),\(Int(lift.g)),\(Int(lift.b)))"
             )
@@ -10336,7 +10554,7 @@ enum OverlaySelfTest {
             let plainOutside = plainBuffer.rgb(x: outside.x, y: outside.y)
             let litOutside = litBuffer.rgb(x: outside.x, y: outside.y)
             check(
-                "pin-toolbar (\(probe.label)): nothing spills outside the chip",
+                "pin-toolbar (\(label)): nothing spills outside the chip",
                 abs(litOutside.0 - plainOutside.0) <= 1
                     && abs(litOutside.1 - plainOutside.1) <= 1
                     && abs(litOutside.2 - plainOutside.2) <= 1,
@@ -10347,13 +10565,13 @@ enum OverlaySelfTest {
             // fill: the brightest pixel in the chip's box must clear the centre.
             if let rim = brightestPixel(lit) {
                 check(
-                    "pin-toolbar (\(probe.label)): the white hairline edges the chip",
+                    "pin-toolbar (\(label)): the white hairline edges the chip",
                     rim.r > hover.0 && rim.g > hover.1 && rim.b > hover.2,
                     "centre=(\(hover.0),\(hover.1),\(hover.2)) "
                         + "rim=(\(rim.r),\(rim.g),\(rim.b))"
                 )
             } else {
-                check("pin-toolbar (\(probe.label)): the white hairline edges the chip", false)
+                check("pin-toolbar (\(label)): the white hairline edges the chip", false)
             }
         }
         check(
@@ -10396,20 +10614,15 @@ enum OverlaySelfTest {
         // installs really samples in-window content, carries the same 20 %
         // `liquidGlassTint` wash and — for the official glass only — the
         // legibility floor measured in `GlassWash.plateFloor`.
-        let aqua = NSAppearance(named: .aqua) ?? NSAppearance(named: .darkAqua)!
-        func makePinPlate(_ appearance: NSAppearance) -> NSView {
-            GlassSurfaceFactory.makeBackdrop(
-                cornerRadius: PinToolbarSurface.plateCornerRadius,
-                style: .surface,
-                plateAlpha: PinToolbarSurface.plateAlpha,
-                offscreen: false,
-                appearance: appearance,
-                backgroundStyle: .liquidGlass,
-                blending: PinToolbarSurface.plateBlending,
-                material: PinToolbarSurface.plateMaterial
-            )
-        }
-        let pinPlate = makePinPlate(aqua)
+        let pinPlate = GlassSurfaceFactory.makeBackdrop(
+            cornerRadius: PinToolbarSurface.plateCornerRadius,
+            style: .surface,
+            plateAlpha: PinToolbarSurface.plateAlpha,
+            offscreen: false,
+            backgroundStyle: .liquidGlass,
+            blending: PinToolbarSurface.plateBlending,
+            material: PinToolbarSurface.plateMaterial
+        )
         if #available(macOS 26.0, *) {
             let glass = pinPlate.subviews.first as? NSGlassEffectView
             check(
@@ -10439,24 +10652,11 @@ enum OverlaySelfTest {
             pinWashAlphas.contains { abs($0 - PinToolbarSurface.plateAlpha) < 0.001 },
             "alphas=\(pinWashAlphas) subviews=\(pinPlate.subviews.count)"
         )
-        check(
-            "pin-toolbar: the legibility floor follows the appearance",
-            abs(GlassWash.plateFloor(dark: false) - 0.42) < 0.0001
-                && abs(GlassWash.plateFloor(dark: true) - 0.59) < 0.0001,
-            "light=\(GlassWash.plateFloor(dark: false)) dark=\(GlassWash.plateFloor(dark: true))"
-        )
         if #available(macOS 26.0, *) {
-            // 浅色 gets the 0.42 white floor, 深色 the 0.59 near-black one, so
-            // `.primary` ink stays readable over any picture.
-            let lightAlphas = pinWashAlphas
-            let darkAlphas = makePinPlate(NSAppearance(named: .darkAqua)!)
-                .subviews.compactMap { $0.layer?.backgroundColor?.alpha }
-            check(
-                "pin-toolbar: the floor really is the appearance's window background",
-                lightAlphas.contains { abs($0 - 0.42) < 0.001 }
-                    && darkAlphas.contains { abs($0 - 0.59) < 0.001 },
-                "light=\(lightAlphas) dark=\(darkAlphas)"
-            )
+            check("pin-toolbar: the dark plate draws its legibility floor",
+                  abs(GlassWash.plateFloor - 0.59) < 0.001
+                    && pinWashAlphas.contains { abs($0 - GlassWash.plateFloor) < 0.001 },
+                  "alphas=\(pinWashAlphas)")
         }
         // The flat recipe every other small surface uses must stay a single
         // layer: no glass, no floor, unchanged 20 % tint.
@@ -10465,7 +10665,6 @@ enum OverlaySelfTest {
             style: .surface,
             plateAlpha: PinToolbarSurface.plateAlpha,
             offscreen: false,
-            appearance: aqua,
             backgroundStyle: .liquidGlass
         )
         check(
@@ -10866,47 +11065,38 @@ enum OverlaySelfTest {
             return PinPlateProbe(plate: plateColour, ink: ink)
         }
 
-        for (appearanceName, appearanceLabel) in [
-            (NSAppearance.Name.aqua, "light"),
-            (NSAppearance.Name.darkAqua, "dark"),
-        ] {
-            NSApp.appearance = NSAppearance(named: appearanceName)
-            let whiteInk = appearanceName == .darkAqua
-            for (pictureLabel, white) in [("black", 0.0), ("white", 1.0)] {
-                let label = "\(appearanceLabel)-\(pictureLabel)"
-                guard let result = await probe(
-                    white: white,
-                    appearance: appearanceName,
-                    label: label
-                ) else {
-                    check("pin-plate (\(label)): the plate is photographed", false)
-                    continue
-                }
-                // `.primary` ink as the owner's 6.0 / 5.0 were computed: pure
-                // black in 浅色, pure white in 深色.
-                let primary: (r: Double, g: Double, b: Double) = whiteInk
-                    ? (255, 255, 255)
-                    : (0, 0, 0)
-                let floorContrast = wcagContrast(result.plate, primary)
-                let renderedContrast = wcagContrast(result.plate, result.ink)
-                print(
-                    "[pin-plate] \(label): floor=\(number(CGFloat(GlassWash.plateFloor(dark: whiteInk)))) "
-                        + "plate=(\(number(CGFloat(result.plate.r))),\(number(CGFloat(result.plate.g))),"
-                        + "\(number(CGFloat(result.plate.b)))) "
-                        + "luma=\(number(CGFloat(pinHoverLuma(result.plate)))) "
-                        + "ink=(\(number(CGFloat(result.ink.r))),\(number(CGFloat(result.ink.g))),"
-                        + "\(number(CGFloat(result.ink.b)))) "
-                        + "contrast=\(String(format: "%.2f", floorContrast)) "
-                        + "rendered=\(String(format: "%.2f", renderedContrast))"
-                )
-                check(
-                    "pin-plate (\(label)): .primary ink keeps 4.5:1 on the plate",
-                    floorContrast >= 4.5,
-                    "plate luma \(number(CGFloat(pinHoverLuma(result.plate)))) "
-                        + "contrast \(String(format: "%.2f", floorContrast)):1 "
-                        + "(rendered glyph \(String(format: "%.2f", renderedContrast)):1)"
-                )
+        for (pictureLabel, white) in [("black", 0.0), ("white", 1.0)] {
+            let label = "dark-\(pictureLabel)"
+            guard let result = await probe(
+                white: white,
+                appearance: .darkAqua,
+                label: label
+            ) else {
+                check("pin-plate (\(label)): the plate is photographed", false)
+                continue
             }
+            // `.primary` ink as the owner's 6.0 / 5.0 were computed: pure
+            // black in 浅色, pure white in 深色.
+            let primary: (r: Double, g: Double, b: Double) = (255, 255, 255)
+            let floorContrast = wcagContrast(result.plate, primary)
+            let renderedContrast = wcagContrast(result.plate, result.ink)
+            print(
+                "[pin-plate] \(label): floor=\(number(CGFloat(GlassWash.plateFloor))) "
+                    + "plate=(\(number(CGFloat(result.plate.r))),\(number(CGFloat(result.plate.g))),"
+                    + "\(number(CGFloat(result.plate.b)))) "
+                    + "luma=\(number(CGFloat(pinHoverLuma(result.plate)))) "
+                    + "ink=(\(number(CGFloat(result.ink.r))),\(number(CGFloat(result.ink.g))),"
+                    + "\(number(CGFloat(result.ink.b)))) "
+                    + "contrast=\(String(format: "%.2f", floorContrast)) "
+                    + "rendered=\(String(format: "%.2f", renderedContrast))"
+            )
+            check(
+                "pin-plate (\(label)): .primary ink keeps 4.5:1 on the plate",
+                floorContrast >= 4.5,
+                "plate luma \(number(CGFloat(pinHoverLuma(result.plate)))) "
+                    + "contrast \(String(format: "%.2f", floorContrast)):1 "
+                    + "(rendered glyph \(String(format: "%.2f", renderedContrast)):1)"
+            )
         }
     }
 
@@ -11230,293 +11420,287 @@ enum OverlaySelfTest {
 
         var measured: [String: (idle: Double, hovered: Double)] = [:]
 
-        for (appearanceName, appearanceLabel) in [
-            (NSAppearance.Name.darkAqua, "dark"),
-            (NSAppearance.Name.aqua, "light"),
-        ] {
-            NSApp.appearance = NSAppearance(named: appearanceName)
-            for (pictureLabel, light) in [("light", true), ("dark", false)] {
-                let name = "\(appearanceLabel)-\(pictureLabel)"
-                guard let probe = await probe(
-                    picture: light,
-                    label: name,
-                    appearance: appearanceName,
-                    // The capsule shape is proven once: the glyph already
-                    // proves the material, and a `%` chip is the same layer at
-                    // the same 11 pt radius.
-                    chip: name == "dark-light"
-                ) else {
-                    check("pin-hover: the \(name) probe photographs a real pin", false)
-                    continue
-                }
-                guard let idleBuffer = pixelBuffer(probe.idle),
-                      let hoveredBuffer = pixelBuffer(probe.hovered)
-                else {
-                    check("pin-hover: the \(name) captures decode to pixels", false)
-                    continue
-                }
-                let centre = pixel(probe.glyph, in: probe)
-                let radius = max(4, Int((9.25 * probe.scale).rounded()))
-                // A second, inner ring, printed beside the outer one so the
-                // numbers stay comparable with the glass build that preceded
-                // this one (its rim light made the two differ). The
-                // pass/fail assertions use the axis samples below, because a
-                // ring passes through glyph ink and those samples do not.
-                let innerRadius = max(2, Int((5.5 * probe.scale).rounded()))
-                guard let idleRing = ringColour(in: idleBuffer, centre: centre, radius: radius),
-                      let hoveredRing = ringColour(in: hoveredBuffer, centre: centre, radius: radius)
-                else {
-                    check("pin-hover: the \(name) glyph ring samples", false)
-                    continue
-                }
-                let idleInner = ringColour(in: idleBuffer, centre: centre, radius: innerRadius)
-                let hoveredInner = ringColour(in: hoveredBuffer, centre: centre, radius: innerRadius)
+        for (pictureLabel, light) in [("light", true), ("dark", false)] {
+            let name = "dark-\(pictureLabel)"
+            guard let probe = await probe(
+                picture: light,
+                label: name,
+                appearance: .darkAqua,
+                // The capsule shape is proven once: the glyph already
+                // proves the material, and a `%` chip is the same layer at
+                // the same 11 pt radius.
+                chip: name == "dark-light"
+            ) else {
+                check("pin-hover: the \(name) probe photographs a real pin", false)
+                continue
+            }
+            guard let idleBuffer = pixelBuffer(probe.idle),
+                  let hoveredBuffer = pixelBuffer(probe.hovered)
+            else {
+                check("pin-hover: the \(name) captures decode to pixels", false)
+                continue
+            }
+            let centre = pixel(probe.glyph, in: probe)
+            let radius = max(4, Int((9.25 * probe.scale).rounded()))
+            // A second, inner ring, printed beside the outer one so the
+            // numbers stay comparable with the glass build that preceded
+            // this one (its rim light made the two differ). The
+            // pass/fail assertions use the axis samples below, because a
+            // ring passes through glyph ink and those samples do not.
+            let innerRadius = max(2, Int((5.5 * probe.scale).rounded()))
+            guard let idleRing = ringColour(in: idleBuffer, centre: centre, radius: radius),
+                  let hoveredRing = ringColour(in: hoveredBuffer, centre: centre, radius: radius)
+            else {
+                check("pin-hover: the \(name) glyph ring samples", false)
+                continue
+            }
+            let idleInner = ringColour(in: idleBuffer, centre: centre, radius: innerRadius)
+            let hoveredInner = ringColour(in: hoveredBuffer, centre: centre, radius: innerRadius)
 
-                // The chip's own fill is sampled **off the glyph**: four 3×3
-                // blocks on the horizontal/vertical axes at 9.25 pt from the
-                // centre. That is inside the 22 pt chip (radius 11) and clear
-                // of both the glyph's strokes (the 11 pt symbol is ≈15 pt wide,
-                // so its half-extent is ≈7.5 pt) and of the 1 pt hairline at
-                // the rim. Both a box median and a full 12-point ring include
-                // glyph pixels — the ink darkens from 0.85 to 1.0 on hover,
-                // which turned a +9 lift into +1.3 in 浅色 before this.
-                func capturePixel(_ point: NSPoint) -> (x: Int, y: Int) {
-                    pixel(point, in: probe)
-                }
-                func axisFill(_ buffer: PixelBuffer, around point: NSPoint) -> (r: Double, g: Double, b: Double)? {
-                    var sum = (r: 0.0, g: 0.0, b: 0.0)
-                    var hits = 0
-                    for angle in [0.0, 0.5, 1.0, 1.5].map({ $0 * .pi }) {
-                        let spot = capturePixel(NSPoint(
-                            x: point.x + cos(angle) * 9.25,
-                            y: point.y + sin(angle) * 9.25
-                        ))
-                        var block = (r: 0, g: 0, b: 0)
-                        var count = 0
-                        for dy in -1...1 {
-                            for dx in -1...1 {
-                                guard spot.x + dx >= 0, spot.y + dy >= 0,
-                                      spot.x + dx < buffer.width,
-                                      spot.y + dy < buffer.height else { continue }
-                                let rgb = buffer.rgb(x: spot.x + dx, y: spot.y + dy)
-                                block.r += rgb.0
-                                block.g += rgb.1
-                                block.b += rgb.2
-                                count += 1
-                            }
+            // The chip's own fill is sampled **off the glyph**: four 3×3
+            // blocks on the horizontal/vertical axes at 9.25 pt from the
+            // centre. That is inside the 22 pt chip (radius 11) and clear
+            // of both the glyph's strokes (the 11 pt symbol is ≈15 pt wide,
+            // so its half-extent is ≈7.5 pt) and of the 1 pt hairline at
+            // the rim. Both a box median and a full 12-point ring include
+            // glyph pixels — the ink darkens from 0.85 to 1.0 on hover,
+            // which turned a +9 lift into +1.3 in 浅色 before this.
+            func capturePixel(_ point: NSPoint) -> (x: Int, y: Int) {
+                pixel(point, in: probe)
+            }
+            func axisFill(_ buffer: PixelBuffer, around point: NSPoint) -> (r: Double, g: Double, b: Double)? {
+                var sum = (r: 0.0, g: 0.0, b: 0.0)
+                var hits = 0
+                for angle in [0.0, 0.5, 1.0, 1.5].map({ $0 * .pi }) {
+                    let spot = capturePixel(NSPoint(
+                        x: point.x + cos(angle) * 9.25,
+                        y: point.y + sin(angle) * 9.25
+                    ))
+                    var block = (r: 0, g: 0, b: 0)
+                    var count = 0
+                    for dy in -1...1 {
+                        for dx in -1...1 {
+                            guard spot.x + dx >= 0, spot.y + dy >= 0,
+                                  spot.x + dx < buffer.width,
+                                  spot.y + dy < buffer.height else { continue }
+                            let rgb = buffer.rgb(x: spot.x + dx, y: spot.y + dy)
+                            block.r += rgb.0
+                            block.g += rgb.1
+                            block.b += rgb.2
+                            count += 1
                         }
-                        guard count > 0 else { continue }
-                        sum.r += Double(block.r) / Double(count)
-                        sum.g += Double(block.g) / Double(count)
-                        sum.b += Double(block.b) / Double(count)
-                        hits += 1
                     }
-                    guard hits == 4 else { return nil }
-                    return (sum.r / 4, sum.g / 4, sum.b / 4)
+                    guard count > 0 else { continue }
+                    sum.r += Double(block.r) / Double(count)
+                    sum.g += Double(block.g) / Double(count)
+                    sum.b += Double(block.b) / Double(count)
+                    hits += 1
                 }
-                guard let idleFill = axisFill(idleBuffer, around: probe.glyph),
-                      let litFill = axisFill(hoveredBuffer, around: probe.glyph)
-                else {
-                    check("pin-hover: the \(name) chip fill samples", false)
-                    continue
-                }
-                let fillLift = (
-                    r: litFill.r - idleFill.r,
-                    g: litFill.g - idleFill.g,
-                    b: litFill.b - idleFill.b
-                )
-                /// What a 24 % white lift over that exact plate must add, per
-                /// channel. The plate is the only thing between the picture and
-                /// the chip, so this is an identity, not a taste: `lift_c =
-                /// 0.24 · (255 − plate_c)`.
-                let expectedLift = (
-                    r: PinToolbarSurface.hoverFill * (255 - idleFill.r),
-                    g: PinToolbarSurface.hoverFill * (255 - idleFill.g),
-                    b: PinToolbarSurface.hoverFill * (255 - idleFill.b)
-                )
-                check(
-                    "pin-hover (\(name)): the chip is exactly a \(Int(PinToolbarSurface.hoverFill * 100)) % white lift",
-                    abs(fillLift.r - expectedLift.r) <= 6
-                        && abs(fillLift.g - expectedLift.g) <= 6
-                        && abs(fillLift.b - expectedLift.b) <= 6,
-                    "plate=(\(number(idleFill.r)),\(number(idleFill.g)),\(number(idleFill.b))) "
-                        + "lift=(\(number(fillLift.r)),\(number(fillLift.g)),\(number(fillLift.b))) "
-                        + "expected=(\(number(expectedLift.r)),\(number(expectedLift.g)),"
-                        + "\(number(expectedLift.b)))"
-                )
-                // Requirement: the hover must be a **lift**. This is the check
-                // that fails if anyone brings back a `.primary` wash (which
-                // darkens the region in 浅色 — the "grey shadow" the owner saw).
-                // Only a downward bound is asserted: how far a white lift can
-                // raise a pixel is capped by headroom, `255 − plate`, so a bright
-                // plate *cannot* move as far as a dark one.
-                check(
-                    "pin-hover (\(name)): hover is brighter than idle, never a shadow",
-                    fillLift.r > 0 && fillLift.g > 0 && fillLift.b > 0,
-                    "lift=(\(number(fillLift.r)),\(number(fillLift.g)),\(number(fillLift.b))) "
-                        + "sum=\(number(fillLift.r + fillLift.g + fillLift.b))"
-                )
+                guard hits == 4 else { return nil }
+                return (sum.r / 4, sum.g / 4, sum.b / 4)
+            }
+            guard let idleFill = axisFill(idleBuffer, around: probe.glyph),
+                  let litFill = axisFill(hoveredBuffer, around: probe.glyph)
+            else {
+                check("pin-hover: the \(name) chip fill samples", false)
+                continue
+            }
+            let fillLift = (
+                r: litFill.r - idleFill.r,
+                g: litFill.g - idleFill.g,
+                b: litFill.b - idleFill.b
+            )
+            /// What a 24 % white lift over that exact plate must add, per
+            /// channel. The plate is the only thing between the picture and
+            /// the chip, so this is an identity, not a taste: `lift_c =
+            /// 0.24 · (255 − plate_c)`.
+            let expectedLift = (
+                r: PinToolbarSurface.hoverFill * (255 - idleFill.r),
+                g: PinToolbarSurface.hoverFill * (255 - idleFill.g),
+                b: PinToolbarSurface.hoverFill * (255 - idleFill.b)
+            )
+            check(
+                "pin-hover (\(name)): the chip is exactly a \(Int(PinToolbarSurface.hoverFill * 100)) % white lift",
+                abs(fillLift.r - expectedLift.r) <= 6
+                    && abs(fillLift.g - expectedLift.g) <= 6
+                    && abs(fillLift.b - expectedLift.b) <= 6,
+                "plate=(\(number(idleFill.r)),\(number(idleFill.g)),\(number(idleFill.b))) "
+                    + "lift=(\(number(fillLift.r)),\(number(fillLift.g)),\(number(fillLift.b))) "
+                    + "expected=(\(number(expectedLift.r)),\(number(expectedLift.g)),"
+                    + "\(number(expectedLift.b)))"
+            )
+            // Requirement: the hover must be a **lift**. This is the check
+            // that fails if anyone brings back a `.primary` wash (which
+            // darkens the region in 浅色 — the "grey shadow" the owner saw).
+            // Only a downward bound is asserted: how far a white lift can
+            // raise a pixel is capped by headroom, `255 − plate`, so a bright
+            // plate *cannot* move as far as a dark one.
+            check(
+                "pin-hover (\(name)): hover is brighter than idle, never a shadow",
+                fillLift.r > 0 && fillLift.g > 0 && fillLift.b > 0,
+                "lift=(\(number(fillLift.r)),\(number(fillLift.g)),\(number(fillLift.b))) "
+                    + "sum=\(number(fillLift.r + fillLift.g + fillLift.b))"
+            )
 
-                // …and only that one. Compared **inside each frame**: the
-                // hovered control against a control that is not hovered, with
-                // the same axis statistic. A difference of differences cancels
-                // the plate's own horizontal gradient (it samples a gradient
-                // picture) and says nothing about *where* the highlight is.
-                let leftNeighbour = NSPoint(
-                    x: probe.plate.minX + padding + glyphSide / 2,
-                    y: probe.glyph.y
-                )
-                let rightNeighbour = NSPoint(x: probe.glyph.x + glyphPitch, y: probe.glyph.y)
-                func boxLift(around point: NSPoint) -> (r: Double, g: Double, b: Double)? {
-                    guard let rest = axisFill(idleBuffer, around: point),
-                          let lit = axisFill(hoveredBuffer, around: point)
-                    else { return nil }
-                    return (lit.r - rest.r, lit.g - rest.g, lit.b - rest.b)
-                }
-                var neighbourLifts: [(r: Double, g: Double, b: Double)] = []
-                for neighbour in [leftNeighbour, rightNeighbour] {
-                    if let lift = boxLift(around: neighbour) { neighbourLifts.append(lift) }
-                }
-                check(
-                    "pin-hover (\(name)): only the control under the pointer is lit",
-                    neighbourLifts.count == 2
-                        && neighbourLifts.allSatisfy {
-                            abs($0.r) <= 2 && abs($0.g) <= 2 && abs($0.b) <= 2
-                        }
-                        && fillLift.r + fillLift.g + fillLift.b
-                            - neighbourLifts.map { $0.r + $0.g + $0.b }.max()! >= 8,
-                    "chipSum=\(number(fillLift.r + fillLift.g + fillLift.b)) neighbours="
-                        + neighbourLifts.map {
-                            "(\(number($0.r)),\(number($0.g)),\(number($0.b)))"
-                        }.joined(separator: ", ")
-                )
+            // …and only that one. Compared **inside each frame**: the
+            // hovered control against a control that is not hovered, with
+            // the same axis statistic. A difference of differences cancels
+            // the plate's own horizontal gradient (it samples a gradient
+            // picture) and says nothing about *where* the highlight is.
+            let leftNeighbour = NSPoint(
+                x: probe.plate.minX + padding + glyphSide / 2,
+                y: probe.glyph.y
+            )
+            let rightNeighbour = NSPoint(x: probe.glyph.x + glyphPitch, y: probe.glyph.y)
+            func boxLift(around point: NSPoint) -> (r: Double, g: Double, b: Double)? {
+                guard let rest = axisFill(idleBuffer, around: point),
+                      let lit = axisFill(hoveredBuffer, around: point)
+                else { return nil }
+                return (lit.r - rest.r, lit.g - rest.g, lit.b - rest.b)
+            }
+            var neighbourLifts: [(r: Double, g: Double, b: Double)] = []
+            for neighbour in [leftNeighbour, rightNeighbour] {
+                if let lift = boxLift(around: neighbour) { neighbourLifts.append(lift) }
+            }
+            check(
+                "pin-hover (\(name)): only the control under the pointer is lit",
+                neighbourLifts.count == 2
+                    && neighbourLifts.allSatisfy {
+                        abs($0.r) <= 2 && abs($0.g) <= 2 && abs($0.b) <= 2
+                    }
+                    && fillLift.r + fillLift.g + fillLift.b
+                        - neighbourLifts.map { $0.r + $0.g + $0.b }.max()! >= 8,
+                "chipSum=\(number(fillLift.r + fillLift.g + fillLift.b)) neighbours="
+                    + neighbourLifts.map {
+                        "(\(number($0.r)),\(number($0.g)),\(number($0.b)))"
+                    }.joined(separator: ", ")
+            )
 
-                // The zoomed crop the owner judges: 48×48 pt around the glyph.
-                let box = CGRect(
-                    x: probe.glyph.x - 12,
-                    y: probe.glyph.y - 12,
-                    width: 48,
-                    height: 48
+            // The zoomed crop the owner judges: 48×48 pt around the glyph.
+            let box = CGRect(
+                x: probe.glyph.x - 12,
+                y: probe.glyph.y - 12,
+                width: 48,
+                height: 48
+            )
+            func crop(_ image: CGImage, _ rect: CGRect) -> CGImage? {
+                let pixelRect = CGRect(
+                    x: rect.minX * probe.scale,
+                    y: (probe.windowHeight - rect.maxY) * probe.scale,
+                    width: rect.width * probe.scale,
+                    height: rect.height * probe.scale
+                ).integral
+                return image.cropping(to: pixelRect)
+            }
+            if let idleCrop = crop(probe.idle, box),
+               let hoveredCrop = crop(probe.hovered, box),
+               let bigIdle = magnify(idleCrop, by: 3),
+               let bigHovered = magnify(hoveredCrop, by: 3) {
+                let a = writeProbePNG(bigIdle, named: "pin-hover-\(name)-idle.png", into: directory)
+                let b = writeProbePNG(bigHovered, named: "pin-hover-\(name)-hovered.png", into: directory)
+                check(
+                    "pin-hover (\(name)): the 3× glyph crops are real pixels",
+                    a > 200 && b > 200,
+                    "idle=\(a)B hovered=\(b)B"
                 )
-                func crop(_ image: CGImage, _ rect: CGRect) -> CGImage? {
-                    let pixelRect = CGRect(
-                        x: rect.minX * probe.scale,
-                        y: (probe.windowHeight - rect.maxY) * probe.scale,
-                        width: rect.width * probe.scale,
-                        height: rect.height * probe.scale
-                    ).integral
-                    return image.cropping(to: pixelRect)
+            }
+            let plateMargin: CGFloat = 10
+            let plateBox = probe.plate.insetBy(dx: -plateMargin, dy: -plateMargin)
+            if let plateIdle = crop(probe.idle, plateBox),
+               let plateHovered = crop(probe.hovered, plateBox),
+               let bigIdlePlate = magnify(plateIdle, by: 2),
+               let bigHoveredPlate = magnify(plateHovered, by: 2) {
+                _ = writeProbePNG(
+                    bigIdlePlate,
+                    named: "pin-hover-\(name)-plate-idle.png",
+                    into: directory
+                )
+                _ = writeProbePNG(
+                    bigHoveredPlate,
+                    named: "pin-hover-\(name)-plate.png",
+                    into: directory
+                )
+            }
+
+            measured[name] = (
+                pinHoverLuma(idleFill),
+                pinHoverLuma(litFill)
+            )
+            let rim = number(pinHoverLuma(hoveredRing) - pinHoverLuma(idleRing))
+            let middle = idleInner.flatMap { before in
+                hoveredInner.map { after in
+                    number(pinHoverLuma(after) - pinHoverLuma(before))
                 }
-                if let idleCrop = crop(probe.idle, box),
-                   let hoveredCrop = crop(probe.hovered, box),
-                   let bigIdle = magnify(idleCrop, by: 3),
-                   let bigHovered = magnify(hoveredCrop, by: 3) {
-                    let a = writeProbePNG(bigIdle, named: "pin-hover-\(name)-idle.png", into: directory)
-                    let b = writeProbePNG(bigHovered, named: "pin-hover-\(name)-hovered.png", into: directory)
+            } ?? "n/a"
+            print(
+                "[pin-hover] \(name): scale=\(number(probe.scale)) "
+                    + "plate=\(format(probe.plate)) glyph=(\(number(probe.glyph.x)),"
+                    + "\(number(probe.glyph.y))) "
+                    + "chipLift=\(number(pinHoverLuma(litFill) - pinHoverLuma(idleFill))) "
+                    + "chipLiftRGB=(\(number(fillLift.r)),\(number(fillLift.g)),"
+                    + "\(number(fillLift.b))) "
+                    + "rimLift=\(rim) middleLift=\(middle) "
+                    + "idleRing=(\(number(idleRing.r)),\(number(idleRing.g)),"
+                    + "\(number(idleRing.b))) "
+                    + "hoveredRing=(\(number(hoveredRing.r)),\(number(hoveredRing.g)),"
+                    + "\(number(hoveredRing.b)))"
+            )
+
+            // The `%` chip, when the probe took it. The changed *shape* is
+            // what matters: the highlight has to be the chip's capsule
+            // (much wider than the 22 pt glyph circle), not a circle that
+            // happens to sit under the text. The search is confined to the
+            // plate and the threshold is well above the couple of levels
+            // the whole plate can shift by when the window recomposites,
+            // so only the highlight itself can define the box.
+            if let chipShot = probe.chip, let chipBuffer = pixelBuffer(chipShot) {
+                let region = CGRect(
+                    x: probe.plate.minX * probe.scale,
+                    y: (probe.windowHeight - probe.plate.maxY) * probe.scale,
+                    width: probe.plate.width * probe.scale,
+                    height: probe.plate.height * probe.scale
+                ).integral
+                if let bounds = changedBounds(
+                    idleBuffer,
+                    chipBuffer,
+                    threshold: 6,
+                    within: region
+                ) {
+                    let width = Double(bounds.width) / Double(probe.scale)
+                    let height = Double(bounds.height) / Double(probe.scale)
+                    // The box is the highlight *including* the rim's soft
+                    // glow, so it is a few points larger than the 22 pt
+                    // control. What distinguishes a capsule from the glyph
+                    // disc is the ratio: the disc can never be much wider
+                    // than it is tall.
                     check(
-                        "pin-hover (\(name)): the 3× glyph crops are real pixels",
-                        a > 200 && b > 200,
-                        "idle=\(a)B hovered=\(b)B"
+                        "pin-hover (\(name)): the % chip gets the same white chip, capsule-shaped",
+                        width <= 80 && height <= 34 && width - height >= 15,
+                        "changed=\(number(width))×\(number(height)) pt "
+                            + "ratio=\(number(width / height)) "
+                            + "(a glyph disc is ≈1:1, this chip's capsule is ≈2:1)"
                     )
-                }
-                let plateMargin: CGFloat = 10
-                let plateBox = probe.plate.insetBy(dx: -plateMargin, dy: -plateMargin)
-                if let plateIdle = crop(probe.idle, plateBox),
-                   let plateHovered = crop(probe.hovered, plateBox),
-                   let bigIdlePlate = magnify(plateIdle, by: 2),
-                   let bigHoveredPlate = magnify(plateHovered, by: 2) {
-                    _ = writeProbePNG(
-                        bigIdlePlate,
-                        named: "pin-hover-\(name)-plate-idle.png",
-                        into: directory
-                    )
-                    _ = writeProbePNG(
-                        bigHoveredPlate,
-                        named: "pin-hover-\(name)-plate.png",
-                        into: directory
-                    )
-                }
-
-                measured[name] = (
-                    pinHoverLuma(idleFill),
-                    pinHoverLuma(litFill)
-                )
-                let rim = number(pinHoverLuma(hoveredRing) - pinHoverLuma(idleRing))
-                let middle = idleInner.flatMap { before in
-                    hoveredInner.map { after in
-                        number(pinHoverLuma(after) - pinHoverLuma(before))
-                    }
-                } ?? "n/a"
-                print(
-                    "[pin-hover] \(name): scale=\(number(probe.scale)) "
-                        + "plate=\(format(probe.plate)) glyph=(\(number(probe.glyph.x)),"
-                        + "\(number(probe.glyph.y))) "
-                        + "chipLift=\(number(pinHoverLuma(litFill) - pinHoverLuma(idleFill))) "
-                        + "chipLiftRGB=(\(number(fillLift.r)),\(number(fillLift.g)),"
-                        + "\(number(fillLift.b))) "
-                        + "rimLift=\(rim) middleLift=\(middle) "
-                        + "idleRing=(\(number(idleRing.r)),\(number(idleRing.g)),"
-                        + "\(number(idleRing.b))) "
-                        + "hoveredRing=(\(number(hoveredRing.r)),\(number(hoveredRing.g)),"
-                        + "\(number(hoveredRing.b)))"
-                )
-
-                // The `%` chip, when the probe took it. The changed *shape* is
-                // what matters: the highlight has to be the chip's capsule
-                // (much wider than the 22 pt glyph circle), not a circle that
-                // happens to sit under the text. The search is confined to the
-                // plate and the threshold is well above the couple of levels
-                // the whole plate can shift by when the window recomposites,
-                // so only the highlight itself can define the box.
-                if let chipShot = probe.chip, let chipBuffer = pixelBuffer(chipShot) {
-                    let region = CGRect(
-                        x: probe.plate.minX * probe.scale,
-                        y: (probe.windowHeight - probe.plate.maxY) * probe.scale,
-                        width: probe.plate.width * probe.scale,
-                        height: probe.plate.height * probe.scale
-                    ).integral
-                    if let bounds = changedBounds(
-                        idleBuffer,
-                        chipBuffer,
-                        threshold: 6,
-                        within: region
-                    ) {
-                        let width = Double(bounds.width) / Double(probe.scale)
-                        let height = Double(bounds.height) / Double(probe.scale)
-                        // The box is the highlight *including* the rim's soft
-                        // glow, so it is a few points larger than the 22 pt
-                        // control. What distinguishes a capsule from the glyph
-                        // disc is the ratio: the disc can never be much wider
-                        // than it is tall.
-                        check(
-                            "pin-hover (\(name)): the % chip gets the same white chip, capsule-shaped",
-                            width <= 80 && height <= 34 && width - height >= 15,
-                            "changed=\(number(width))×\(number(height)) pt "
-                                + "ratio=\(number(width / height)) "
-                                + "(a glyph disc is ≈1:1, this chip's capsule is ≈2:1)"
-                        )
-                        let chipWindowRect = CGRect(
-                            x: Double(bounds.minX) / Double(probe.scale),
-                            y: probe.windowHeight
-                                - Double(bounds.maxY) / Double(probe.scale),
-                            width: width,
-                            height: height
-                        ).insetBy(dx: -6, dy: -6)
-                        if let chipCrop = crop(chipShot, chipWindowRect),
-                           let bigChip = magnify(chipCrop, by: 3) {
-                            _ = writeProbePNG(
-                                bigChip,
-                                named: "pin-hover-\(name)-chip.png",
-                                into: directory
-                            )
-                        }
-                    } else {
-                        check(
-                            "pin-hover (\(name)): the % chip gets the same white chip, capsule-shaped",
-                            false,
-                            "no highlight where the chip's left cap is"
+                    let chipWindowRect = CGRect(
+                        x: Double(bounds.minX) / Double(probe.scale),
+                        y: probe.windowHeight
+                            - Double(bounds.maxY) / Double(probe.scale),
+                        width: width,
+                        height: height
+                    ).insetBy(dx: -6, dy: -6)
+                    if let chipCrop = crop(chipShot, chipWindowRect),
+                       let bigChip = magnify(chipCrop, by: 3) {
+                        _ = writeProbePNG(
+                            bigChip,
+                            named: "pin-hover-\(name)-chip.png",
+                            into: directory
                         )
                     }
+                } else {
+                    check(
+                        "pin-hover (\(name)): the % chip gets the same white chip, capsule-shaped",
+                        false,
+                        "no highlight where the chip's left cap is"
+                    )
                 }
             }
         }
@@ -11525,43 +11709,40 @@ enum OverlaySelfTest {
         // subtracting the two equations leaves α, and β follows. A white lift
         // has α < 1 and a **positive** β (0.24 white solves to 0.76 · idle + 61);
         // a dark ink wash would have the same α but β ≤ 0.
-        for appearanceLabel in ["dark", "light"] {
-            guard let lightEnd = measured["\(appearanceLabel)-light"],
-                  let darkEnd = measured["\(appearanceLabel)-dark"]
-            else { continue }
-            let slope = lightEnd.idle - darkEnd.idle
-            guard abs(slope) > 4 else {
-                print("[pin-hover] \(appearanceLabel): idle contrast \(number(slope)) "
-                    + "too small to solve the layer")
-                continue
-            }
-            let liftLight = lightEnd.hovered - lightEnd.idle
-            let liftDark = darkEnd.hovered - darkEnd.idle
-            let alpha = 1 + (liftLight - liftDark) / slope
-            let beta = liftLight - (alpha - 1) * lightEnd.idle
-            print(
-                "[pin-hover] \(appearanceLabel): hover layer = \(number(alpha)) · idle "
-                    + "+ \(number(beta))  (idle \(number(lightEnd.idle)) vs "
-                    + "\(number(darkEnd.idle)), lift \(number(liftLight)) vs "
-                    + "\(number(liftDark)))"
-            )
-            measured["\(appearanceLabel)-alpha"] = (alpha, beta)
-            // The solved layer, asserted. 0.24 white over the plate is
-            // `α = 1 − 0.24 = 0.76`, `β = 0.24 · 255 = 61.2`; the tolerances
-            // absorb the chip fill's own antialiasing and the plate's
-            // picture-to-picture differences. A `.primary` wash in 浅色 solves
-            // to α ≈ 0.8 with
-            // β ≈ 0 and a negative lift, which is exactly what this rejects.
-            check(
-                "pin-hover (\(appearanceLabel)): the layer solves to a 24 % white lift",
-                abs(alpha - 0.76) <= 0.10
-                    && beta >= 35 && beta <= 95
-                    && liftLight > 0 && liftDark > 0,
-                "hover = \(number(alpha)) · idle + \(number(beta)) "
-                    + "(expected ≈ 0.76 · idle + 61) "
-                    + "lift light=\(number(liftLight)) dark=\(number(liftDark))"
-            )
+        guard let lightEnd = measured["dark-light"],
+              let darkEnd = measured["dark-dark"]
+        else { return }
+        let slope = lightEnd.idle - darkEnd.idle
+        guard abs(slope) > 4 else {
+            print("[pin-hover] dark: idle contrast \(number(slope)) "
+                + "too small to solve the layer")
+            return
         }
+        let liftLight = lightEnd.hovered - lightEnd.idle
+        let liftDark = darkEnd.hovered - darkEnd.idle
+        let alpha = 1 + (liftLight - liftDark) / slope
+        let beta = liftLight - (alpha - 1) * lightEnd.idle
+        print(
+            "[pin-hover] dark: hover layer = \(number(alpha)) · idle "
+                + "+ \(number(beta))  (idle \(number(lightEnd.idle)) vs "
+                + "\(number(darkEnd.idle)), lift \(number(liftLight)) vs "
+                + "\(number(liftDark)))"
+        )
+        // The solved layer, asserted. 0.24 white over the plate is
+        // `α = 1 − 0.24 = 0.76`, `β = 0.24 · 255 = 61.2`; the tolerances
+        // absorb the chip fill's own antialiasing and the plate's
+        // picture-to-picture differences. A `.primary` wash in 浅色 solves
+        // to α ≈ 0.8 with
+        // β ≈ 0 and a negative lift, which is exactly what this rejects.
+        check(
+            "pin-hover (dark): the layer solves to a 24 % white lift",
+            abs(alpha - 0.76) <= 0.10
+                && beta >= 35 && beta <= 95
+                && liftLight > 0 && liftDark > 0,
+            "hover = \(number(alpha)) · idle + \(number(beta)) "
+                + "(expected ≈ 0.76 · idle + 61) "
+                + "lift light=\(number(liftLight)) dark=\(number(liftDark))"
+        )
     }
 
     /// The panel's action row: one family of capsules, and a read-out built
@@ -11636,7 +11817,6 @@ enum OverlaySelfTest {
             wash: Bool,
             withReadout: Bool,
             name: String? = nil,
-            scheme: ColorScheme = .dark,
             ground: Double = 0.35
         ) -> CGImage? {
             let row = ZStack {
@@ -11675,10 +11855,10 @@ enum OverlaySelfTest {
                 }
             }
             .frame(width: rowSize.width, height: rowSize.height)
-            .environment(\.colorScheme, scheme)
+            .environment(\.colorScheme, .dark)
             let hosting = NSHostingView(rootView: row)
             hosting.frame = CGRect(origin: .zero, size: rowSize)
-            hosting.appearance = NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)
+            hosting.appearance = AppearanceRuntime.appearance
             hosting.layoutSubtreeIfNeeded()
             hosting.displayIfNeeded()
             guard let rep = hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds)
@@ -11726,23 +11906,6 @@ enum OverlaySelfTest {
             }
             return best
         }
-        /// Darkest pixel inside a row rect — the ink in the light appearance.
-        func trough(_ buffer: PixelBuffer, _ rect: CGRect) -> (Int, Int, Int) {
-            var best = (255, 255, 255)
-            var bestLum = 2.0
-            let x0 = max(0, Int(rect.minX * scaleX(buffer)))
-            let x1 = min(buffer.width, Int(rect.maxX * scaleX(buffer)))
-            let y0 = max(0, Int(rect.minY * scaleY(buffer)))
-            let y1 = min(buffer.height, Int(rect.maxY * scaleY(buffer)))
-            for y in y0..<y1 {
-                for x in x0..<x1 {
-                    let rgb = buffer.rgb(x: x, y: y)
-                    let lum = luminance(rgb)
-                    if lum < bestLum { bestLum = lum; best = rgb }
-                }
-            }
-            return best
-        }
         /// Peak ink over the rect's median ground, the same ratio the dark
         /// audit uses.
         func contrast(_ buffer: PixelBuffer, _ rect: CGRect) -> Double? {
@@ -11773,19 +11936,9 @@ enum OverlaySelfTest {
                   withReadout: true,
                   name: "capsule-row-flat.png"
               ),
-              let lightImage = renderRow(
-                  wash: true,
-                  withReadout: true,
-                  name: "capsule-row-wash-light.png",
-                  scheme: .light,
-                  // The light appearance is meant for a bright page; the
-                  // 2026-10-23 capture sits on a white one (row ground #f9).
-                  ground: 0.95
-              ),
               let washed = pixelBuffer(washedImage),
               let bare = pixelBuffer(bareImage),
-              let flat = pixelBuffer(flatImage),
-              let light = pixelBuffer(lightImage)
+              let flat = pixelBuffer(flatImage)
         else {
             check("capsule: the action-row strip renders", false)
             return
@@ -11851,24 +12004,6 @@ enum OverlaySelfTest {
             readoutFill - cornerGround >= buttonFills.min()! - buttonGrounds.max()! - 2,
             "readoutContrast=\(readoutFill - cornerGround) "
                 + "buttonContrast=\(buttonFills.min()! - buttonGrounds.max()!)"
-        )
-
-        // The light appearance is the other half of the same claim: `.primary`
-        // turns black, and both surfaces still have to land on one pixel.
-        let lightReadoutFill = grey(sample(light, readoutCentre, fillY))
-        let lightButtonFills = buttonCentres.map { grey(sample(light, $0, fillY)) }
-        let lightReadoutInk = trough(light, CGRect(x: 20, y: 24, width: 76, height: 18))
-        let lightButtonInk = trough(
-            light,
-            CGRect(x: buttonCentres[0] - 11, y: 24, width: 22, height: 18)
-        )
-        check(
-            "capsule: in the light appearance both surfaces land on one pixel",
-            lightButtonFills.allSatisfy { abs(lightReadoutFill - $0) <= 2 }
-                && grey(lightReadoutInk) <= 60
-                && abs(grey(lightReadoutInk) - grey(lightButtonInk)) <= 2,
-            "readout=\(lightReadoutFill) buttons=\(lightButtonFills) "
-                + "ink=\(grey(lightReadoutInk))/\(grey(lightButtonInk))"
         )
 
         // MARK: - Same ink
@@ -12245,20 +12380,17 @@ enum OverlaySelfTest {
             GlassWash.darkScrim >= 0.35 && GlassWash.darkScrim <= 0.65,
             "scrim=\(GlassWash.darkScrim)"
         )
-        func washFloor(
-            _ scheme: ColorScheme,
-            base: CGFloat
-        ) -> (fill: (Int, Int, Int), luminance: Double)? {
+        func washFloor(base: CGFloat) -> (fill: (Int, Int, Int), luminance: Double)? {
             let size = CGSize(width: 160, height: 120)
             let root = ZStack {
                 Color(white: base)
                 LiquidGlassWash()
             }
             .frame(width: size.width, height: size.height)
-            .environment(\.colorScheme, scheme)
+            .environment(\.colorScheme, .dark)
             let hosting = NSHostingView(rootView: root)
             hosting.frame = CGRect(origin: .zero, size: size)
-            hosting.appearance = NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)
+            hosting.appearance = AppearanceRuntime.appearance
             hosting.layoutSubtreeIfNeeded()
             hosting.displayIfNeeded()
             guard let image = capture(hosting),
@@ -12271,15 +12403,14 @@ enum OverlaySelfTest {
             if let png = NSBitmapImageRep(cgImage: image)
                 .representation(using: .png, properties: [:]) {
                 try? png.write(to: directory.appendingPathComponent(
-                    "dark-wash-floor-\(scheme == .dark ? "dark" : "light").png"
+                    "dark-wash-floor.png"
                 ))
             }
             return (probe.fill, luminance(probe.fill))
         }
         // #8b is the raw composited glass measured over a white page before the
         // floor; the floor itself is what this probe is about.
-        if let darkWash = washFloor(.dark, base: 0.545),
-           let lightWash = washFloor(.light, base: 1.0) {
+        if let darkWash = washFloor(base: 0.545) {
             check(
                 "dark: a bright page under the dark wash stays below mid-grey",
                 darkWash.luminance < 0.26,
@@ -12290,13 +12421,6 @@ enum OverlaySelfTest {
                 contrast((255, 255, 255), darkWash.fill) >= 4.5,
                 "fill=\(darkWash.fill) "
                     + "ratio=\(String(format: "%.2f", contrast((255, 255, 255), darkWash.fill)))"
-            )
-            check(
-                "dark: the floor leaves the approved light wash alone",
-                lightWash.luminance > 0.85
-                    && darkWash.luminance < lightWash.luminance - 0.4,
-                "light=\(String(format: "%.3f", lightWash.luminance)) "
-                    + "dark=\(String(format: "%.3f", darkWash.luminance))"
             )
         } else {
             check("dark: the wash-floor probes render", false)
@@ -12743,40 +12867,24 @@ enum OverlaySelfTest {
             SelectionStyle.hoverDuration > 0 && SelectionStyle.hoverDuration <= 0.15,
             "duration=\(SelectionStyle.hoverDuration)"
         )
-        let lightHover = SelectionStyle.resolvedHoverFill(for: NSAppearance(named: .aqua)!)
-        let darkHover = SelectionStyle.resolvedHoverFill(for: NSAppearance(named: .darkAqua)!)
-        let lightFill = SelectionStyle.resolvedFill(for: NSAppearance(named: .aqua)!)
-        let darkFill = SelectionStyle.resolvedFill(for: NSAppearance(named: .darkAqua)!)
+        let hoverFill = SelectionStyle.resolvedHoverFill
+        let selectedFill = SelectionStyle.resolvedFill
         check(
             "hover: every row uses the same corner radius as the selection chip",
             SelectionStyle.cornerRadius == 7,
             "radius=\(SelectionStyle.cornerRadius)"
         )
         check(
-            "hover: the resolved alpha stays below selection in light and dark",
-            lightHover.alphaComponent > 0
-                && darkHover.alphaComponent > 0
-                && lightHover.alphaComponent < lightFill.alphaComponent
-                && darkHover.alphaComponent < darkFill.alphaComponent,
-            "light=\(lightHover.alphaComponent)/\(lightFill.alphaComponent) "
-                + "dark=\(darkHover.alphaComponent)/\(darkFill.alphaComponent)"
-        )
-        check(
-            "hover: the wash is neutral, not an accent colour",
-            isNeutral(lightHover) && isNeutral(darkHover),
-            "light=\(components(lightHover)) dark=\(components(darkHover))"
+            "hover: row hover is translucent and lighter than the selection",
+            hoverFill.alphaComponent > 0 && hoverFill.alphaComponent < selectedFill.alphaComponent
+                && isNeutral(hoverFill),
+            "hover=\(components(hoverFill)) selected=\(components(selectedFill))"
         )
 
-        print("[hover] --- rendered proof (pinned hover state) ---")
         let probeSize = CGSize(width: 260, height: 44)
-        // A white canvas under a light appearance makes the tint unambiguous:
-        // `Color.primary` is black, so idle is 255, the hover wash lands around
-        // 245 and the selected chip around 234 (read back through a device-RGB
-        // context, which is a couple of points off the nominal alpha — hence the
-        // "darker by at least 8" assertions instead of exact values).
         func render(hovering: Bool, selected: Bool, enabled: Bool = true) -> CGImage? {
             let root = ZStack {
-                Color.white
+                Color.black
                 HoverProbeRow(
                     title: "标注",
                     selected: selected,
@@ -12787,7 +12895,7 @@ enum OverlaySelfTest {
             .frame(width: probeSize.width, height: probeSize.height)
             let hosting = NSHostingView(rootView: root)
             hosting.frame = CGRect(origin: .zero, size: probeSize)
-            hosting.appearance = NSAppearance(named: .aqua)
+            hosting.appearance = AppearanceRuntime.appearance
             hosting.layoutSubtreeIfNeeded()
             hosting.displayIfNeeded()
             guard let rep = hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds)
@@ -12823,13 +12931,13 @@ enum OverlaySelfTest {
         }
 
         check(
-            "hover: hovering alone darkens the row",
-            idle.r - hover.r >= 8,
+            "hover: hovering alone brightens the row",
+            hover.r - idle.r >= 8,
             "idle=\(idle.r) hover=\(hover.r)"
         )
         check(
             "hover: the wash is fainter than the selected chip",
-            pick.r < hover.r && hover.r - pick.r >= 8,
+            pick.r - hover.r >= 8,
             "hover=\(hover.r) selected=\(pick.r)"
         )
         check(
@@ -12870,15 +12978,12 @@ enum OverlaySelfTest {
         let size = CGSize(width: 120, height: 80)
 
         /// Render one probe view offscreen and read the middle of both halves.
-        func samples<Content: View>(
-            _ content: Content,
-            scheme: NSAppearance.Name
-        ) -> (Int, Int, Int)? {
+        func samples<Content: View>(_ content: Content) -> (Int, Int, Int)? {
             let hosting = NSHostingView(
                 rootView: content.frame(width: size.width, height: size.height)
             )
             hosting.frame = CGRect(origin: .zero, size: size)
-            hosting.appearance = NSAppearance(named: scheme)
+            hosting.appearance = AppearanceRuntime.appearance
             hosting.layoutSubtreeIfNeeded()
             hosting.displayIfNeeded()
             guard let rep = hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds)
@@ -12892,8 +12997,7 @@ enum OverlaySelfTest {
 
         /// Left half: the app background itself. Right half: the preview plate.
         func pair(
-            _ background: AppBackgroundStyle,
-            scheme: NSAppearance.Name
+            _ background: AppBackgroundStyle
         ) -> (background: (Int, Int, Int), plate: (Int, Int, Int))? {
             AppearanceRuntime.backgroundStyle = background
             let root = HStack(spacing: 0) {
@@ -12904,7 +13008,7 @@ enum OverlaySelfTest {
                 rootView: root.frame(width: size.width, height: size.height)
             )
             hosting.frame = CGRect(origin: .zero, size: size)
-            hosting.appearance = NSAppearance(named: scheme)
+            hosting.appearance = AppearanceRuntime.appearance
             hosting.layoutSubtreeIfNeeded()
             hosting.displayIfNeeded()
             guard let rep = hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds)
@@ -12915,16 +13019,14 @@ enum OverlaySelfTest {
                   let right = pixel(image, x: Int(size.width * 0.75), y: Int(size.height / 2))
             else { return nil }
             if let png = rep.representation(using: .png, properties: [:]) {
-                let name = "preview-plate-\(background.rawValue)-"
-                    + (scheme == .darkAqua ? "dark" : "light") + ".png"
+                let name = "preview-plate-\(background.rawValue)-dark.png"
                 try? png.write(to: directory.appendingPathComponent(name))
             }
             return ((left.r, left.g, left.b), (right.r, right.g, right.b))
         }
 
         print("[preview-plate] --- 纯色: the plate is the window's own colour ---")
-        guard let solidLight = pair(.solid, scheme: .aqua),
-              let solidDark = pair(.solid, scheme: .darkAqua)
+        guard let solidDark = pair(.solid)
         else {
             check("preview: the plate probe renders", false)
             return
@@ -12935,21 +13037,9 @@ enum OverlaySelfTest {
                 && abs(lhs.2 - rhs.2) <= tolerance
         }
         check(
-            "preview: 纯色 paints the preview plate in windowBackgroundColor (浅色)",
-            near(solidLight.background, solidLight.plate),
-            "window=\(solidLight.background) plate=\(solidLight.plate)"
-        )
-        check(
             "preview: 纯色 paints the preview plate in windowBackgroundColor (深色)",
             near(solidDark.background, solidDark.plate),
             "window=\(solidDark.background) plate=\(solidDark.plate)"
-        )
-        // The trap this replaces: a near-black plate in 浅色 (56/56/56) and an
-        // even darker one in 深色 (25/25/25). Neither appearance may go back.
-        check(
-            "preview: the plate is not a dark stage any more (浅色)",
-            solidLight.plate.0 > 200,
-            "plate=\(solidLight.plate)"
         )
         check(
             "preview: the plate is not a dark stage any more (深色)",
@@ -12961,111 +13051,98 @@ enum OverlaySelfTest {
         // The list side paints `GlassWash.fill(GlassWash.inset)` over its card;
         // the preview plate has to be that exact colour, not a private tint.
         func washReference(
-            _ background: AppBackgroundStyle,
-            scheme: NSAppearance.Name
+            _ background: AppBackgroundStyle
         ) -> (Int, Int, Int)? {
             AppearanceRuntime.backgroundStyle = background
             let root = ZStack {
                 Color(white: 0.55)
                 Color.clear.background { GlassWash.fill(GlassWash.inset) }
             }
-            return samples(root, scheme: scheme)
+            return samples(root)
         }
         func plateOverGrey(
-            _ background: AppBackgroundStyle,
-            scheme: NSAppearance.Name
+            _ background: AppBackgroundStyle
         ) -> (Int, Int, Int)? {
             AppearanceRuntime.backgroundStyle = background
             let root = ZStack {
                 Color(white: 0.55)
                 Color.clear.previewPlate(cornerRadius: 0)
             }
-            return samples(root, scheme: scheme)
+            return samples(root)
         }
-        for scheme: NSAppearance.Name in [.aqua, .darkAqua] {
-            let label = scheme == .darkAqua ? "深色" : "浅色"
-            for background in [AppBackgroundStyle.liquidGlass, .translucent] {
-                guard let wash = washReference(background, scheme: scheme),
-                      let plate = plateOverGrey(background, scheme: scheme)
-                else {
-                    check("preview: the \(background.rawValue) plate probe renders (\(label))", false)
-                    continue
-                }
-                check(
-                    "preview: \(background.title) \(label) paints the list's inset wash",
-                    near(wash, plate),
-                    "wash=\(wash) plate=\(plate)"
-                )
+        for background in [AppBackgroundStyle.liquidGlass, .translucent] {
+            guard let wash = washReference(background),
+                  let plate = plateOverGrey(background)
+            else {
+                check("preview: the \(background.rawValue) plate probe renders (深色)", false)
+                continue
             }
+            check(
+                "preview: \(background.title) 深色 paints the list's inset wash",
+                near(wash, plate),
+                "wash=\(wash) plate=\(plate)"
+            )
         }
         // The action bar under 复制 / 粘贴 / 固定 is the same bottom as the
         // plate above it. It used to be a live GlassBackdrop + LiquidGlassWash
         // layer, which read as a seam 20 pt under the picture.
         func actionBarOverGrey(
-            _ background: AppBackgroundStyle,
-            scheme: NSAppearance.Name
+            _ background: AppBackgroundStyle
         ) -> (Int, Int, Int)? {
             AppearanceRuntime.backgroundStyle = background
             let root = ZStack {
                 Color(white: 0.55)
                 Color.clear.background { PreviewActionBarSurface() }
             }
-            return samples(root, scheme: scheme)
+            return samples(root)
         }
-        for scheme: NSAppearance.Name in [.aqua, .darkAqua] {
-            let label = scheme == .darkAqua ? "深色" : "浅色"
-            for background in [AppBackgroundStyle.solid, .liquidGlass, .translucent] {
-                guard let plate = plateOverGrey(background, scheme: scheme),
-                      let bar = actionBarOverGrey(background, scheme: scheme)
-                else {
-                    check("preview: the \(background.rawValue) action-bar probe renders (\(label))", false)
-                    continue
-                }
-                check(
-                    "preview: \(background.title) \(label) paints the action bar in the plate's bottom",
-                    near(plate, bar),
-                    "plate=\(plate) bar=\(bar)"
+        for background in [AppBackgroundStyle.solid, .liquidGlass, .translucent] {
+            guard let plate = plateOverGrey(background),
+                  let bar = actionBarOverGrey(background)
+            else {
+                check("preview: the \(background.rawValue) action-bar probe renders (深色)", false)
+                continue
+            }
+            check(
+                "preview: \(background.title) 深色 paints the action bar in the plate's bottom",
+                near(plate, bar),
+                "plate=\(plate) bar=\(bar)"
+            )
+            if background == .liquidGlass {
+                AppearanceRuntime.backgroundStyle = background
+                let host = NSHostingView(
+                    rootView: ZStack {
+                        Color(white: 0.55)
+                        Color.clear.background { PreviewActionBarSurface() }
+                    }.frame(width: size.width, height: size.height)
                 )
-                if background == .liquidGlass {
-                    AppearanceRuntime.backgroundStyle = background
-                    let host = NSHostingView(
-                        rootView: ZStack {
-                            Color(white: 0.55)
-                            Color.clear.background { PreviewActionBarSurface() }
-                        }.frame(width: size.width, height: size.height)
-                    )
-                    host.frame = CGRect(origin: .zero, size: size)
-                    host.appearance = NSAppearance(named: scheme)
-                    host.layoutSubtreeIfNeeded()
-                    host.displayIfNeeded()
-                    if let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) {
-                        host.cacheDisplay(in: host.bounds, to: rep)
-                        if let png = rep.representation(using: .png, properties: [:]) {
-                            try? png.write(
-                                to: directory.appendingPathComponent(
-                                    "preview-action-bar-\(label).png"
-                                )
+                host.frame = CGRect(origin: .zero, size: size)
+                host.appearance = AppearanceRuntime.appearance
+                host.layoutSubtreeIfNeeded()
+                host.displayIfNeeded()
+                if let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) {
+                    host.cacheDisplay(in: host.bounds, to: rep)
+                    if let png = rep.representation(using: .png, properties: [:]) {
+                        try? png.write(
+                            to: directory.appendingPathComponent(
+                                "preview-action-bar-深色.png"
                             )
-                        }
+                        )
                     }
                 }
             }
         }
 
-        guard let glassLight = plateOverGrey(.liquidGlass, scheme: .aqua),
-              let translucLight = plateOverGrey(.translucent, scheme: .aqua)
+        guard let glassPlate = plateOverGrey(.liquidGlass),
+              let translucentPlate = plateOverGrey(.translucent)
         else {
             check("preview: both glass tiers render", false)
             return
         }
         check(
             "preview: 液态玻璃 and 半透明 paint the same plate",
-            near(glassLight, translucLight),
-            "liquid=\(glassLight) translucent=\(translucLight)"
-        )
-        print(
-            "[preview-plate] 纯色 light plate=\(solidLight.plate) window=\(solidLight.background) "
-                + "dark plate=\(solidDark.plate) window=\(solidDark.background)"
+            near(glassPlate, translucentPlate),
+            "liquid=\(glassPlate) translucent=\(translucentPlate)"
         )
     }
 
@@ -13388,12 +13465,10 @@ enum OverlaySelfTest {
         check(
             "appearance: the three columns use a 6 % coat over a depth plate",
             abs(GlassWash.card - 0.06) < 1e-9
-                && abs(GlassWash.columnPlateLight - 0.045) < 1e-9
-                && abs(GlassWash.columnPlateDark - 0.08) < 1e-9
+                && abs(GlassWash.columnPlate - 0.08) < 1e-9
                 && GlassWash.slab == 0.20
                 && GlassWash.inset == 0.10,
-            "coat=\(GlassWash.card) plate=\(GlassWash.columnPlateLight)/"
-                + "\(GlassWash.columnPlateDark) slab=\(GlassWash.slab) "
+            "coat=\(GlassWash.card) plate=\(GlassWash.columnPlate) slab=\(GlassWash.slab) "
                 + "inset=\(GlassWash.inset)"
         )
 
@@ -13413,10 +13488,9 @@ enum OverlaySelfTest {
         GlassOpacityRuntime.shared.applyPanel(GlassOpacityRuntime.panelDefaultValue)
 
         check(
-            "appearance: 板块不透明度 ships the same 8 % the one slider did",
-            abs(GlassOpacityRuntime.panelDefaultValue - 0.08) < 1e-9
-                && GlassOpacityRuntime.panelDefaultValue
-                    == GlassOpacityRuntime.defaultValue,
+            "appearance: new installations start with a clear window wash and a 5% panel wash",
+            GlassOpacityRuntime.defaultValue == 0 && GlassOpacityRuntime.shared.windowWashDark == 0
+                && abs(GlassOpacityRuntime.panelDefaultValue - 0.05) < 1e-9,
             "panel=\(GlassOpacityRuntime.panelDefaultValue) "
                 + "window=\(GlassOpacityRuntime.defaultValue)"
         )
@@ -13424,34 +13498,22 @@ enum OverlaySelfTest {
         func panelAlpha(_ tier: Double) -> Double {
             NSColor(GlassWash.fill(tier)).alphaComponent
         }
-        // The split must not move the shipped look: at the panel default the coat
-        // is 0.06 × (0.08 / 0.15) = 0.032 — exactly the pre-split number — and
-        // `panelPlateScale` is exactly 1, so the authored 4.5 % / 8 % plate is
-        // untouched too.
-        let coastAtPanelDefault = panelAlpha(GlassWash.card)
-        let plateScaleAtDefault = GlassOpacityRuntime.shared.panelPlateScale
+        // Users with an existing 8% preference retain the original plate and coat.
+        GlassOpacityRuntime.shared.applyPanel(0.08)
+        let referenceCoat = panelAlpha(GlassWash.card)
+        let referencePlate = GlassOpacityRuntime.shared.panelPlateScale
         check(
-            "appearance: the panel default reproduces the pre-split card stack",
-            abs(coastAtPanelDefault - 0.06 * (0.08 / 0.15)) < 1e-6
-                && abs(plateScaleAtDefault - 1) < 1e-9,
-            "coat=\(coastAtPanelDefault) plateScale=\(plateScaleAtDefault)"
+            "appearance: a saved 8% panel wash retains its original card stack",
+            abs(referenceCoat - 0.06 * (0.08 / 0.15)) < 1e-6 && abs(referencePlate - 1) < 1e-9,
+            "coat=\(referenceCoat) plateScale=\(referencePlate)"
         )
-        // A window-coloured plate is what made the columns *lighter* than the
-        // window in 浅色: the window background is pure white there. The plate
-        // has to be a dark wash in both appearances.
-        let lightColumnPlate = GlassSurfaceFactory.columnPlateColor(dark: false)
-        let darkColumnPlate = GlassSurfaceFactory.columnPlateColor(dark: true)
-        let lightColumnComponents = lightColumnPlate.usingColorSpace(.sRGB)!
-        let darkColumnComponents = darkColumnPlate.usingColorSpace(.sRGB)!
+        let columnPlate = GlassSurfaceFactory.columnPlateColor()
+        let rgb = columnPlate.usingColorSpace(.sRGB)!
         check(
-            "appearance: the column plate is a black depth wash in both appearances",
-            lightColumnComponents.redComponent < 0.02
-                && lightColumnComponents.greenComponent < 0.02
-                && lightColumnComponents.blueComponent < 0.02
-                && darkColumnComponents.redComponent < 0.02
-                && abs(lightColumnComponents.alphaComponent - 0.045) < 1e-9
-                && abs(darkColumnComponents.alphaComponent - 0.08) < 1e-9,
-            "light=\(components(lightColumnPlate)) dark=\(components(darkColumnPlate))"
+            "appearance: the column depth plate is an 8% black wash",
+            max(rgb.redComponent, rgb.greenComponent, rgb.blueComponent) < 0.02
+                && abs(rgb.alphaComponent - 0.08) < 1e-9,
+            "plate=\(components(columnPlate))"
         )
 
         // 0 % has to *really* clear the card: the owner's complaint was that the
@@ -13461,17 +13523,15 @@ enum OverlaySelfTest {
         let coatAtPanelZero = panelAlpha(GlassWash.card)
         let slabAtPanelZero = panelAlpha(GlassWash.slab)
         let insetAtPanelZero = panelAlpha(GlassWash.inset)
-        let plateAtPanelZero = GlassSurfaceFactory.columnPlateColor(dark: false).alphaComponent
-        let darkPlateAtPanelZero = GlassSurfaceFactory.columnPlateColor(dark: true).alphaComponent
+        let plateAtPanelZero = GlassSurfaceFactory.columnPlateColor().alphaComponent
         check(
             "appearance: 板块不透明度 0 erases the coat, the slabs and the plate",
             coatAtPanelZero < 1e-9
                 && slabAtPanelZero < 1e-9
                 && insetAtPanelZero < 1e-9
-                && plateAtPanelZero < 1e-9
-                && darkPlateAtPanelZero < 1e-9,
+                && plateAtPanelZero < 1e-9,
             "coat=\(coatAtPanelZero) slab=\(slabAtPanelZero) inset=\(insetAtPanelZero) "
-                + "plate=\(plateAtPanelZero)/\(darkPlateAtPanelZero)"
+                + "plate=\(plateAtPanelZero)"
         )
         // 100 % has to be clearly deeper, not lighter: the coat alone cannot do
         // that (it is `windowBackgroundColor`, which is white in 浅色), so the
@@ -13487,18 +13547,16 @@ enum OverlaySelfTest {
         GlassOpacityRuntime.shared.applyPanel(GlassOpacityRuntime.range.upperBound)
         let coatAtPanelFull = panelAlpha(GlassWash.card)
         let slabAtPanelFull = panelAlpha(GlassWash.slab)
-        let plateAtPanelFull = GlassSurfaceFactory.columnPlateColor(dark: false).alphaComponent
-        let darkPlateAtPanelFull = GlassSurfaceFactory.columnPlateColor(dark: true).alphaComponent
+        let plateAtPanelFull = GlassSurfaceFactory.columnPlateColor().alphaComponent
         check(
             "appearance: 板块不透明度 100 deepens the plate, not the white coat",
             abs(coatAtPanelFull - 0.06) < 1e-6
                 && abs(coatAtPanelFull - coatAtRecipe) < 1e-9
                 && abs(slabAtPanelFull - 0.20) < 1e-6
-                && plateAtPanelFull > 0.5
-                && darkPlateAtPanelFull > 0.99,
+                && plateAtPanelFull > 0.99,
             "coat=\(coatAtPanelFull) coat@15%=\(coatAtRecipe) "
                 + "slab=\(slabAtPanelFull) "
-                + "plate=\(plateAtPanelFull)/\(darkPlateAtPanelFull)"
+                + "plate=\(plateAtPanelFull)"
         )
         // The two dimensions are independent. Moving 背景不透明度 must not touch a
         // single panel alpha (and vice versa); that is what the owner's
@@ -13508,14 +13566,14 @@ enum OverlaySelfTest {
         let panelProbeAtWindowZero = (
             panelAlpha(GlassWash.card),
             panelAlpha(GlassWash.slab),
-            GlassSurfaceFactory.columnPlateColor(dark: false).alphaComponent,
+            GlassSurfaceFactory.columnPlateColor().alphaComponent,
             GlassOpacityRuntime.shared.panelScale
         )
         GlassOpacityRuntime.shared.apply(GlassOpacityRuntime.range.upperBound)
         let panelProbeAtWindowFull = (
             panelAlpha(GlassWash.card),
             panelAlpha(GlassWash.slab),
-            GlassSurfaceFactory.columnPlateColor(dark: false).alphaComponent,
+            GlassSurfaceFactory.columnPlateColor().alphaComponent,
             GlassOpacityRuntime.shared.panelScale
         )
         check(
@@ -13526,24 +13584,18 @@ enum OverlaySelfTest {
                 && panelProbeAtWindowZero.3 == panelProbeAtWindowFull.3,
             "panel@bg0=\(panelProbeAtWindowZero) panel@bg1=\(panelProbeAtWindowFull)"
         )
-        GlassOpacityRuntime.shared.apply(GlassOpacityRuntime.defaultValue)
+        GlassOpacityRuntime.shared.apply(0.08)
         let windowWashAtPanelDefault = GlassOpacityRuntime.shared.windowWashDark
-        let lightWashAtPanelDefault = GlassOpacityRuntime.shared.windowWash(for: .light)
         GlassOpacityRuntime.shared.applyPanel(0)
         let windowWashAtPanelZero = GlassOpacityRuntime.shared.windowWashDark
-        let lightWashAtPanelZero = GlassOpacityRuntime.shared.windowWash(for: .light)
         GlassOpacityRuntime.shared.applyPanel(1)
         let windowWashAtPanelFull = GlassOpacityRuntime.shared.windowWashDark
-        let lightWashAtPanelFull = GlassOpacityRuntime.shared.windowWash(for: .light)
         check(
             "appearance: 板块不透明度 never moves the window wash",
             windowWashAtPanelZero == windowWashAtPanelFull
                 && windowWashAtPanelZero == windowWashAtPanelDefault
-                && lightWashAtPanelZero == lightWashAtPanelFull
-                && lightWashAtPanelZero == lightWashAtPanelDefault
                 && abs(windowWashAtPanelDefault - 0.08) < 1e-9,
-            "dark=\(windowWashAtPanelZero)/\(windowWashAtPanelDefault)/\(windowWashAtPanelFull) "
-                + "light=\(lightWashAtPanelZero)/\(lightWashAtPanelDefault)/\(lightWashAtPanelFull)"
+            "dark=\(windowWashAtPanelZero)/\(windowWashAtPanelDefault)/\(windowWashAtPanelFull)"
         )
         // A hand-edited defaults file must not reach the renderer unclamped.
         check(
@@ -13568,7 +13620,6 @@ enum OverlaySelfTest {
             "appearance: the footer explains both sliders and the 实色 caveat",
             SettingsView.appearanceOpacityFooter.contains("背景不透明度")
                 && SettingsView.appearanceOpacityFooter.contains("板块不透明度")
-                && SettingsView.appearanceOpacityFooter.contains("互不影响")
                 && SettingsView.appearanceOpacityFooter.contains("实色"),
             "footer=\(SettingsView.appearanceOpacityFooter)"
         )
@@ -13581,54 +13632,27 @@ enum OverlaySelfTest {
         GlassOpacityRuntime.shared.apply(savedWindowWash)
         GlassOpacityRuntime.shared.applyPanel(savedPanelWash)
 
-        // The bug behind the dark columns: `windowBackgroundColor` is a dynamic
-        // colour. Resolved without the surface's own appearance it used the
-        // *process* appearance (深色 on this machine) even inside a forced-浅色
-        // window, so the flat plate was near-black in a light card.
-        let lightPlate = GlassSurfaceFactory.liquidGlassTint(
-            0.20, appearance: NSAppearance(named: .aqua)!
-        )
-        let darkPlate = GlassSurfaceFactory.liquidGlassTint(
-            0.20, appearance: NSAppearance(named: .darkAqua)!
-        )
-        let lightComponents = lightPlate.usingColorSpace(.sRGB)!
-        let darkComponents = darkPlate.usingColorSpace(.sRGB)!
+        let tint = GlassSurfaceFactory.liquidGlassTint(0.20).usingColorSpace(.sRGB)!
         check(
-            "appearance: the card plate resolves 浅色 white and 深色 near-black",
-            lightComponents.redComponent > 0.6
-                && darkComponents.redComponent < 0.3
-                && abs(lightComponents.alphaComponent - 0.20) < 1e-9,
-            "light=\(components(lightPlate)) dark=\(components(darkPlate))"
+            "appearance: the material uses the dark window tint",
+            tint.redComponent < 0.3 && abs(tint.alphaComponent - 0.20) < 1e-6,
+            "tint=\(components(tint))"
         )
-        let lightCard = GlassSurfaceFactory.makeBackdrop(
-            cornerRadius: 12,
-            style: .clear,
-            plateColor: lightColumnPlate,
-            offscreen: false,
-            appearance: NSAppearance(named: .aqua)!,
-            backgroundStyle: .liquidGlass,
-            glassAllowed: true
+        let card = GlassSurfaceFactory.makeBackdrop(
+            cornerRadius: 12, style: .clear, plateColor: columnPlate, offscreen: false,
+            backgroundStyle: .liquidGlass, glassAllowed: true
         )
         check(
-            "appearance: the column plate alpha and colour reach the AppKit tint",
-            abs((lightCard.layer?.backgroundColor?.alpha ?? -1) - 0.045) < 1e-6
-                && (lightCard.layer?.backgroundColor?.components?.first ?? 1) < 0.02,
-            "alpha=\(lightCard.layer?.backgroundColor?.alpha ?? -1) "
-                + "colour=\(String(describing: lightCard.layer?.backgroundColor?.components))"
+            "appearance: column depth reaches the AppKit material",
+            abs((card.layer?.backgroundColor?.alpha ?? -1) - 0.08) < 1e-6
+                && (card.layer?.backgroundColor?.components?.first ?? 1) < 0.02
         )
-        // 实色 / offscreen cards must resolve in the same appearance too.
         let solidCard = GlassSurfaceFactory.makeBackdrop(
-            cornerRadius: 12,
-            style: .clear,
-            offscreen: true,
-            appearance: NSAppearance(named: .aqua)!,
-            backgroundStyle: .solid,
-            glassAllowed: true
+            cornerRadius: 12, style: .clear, offscreen: true, backgroundStyle: .solid
         )
         check(
-            "appearance: the opaque card resolves in 浅色, not the system 深色",
-            (solidCard.layer?.backgroundColor?.components?.first ?? 0) > 0.6,
-            "colour=\(String(describing: solidCard.layer?.backgroundColor?.components))"
+            "appearance: the opaque card uses the dark surface tint",
+            (solidCard.layer?.backgroundColor?.components?.first ?? 1) < 0.3
         )
 
         // Render the 主题 card and count its sliders: exactly one.
@@ -13980,19 +14004,9 @@ enum OverlaySelfTest {
         window.close()
 
         print("[glass] --- neutral selection + formats ---")
-        let light = SelectionStyle.resolvedFill(for: NSAppearance(named: .aqua)!)
-        let dark = SelectionStyle.resolvedFill(for: NSAppearance(named: .darkAqua)!)
-        check(
-            "glass: the selected pill / chip alpha is < 1",
-            light.alphaComponent > 0 && light.alphaComponent < 1
-                && dark.alphaComponent > 0 && dark.alphaComponent < 1,
-            "light=\(light.alphaComponent) dark=\(dark.alphaComponent)"
-        )
-        check(
-            "glass: the selected pill / chip is neutral, not accent blue",
-            isNeutral(light) && isNeutral(dark),
-            "light=\(components(light)) dark=\(components(dark))"
-        )
+        let fill = SelectionStyle.resolvedFill
+        check("glass: the selected pill uses a translucent neutral tint",
+              fill.alphaComponent > 0 && fill.alphaComponent < 1 && isNeutral(fill))
         check(
             "glass: the colour picker offers HEX / RGB / HSL",
             ColorPickFormat.allCases.map(\.rawValue) == ["hex", "rgb", "hsl"],
@@ -14427,8 +14441,7 @@ enum OverlaySelfTest {
 
     /// iShot's `needFilletOfnotSingleWindow` / `needShadowOfnotSingleWindow`
     /// pair. Deterministic on purpose: a known bitmap plus known parameters must
-    /// produce an exact output size and known pixels, and an untouched install
-    /// must keep the pre-existing (undecorated) output.
+    /// produce an exact output size and known pixels.
     private static func runExportDecorationTests(into directory: URL) {
         guard let source = makeBeautifySourceImage(width: 600, height: 400),
               let sourceCentre = pixel(source, x: 300, y: 200) else {
@@ -14436,15 +14449,19 @@ enum OverlaySelfTest {
             return
         }
 
-        // 1. Settings → decoration, and the "off by default" guarantee.
+        // 1. Factory decoration and its off switches.
         let suite = "unseen.selftest.export.\(UUID().uuidString)"
         let scratch = UserDefaults(suiteName: suite)!
         scratch.removePersistentDomain(forName: suite)
         let settings = AppSettings(defaults: scratch)
         defer { scratch.removePersistentDomain(forName: suite) }
 
+        check("export: both decoration switches are enabled on a fresh install",
+              settings.captureCornerRadiusEnabled && settings.captureShadowEnabled)
+        settings.captureCornerRadiusEnabled = false
+        settings.captureShadowEnabled = false
         check(
-            "export: both 圆角 / 阴影 toggles default off",
+            "export: both switches off disables decoration",
             !settings.captureCornerRadiusEnabled && !settings.captureShadowEnabled
                 && settings.screenshotDecoration == ScreenshotDecoration.none,
             "decoration=\(settings.screenshotDecoration)"
@@ -14567,7 +14584,158 @@ enum OverlaySelfTest {
         _ = directory
     }
 
-    private static func runCameraOverlayTests() {
+    /// A captured window can have a larger native corner radius than the export
+    /// fillet. Its transparent shoulders (and holes in a composite) must cast
+    /// only the shadow from nearby visible pixels.
+    private static func runShadowContourTests() {
+        guard let fixture = CGContext(data: nil, width: 128, height: 96, bitsPerComponent: 8,
+                                      bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+              let empty = fixture.makeImage() else {
+            check("shadow: builds transparent fixture", false)
+            return
+        }
+        fixture.setFillColor(CGColor(gray: 1, alpha: 1))
+        fixture.addPath(CGPath(roundedRect: CGRect(x: 0, y: 0, width: 128, height: 96),
+                               cornerWidth: 28, cornerHeight: 28, transform: nil))
+        fixture.fillPath()
+        guard let window = fixture.makeImage() else { check("shadow: builds window fixture", false); return }
+
+        for radius: CGFloat in [0, 4] {
+            let style = ScreenshotDecoration(cornerRadius: radius, shadowSize: 20)
+            let export = ScreenshotDecorator.render(window, scale: 1, decoration: style)
+            let styled = BeautifyRenderer.render(window, options: BeautifyOptions(
+                padding: 20, cornerRadius: radius, shadowRadius: 20, background: .transparent))
+            for (name, output) in [("export", export), ("beautify", styled)] {
+                let shoulders = [(21, 21), (146, 21), (21, 114), (146, 114)].compactMap {
+                    pixel(output, x: $0.0, y: $0.1)?.a
+                }
+                check("shadow: \(name) follows all four window corners at radius \(radius)",
+                      shoulders.count == 4 && shoulders.allSatisfy { $0 < 77 }
+                        && (pixel(output, x: 18, y: 68)?.a ?? 0) > 0
+                        && pixel(output, x: 84, y: 68)?.r == 255, "corner alphas=\(shoulders)")
+            }
+            let paper = ScreenshotDecorator.render(window, scale: 1, decoration: style, background: .white)
+            let corner = pixel(paper, x: 21, y: 21)
+            check("shadow: JPEG paper remains visible through a transparent corner at radius \(radius)",
+                  corner?.a == 255 && (corner?.r ?? 0) > 178)
+            let clear = ScreenshotDecorator.render(empty, scale: 1, decoration: style)
+            check("shadow: fully transparent content casts no shadow at radius \(radius)",
+                  pixel(clear, x: 84, y: 68)?.a == 0 && pixel(clear, x: 18, y: 68)?.a == 0)
+        }
+
+        fixture.fill(CGRect(x: 0, y: 0, width: 128, height: 96))
+        guard let rectangle = fixture.makeImage() else { check("shadow: builds opaque fixture", false); return }
+        for scale: CGFloat in [1, 2] {
+            let style = ScreenshotDecoration(cornerRadius: 12, shadowSize: 8)
+            let rounded = ScreenshotDecorator.render(rectangle, scale: scale,
+                                                     decoration: ScreenshotDecoration(cornerRadius: style.cornerRadius))
+            let shadowed = ScreenshotDecorator.render(rectangle, scale: scale, decoration: style)
+            let pad = Int(ScreenshotDecorator.padding(for: style, scale: scale))
+            var edgeSamples = 0, excessOpacity = 0
+            for y in 0..<Int(style.cornerRadius * scale) {
+                for x in 0..<Int(style.cornerRadius * scale) {
+                    guard let coverage = pixel(rounded, x: x, y: y)?.a, (16...239).contains(coverage),
+                          let result = pixel(shadowed, x: x + pad, y: y + pad)?.a else { continue }
+                    edgeSamples += 1
+                    // The antialiased edge has one coverage pass, and a shadow
+                    // of at most 30% opacity shows through the uncovered part.
+                    let maximum = coverage + Int(ceil(Double(255 - coverage) * ScreenshotDecorator.shadowOpacity))
+                    excessOpacity = max(excessOpacity, result - maximum)
+                }
+            }
+            check("shadow: antialiased opaque corners have no dark rim at \(scale)×",
+                  edgeSamples > 0 && excessOpacity <= 2, "samples=\(edgeSamples) excess alpha=\(excessOpacity)")
+        }
+    }
+
+    private static func runWindowContourDeliveryTests(into directory: URL) async {
+        let size = CGSize(width: 128, height: 96)
+        guard let context = CGContext(data: nil, width: 256, height: 192, bitsPerComponent: 8,
+                                      bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
+            check("window contour: create a Retina fixture", false)
+            return
+        }
+        let frame = CGRect(x: 0, y: 0, width: 256, height: 192)
+        let outline = CGPath(roundedRect: frame, cornerWidth: 48, cornerHeight: 48, transform: nil)
+        context.setFillColor(CGColor(gray: 1, alpha: 1))
+        context.addPath(outline)
+        context.fillPath()
+        guard let isolated = context.makeImage() else {
+            check("window contour: render the isolated window fixture", false)
+            return
+        }
+        context.setBlendMode(.destinationOver)
+        context.setFillColor(CGColor(srgbRed: 0.37, green: 0.24, blue: 0.16, alpha: 1))
+        context.fill(frame)
+        guard let desktop = context.makeImage() else {
+            check("window contour: render the desktop fixture", false)
+            return
+        }
+
+        let shot = await CaptureOverlayController.regionWindowShot(5150, matching: size) { id in
+            guard id == 5150 else { throw CaptureError.windowNotFound }
+            return CapturedScreenshot(image: isolated, scale: 2, contour: .nativeWindow)
+        }
+        let style = ScreenshotDecoration(cornerRadius: 12, shadowSize: 28)
+        let old = ScreenshotDecorator.render(desktop, scale: 2, decoration: style)
+        let native = ScreenshotDecorator.exportStyle(style, for: shot?.contour ?? .region)
+        let output = ScreenshotDecorator.render(shot?.image ?? desktop, scale: 2, decoration: native)
+        let pad = Int(ScreenshotDecorator.padding(for: style, scale: 2))
+        let corners = [pad + 17, pad + 255 - 17]
+        let y = pad + 2
+        check("window contour: native alpha removes opaque desktop fringe from both upper corners",
+              corners.allSatisfy { (pixel(old, x: $0, y: y)?.a ?? 0) > 240
+                  && (pixel(output, x: $0, y: y)?.a ?? 255) < 77 }
+                && pixel(output, x: pad + 128, y: y)?.r == 255)
+        writePNG(output, to: directory.appendingPathComponent("window-corners-retina.png"))
+
+        let fallback = CaptureOverlayController.displayCrop(CapturedScreenshot(image: desktop, scale: 2), windowID: 5150)
+        let fallbackStyle = ScreenshotDecorator.exportStyle(style, for: fallback.contour)
+        let cropped = ScreenshotDecorator.render(fallback.image, scale: 2, decoration: fallbackStyle)
+        let bottom = cropped.height - y - 1
+        check("window contour: the display fallback removes the matte at all four corners",
+              [(corners[0], y), (corners[1], y), (corners[0], bottom), (corners[1], bottom)].allSatisfy {
+                  (pixel(cropped, x: $0.0, y: $0.1)?.a ?? 255) < 77
+              } && pixel(cropped, x: pad + 128, y: y)?.r == 255)
+        check("window contour: only a whole window bypasses the region fillet",
+              ScreenshotDecorator.exportStyle(style, for: .region) == style
+                && native.cornerRadius == 0 && native.shadowSize == style.shadowSize
+                && ScreenCapture.windowContour(for: isolated) == .nativeWindow
+                && ScreenCapture.windowContour(for: desktop) == .windowFromDisplay)
+
+        let resized = await CaptureOverlayController.regionWindowShot(5150, matching: CGSize(width: 126, height: 96)) { _ in
+            CapturedScreenshot(image: isolated, scale: 2, contour: .nativeWindow)
+        }
+        check("window contour: fall back to the crop when the captured window has resized", resized == nil)
+    }
+
+    private static func runLongShadowExportTest() {
+        let width = 8, limit = ScrollStitcher.maximumOutputHeight
+        guard let fixture = CGContext(data: nil, width: width, height: limit + 1, bitsPerComponent: 8,
+                                      bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
+            check("shadow: builds tall scroll fixture", false)
+            return
+        }
+        fixture.setFillColor(CGColor(gray: 1, alpha: 1))
+        fixture.fill(CGRect(x: 0, y: 0, width: width, height: limit + 1))
+        guard let oversized = fixture.makeImage(),
+              let source = oversized.cropping(to: CGRect(x: 0, y: 0, width: width, height: limit)) else {
+            check("shadow: builds maximum-height source", false)
+            return
+        }
+        let style = ScreenshotDecoration(cornerRadius: 2, shadowSize: 4)
+        let output = ScreenshotDecorator.render(source, scale: 1, decoration: style)
+        let rejected = ScreenshotDecorator.render(oversized, scale: 1, decoration: style)
+        check("shadow: the longest supported scroll retains its pixels and shadow padding",
+              output.width == width + 8 && output.height == limit + 8 && rejected === oversized
+                && pixel(output, x: 8, y: 8)?.r == 255 && pixel(output, x: 8, y: limit)?.r == 255
+                && (pixel(output, x: 3, y: limit / 2)?.a ?? 0) > 0)
+    }
+
+    private static func runCameraPlacementTests() {
         let screen = CGRect(x: 0, y: 0, width: 1_440, height: 900)
         let medium = CameraSize.medium.size
         let small = CameraSize.small.size
@@ -14580,21 +14748,21 @@ enum OverlaySelfTest {
             "small=\(small) medium=\(medium) large=\(large)"
         )
 
-        let topLeft = CameraPlacement.frame(size: medium, screenFrame: screen, position: .topLeft)
-        let topRight = CameraPlacement.frame(size: medium, screenFrame: screen, position: .topRight)
-        let bottomLeft = CameraPlacement.frame(size: medium, screenFrame: screen, position: .bottomLeft)
-        let bottomRight = CameraPlacement.frame(size: medium, screenFrame: screen, position: .bottomRight)
+        let topLeft = CameraPlacement.frame(size: medium, visibleFrame: screen, position: .topLeft)
+        let topRight = CameraPlacement.frame(size: medium, visibleFrame: screen, position: .topRight)
+        let bottomLeft = CameraPlacement.frame(size: medium, visibleFrame: screen, position: .bottomLeft)
+        let bottomRight = CameraPlacement.frame(size: medium, visibleFrame: screen, position: .bottomRight)
         check(
             "camera: four corners land at the expected frames",
-            sameRect(topLeft, CGRect(x: 24, y: 696, width: 240, height: 180))
-                && sameRect(topRight, CGRect(x: 1_176, y: 696, width: 240, height: 180))
-                && sameRect(bottomLeft, CGRect(x: 24, y: 24, width: 240, height: 180))
-                && sameRect(bottomRight, CGRect(x: 1_176, y: 24, width: 240, height: 180)),
+            sameRect(topLeft, CGRect(x: 16, y: 704, width: 240, height: 180))
+                && sameRect(topRight, CGRect(x: 1_184, y: 704, width: 240, height: 180))
+                && sameRect(bottomLeft, CGRect(x: 16, y: 16, width: 240, height: 180))
+                && sameRect(bottomRight, CGRect(x: 1_184, y: 16, width: 240, height: 180)),
             "tl=\(topLeft) tr=\(topRight) bl=\(bottomLeft) br=\(bottomRight)"
         )
 
         let tinyScreen = CGRect(x: 0, y: 0, width: 200, height: 150)
-        let clamped = CameraPlacement.frame(size: large, screenFrame: tinyScreen, position: .bottomRight)
+        let clamped = CameraPlacement.frame(size: large, visibleFrame: tinyScreen, position: .bottomRight)
         check(
             "camera: a panel larger than the screen is clamped inside it",
             sameRect(clamped, tinyScreen),
@@ -14604,7 +14772,7 @@ enum OverlaySelfTest {
         let offsetScreen = CGRect(x: 100, y: 50, width: 400, height: 300)
         let offsetTopRight = CameraPlacement.frame(
             size: large,
-            screenFrame: offsetScreen,
+            visibleFrame: offsetScreen,
             position: .topRight
         )
         check(
@@ -14617,22 +14785,48 @@ enum OverlaySelfTest {
         )
         let offsetBottomRight = CameraPlacement.frame(
             size: large,
-            screenFrame: offsetScreen,
+            visibleFrame: offsetScreen,
             position: .bottomRight
         )
         check(
             "camera: corner arithmetic uses the screen origin, not the world origin",
-            sameRect(offsetBottomRight, CGRect(x: 156, y: 74, width: 320, height: 240)),
+            sameRect(offsetBottomRight, CGRect(x: 164, y: 66, width: 320, height: 240)),
             "frame=\(offsetBottomRight)"
         )
 
+        // One external display sits left of and below the main one. These
+        // work areas simulate the menu bar and different Dock configurations.
+        let display = CGRect(x: -1440, y: -200, width: 1440, height: 900)
+        let bottomDock = CGRect(x: -1440, y: -128, width: 1440, height: 796)
+        let rightDock = CGRect(x: -1440, y: -200, width: 1368, height: 868)
+        let leftDock = CGRect(x: -1368, y: -200, width: 1368, height: 868)
+        let autoHiddenDock = CGRect(x: -1440, y: -199, width: 1440, height: 867)
+        for (label, workArea) in [("bottom", bottomDock), ("right", rightDock), ("left", leftDock), ("auto-hidden", autoHiddenDock)] {
+            let corner = CameraPlacement.frame(size: medium, visibleFrame: workArea, position: .bottomRight)
+            check("camera: \(label) Dock uses the external display's available lower-right corner",
+                  display.contains(corner) && corner.maxX == workArea.maxX - 16 && corner.minY == workArea.minY + 16)
+        }
+
+        let anchored = CameraPlacement.frame(size: medium, visibleFrame: bottomDock, position: .bottomRight)
+        let enlarged = CameraPlacement.resizedFrame(from: anchored, width: 320, visibleFrame: bottomDock)
+        let tiny = CGRect(x: -120, y: 48, width: 100, height: 60)
+        let fitted = CameraPlacement.frame(size: large, visibleFrame: tiny, position: .topRight)
+        check("camera: grip resize stays above the Dock at 4:3",
+              bottomDock.contains(enlarged) && enlarged.size == large)
+        check("camera: a small work area preserves the camera aspect ratio",
+              tiny.contains(fitted) && fitted.size == CGSize(width: 80, height: 60))
+    }
+
+    private static func runCameraOverlayTests() {
+        runCameraPlacementTests()
+        let screen = CGRect(x: 0, y: 0, width: 1440, height: 900)
         // No permission: refuse, do not crash, do not prompt repeatedly. The
         // override means the test never touches the real TCC prompt.
         let denied = CameraOverlayController(permissionOverride: .denied)
         let deniedStart = denied.start(
             position: .bottomRight,
             size: .medium,
-            screenFrame: screen
+            visibleFrame: screen
         )
         check(
             "camera: denied permission refuses to start a session",
@@ -14648,7 +14842,7 @@ enum OverlaySelfTest {
                 && (denied.lastFailureReason?.isEmpty == false),
             "permission=\(denied.permission.rawValue) reason=\(denied.lastFailureReason ?? "nil")"
         )
-        denied.start(position: .topLeft, size: .small, screenFrame: screen)
+        denied.start(position: .topLeft, size: .small, visibleFrame: screen)
         denied.stop()
         denied.stop()
         check(
@@ -14663,7 +14857,7 @@ enum OverlaySelfTest {
         let undeterminedStart = undetermined.start(
             position: .bottomRight,
             size: .medium,
-            screenFrame: screen
+            visibleFrame: screen
         )
         check(
             "camera: not-determined refuses without prompting in the test",
@@ -14675,7 +14869,7 @@ enum OverlaySelfTest {
         let restricted = CameraOverlayController(permissionOverride: .restricted)
         check(
             "camera: restricted permission also degrades",
-            restricted.start(position: .bottomRight, size: .medium, screenFrame: screen) == false
+            restricted.start(position: .bottomRight, size: .medium, visibleFrame: screen) == false
                 && restricted.lastFailureReason != nil
         )
 
@@ -14683,14 +14877,14 @@ enum OverlaySelfTest {
         // assert both registries, then clean up.
         let camera = CameraOverlayController(permissionOverride: .denied)
         let frame = camera.presentPanelForTesting(
-            screenFrame: screen,
+            visibleFrame: screen,
             position: .bottomRight,
             size: .medium
         )
         let windowNumber = camera.panel?.windowNumber ?? 0
         check(
             "camera: the floating panel uses the requested corner and .floating level",
-            sameRect(frame, CGRect(x: 1_176, y: 24, width: 240, height: 180))
+            sameRect(frame, CGRect(x: 1_184, y: 16, width: 240, height: 180))
                 && camera.panel?.level == .floating
                 && camera.panel?.styleMask.contains(.nonactivatingPanel) == true,
             "frame=\(frame) level=\(camera.panel?.level.rawValue ?? -1) number=\(windowNumber)"
@@ -14707,10 +14901,10 @@ enum OverlaySelfTest {
                 && CameraOverlayRegistry.activeWindowNumbers.contains(CGWindowID(windowNumber))
         )
         let previousPosition = CameraOverlayRegistry.activeWindowNumbers
-        camera.updatePlacement(position: .topLeft, size: .small, screenFrame: screen)
+        camera.updatePlacement(position: .topLeft, size: .small, visibleFrame: screen)
         check(
             "camera: updatePlacement moves the existing panel without restarting",
-            sameRect(camera.frame, CGRect(x: 24, y: 756, width: 160, height: 120)),
+            sameRect(camera.frame, CGRect(x: 16, y: 764, width: 160, height: 120)),
             "frame=\(camera.frame)"
         )
         camera.stop()
@@ -14730,10 +14924,8 @@ enum OverlaySelfTest {
     /// `CaptureCoordinator` threads `settings.showCrosshair` into
     /// `CaptureOverlayController` → `CaptureOverlayView`; this drives the view
     /// directly so the drawing decision is observable without a window server.
-    /// Turning it off hides only the drawn lines: the cursor rects stay
-    /// `.crosshair`, so the pointer itself is never hidden. The armed window
-    /// state hides the crosshair independently of this preference (covered by
-    /// the window-pick tests).
+    /// Turning it off restores the native aiming cursor. A committed or armed
+    /// selection uses its editing cursor independently of this preference.
     private static func runCrosshairVisibilityTests() {
         print("[crosshair] --- 显示十字线 ---")
         let points = [CGPoint(x: 100, y: 100), CGPoint(x: 300, y: 250)]
@@ -14773,7 +14965,7 @@ enum OverlaySelfTest {
         )
     }
 
-    private static func runFeatureWiringTests(into directory: URL) {
+    private static func runFactoryProfileTests(into directory: URL) {
         let suiteName = "UnseenOverlayTest-\(UUID().uuidString)"
         guard let defaults = UserDefaults(suiteName: suiteName) else {
             check("wiring: create isolated defaults", false)
@@ -14782,12 +14974,6 @@ enum OverlaySelfTest {
         defer { defaults.removePersistentDomain(forName: suiteName) }
         let settings = AppSettings(defaults: defaults)
 
-        // The shipped preferences are the owner's exported plist. Dump what a
-        // virgin preference domain actually resolves — registration defaults
-        // included, nothing persisted — so the file can be diffed key by key
-        // against `~/Downloads/Unseen-Preferences.plist`.
-        // `exportPreferences()` uses `object(forKey:)`, which consults the
-        // registration domain, so this really is the effective default.
         let effectiveDefaults = settings.exportPreferences()
         if let data = try? PropertyListSerialization.data(
             fromPropertyList: effectiveDefaults,
@@ -14821,16 +15007,18 @@ enum OverlaySelfTest {
             "custom=\(settings.menuBarCustomTitles)"
         )
         check(
-            "wiring: the ignored-app list ships empty while password managers stay excluded",
-            settings.ignoredBundleIDs.isEmpty
-                && settings.effectiveIgnores.isSuperset(of: AppSettings.knownPasswordManagers),
-            "ignored=\(settings.ignoredBundleIDs.sorted()) "
-                + "effective=\(settings.effectiveIgnores.count)"
+            "defaults: clipboard privacy and retention follow the configured profile",
+            settings.ignoredBundleIDs.isEmpty && settings.effectiveIgnores.isEmpty
+                && !settings.ignoreConcealed && !settings.ignorePasswordManagers && settings.retentionDays == 0
+        )
+        check(
+            "defaults: watching waits for each user to choose a folder and capture uses their desktop",
+            settings.autoImportEnabled && settings.watchedFolderPath.isEmpty && settings.captureDirectoryPath == "~/Desktop"
         )
         check(
             "wiring: the export / glass / annotation defaults match the preference file",
             settings.exportCornerRadius == 12
-                && settings.exportShadowSize == 12
+                && settings.exportShadowSize == 28
                 && settings.glassOpacity == GlassOpacityRuntime.defaultValue
                 && settings.panelOpacity == GlassOpacityRuntime.panelDefaultValue
                 && settings.annotationFontSize == 20
@@ -14843,6 +15031,31 @@ enum OverlaySelfTest {
                 + "line=\(settings.annotationLineWidth) interval=\(settings.scrollCaptureInterval)"
         )
 
+        settings.backgroundStyle = "liquidGlass"
+        settings.retentionDays = 7
+        settings.ignorePasswordManagers = true
+        settings.autoImportEnabled = false
+        let reopened = AppSettings(defaults: defaults)
+        check("defaults: saved choices survive reopening",
+              reopened.backgroundStyleValue == .liquidGlass && reopened.retentionDays == 7
+                && reopened.effectiveIgnores.isSuperset(of: AppSettings.knownPasswordManagers)
+                && !reopened.autoImportEnabled)
+        reopened.resetAll()
+        check("defaults: reset restores appearance, privacy, retention and folder import",
+              reopened.backgroundStyleValue == .solid && reopened.glassOpacity == 0 && reopened.panelOpacity == 0.05
+                && reopened.retentionDays == 0 && !reopened.ignorePasswordManagers && !reopened.ignoreConcealed
+                && reopened.autoImportEnabled && reopened.watchedFolderPath.isEmpty)
+    }
+
+    private static func runFeatureWiringTests(into directory: URL) {
+        runFactoryProfileTests(into: directory)
+        let suiteName = "UnseenFeatureWiring-\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            check("wiring: create isolated defaults", false)
+            return
+        }
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let settings = AppSettings(defaults: defaults)
         check(
             "wiring: delay default is 3 seconds",
             settings.timeOfDelayScreenshots == 3,
@@ -14854,10 +15067,10 @@ enum OverlaySelfTest {
             "value=\(settings.presetCaptureWidth)×\(settings.presetCaptureHeight)"
         )
         check(
-            "wiring: scroll has no global binding; S is available inside a region",
+            "wiring: scroll has a global ⌥Z binding",
             settings.scrollHotKeyEnabled
                 && settings.scrollHotKeyConfiguration == .scroll
-                && !settings.scrollHotKeyConfiguration.isBound,
+                && settings.scrollHotKeyConfiguration.isBound,
             "display=\(settings.scrollHotKeyConfiguration.displayString) "
                 + "bound=\(settings.scrollHotKeyConfiguration.isBound)"
         )
@@ -14879,8 +15092,8 @@ enum OverlaySelfTest {
             ])
         )
         check(
-            "wiring: scroll sampling outruns a fast flick (0.1 s)",
-            ScrollCaptureController.defaultInterval == 0.1,
+            "wiring: the idle scroll sampling interval defaults to 0.35 s",
+            ScrollCaptureController.defaultInterval == 0.35,
             "interval=\(ScrollCaptureController.defaultInterval)"
         )
 
@@ -14893,10 +15106,10 @@ enum OverlaySelfTest {
                 + "bound=\(settings.recordHotKeyConfiguration.isBound)"
         )
         check(
-            "wiring: colour picker hotkey ships unbound with the switch on",
+            "wiring: colour picker hotkey ships bound with the switch on",
             settings.colorPickerHotKeyEnabled
-                && settings.colorPickerHotKeyConfiguration == .unbound
-                && !settings.colorPickerHotKeyConfiguration.isBound,
+                && settings.colorPickerHotKeyConfiguration == .colorPicker
+                && settings.colorPickerHotKeyConfiguration.isBound,
             "display=\(settings.colorPickerHotKeyConfiguration.displayString) "
                 + "bound=\(settings.colorPickerHotKeyConfiguration.isBound)"
         )
@@ -14906,10 +15119,10 @@ enum OverlaySelfTest {
             "record=\(HotKeyAction.record.rawValue) picker=\(HotKeyAction.colorPicker.rawValue)"
         )
         check(
-            "wiring: beautify hotkey ships unbound with the switch on",
+            "wiring: beautify hotkey ships bound with the switch on",
             settings.beautifyHotKeyEnabled
-                && settings.beautifyHotKeyConfiguration == .unbound
-                && !settings.beautifyHotKeyConfiguration.isBound,
+                && settings.beautifyHotKeyConfiguration == .beautify
+                && settings.beautifyHotKeyConfiguration.isBound,
             "config=\(settings.beautifyHotKeyConfiguration) "
                 + "bound=\(settings.beautifyHotKeyConfiguration.isBound)"
         )
@@ -15095,6 +15308,7 @@ enum OverlaySelfTest {
         func menu() -> NSMenu {
             AppMenuBuilder.statusMenu(settings: settings, target: NSApp)
         }
+        check("status menu: material stays dark", menu().effectiveAppearance.name == .darkAqua)
 
         func find(_ entry: MenuBarEntry, in menu: NSMenu) -> NSMenuItem? {
             menu.items.first { $0.title == settings.menuBarTitle(for: entry) }
@@ -15120,13 +15334,13 @@ enum OverlaySelfTest {
             // the mask AppKit needs to draw and match it.
             (.openClipboard, "p", [.command], "⌘P"),
             (.captureRegion, "a", [.option], "⌥A"),
-            (.captureWindow, "", [], ""),
-            (.captureFullScreen, "w", [.option], "⌥W"),
-            (.ocr, "o", [.option], "⌥O"),
-            (.scroll, "", [], ""),
+            (.captureWindow, "s", [.option], "⌥S"),
+            (.captureFullScreen, "f", [.option], "⌥F"),
+            (.ocr, "w", [.option], "⌥W"),
+            (.scroll, "z", [.option], "⌥Z"),
             (.recording, "q", [.option], "⌥Q"),
-            (.colorPicker, "", [], ""),
-            (.keyDisplay, "", [], ""),
+            (.colorPicker, "e", [.option], "⌥E"),
+            (.keyDisplay, "r", [.option], "⌥R"),
             (.capturePreset, "d", [.option], "⌥D"),
             // Rows with no active global binding fall back to the app menu's key.
             (.settings, ",", [.command], "⌘,"),
@@ -15158,13 +15372,11 @@ enum OverlaySelfTest {
             mismatches.isEmpty ? "14 rows" : mismatches.joined(separator: " ")
         )
 
+        let unboundEntries = expected.filter { $0.key.isEmpty }.map(\.entry)
         check(
             "status menu: an unbound row reserves no key and draws no placeholder",
-            [MenuBarEntry.scroll, .captureWindow, .colorPicker, .keyDisplay, .camera, .about]
-                .allSatisfy { text(find($0, in: status)).isEmpty },
-            "empty=" + [MenuBarEntry.scroll, .captureWindow, .colorPicker, .keyDisplay, .camera, .about]
-                .map { "\($0.rawValue):\(text(find($0, in: status)))" }
-                .joined(separator: " ")
+            unboundEntries.allSatisfy { text(find($0, in: status)).isEmpty },
+            "empty=" + unboundEntries.map { "\($0.rawValue):\(text(find($0, in: status)))" }.joined(separator: " ")
         )
 
         // The globally-bound rows must read exactly like the settings page.
@@ -16825,7 +17037,7 @@ enum OverlaySelfTest {
         let settings = AppSettings(defaults: defaults)
 
         check(
-            "wiring: instant window hotkey ships bound (⌥S) with the switch on",
+            "wiring: instant window hotkey ships bound (⌥X) with the switch on",
             settings.instantWindowHotKeyEnabled
                 && settings.instantWindowHotKeyConfiguration == .instantWindow
                 && settings.instantWindowHotKeyConfiguration.isBound,
@@ -16833,10 +17045,10 @@ enum OverlaySelfTest {
                 + "bound=\(settings.instantWindowHotKeyConfiguration.isBound)"
         )
         check(
-            "wiring: instant full-screen can be configured and ships without a global binding",
+            "wiring: instant full-screen defaults to ⌥C",
             settings.instantFullScreenHotKeyEnabled
                 && settings.instantFullScreenHotKeyConfiguration == .instantFullScreen
-                && !settings.instantFullScreenHotKeyConfiguration.isBound,
+                && settings.instantFullScreenHotKeyConfiguration.isBound,
             "display=\(settings.instantFullScreenHotKeyConfiguration.displayString) "
                 + "bound=\(settings.instantFullScreenHotKeyConfiguration.isBound)"
         )
@@ -19549,9 +19761,15 @@ enum OverlaySelfTest {
         view.onStartScroll = { entered = $0 }
         view.revealToolbarForTesting()
         host.layoutSubtreeIfNeeded()
-        if let image = renderImage(of: host) {
-            writePNG(image, to: directory.appendingPathComponent("region-editor.png"))
-        } else { check("workspace: render the region editor", false) }
+        func writeEditorPreview(_ name: String) {
+            guard let image = renderImage(of: host, appearance: .darkAqua) else {
+                check("workspace: render " + name, false)
+                return
+            }
+            writePNG(image, to: directory.appendingPathComponent(name + "-dark.png"))
+            writePNG(image, to: directory.appendingPathComponent(name + ".png"))
+        }
+        writeEditorPreview("region-editor")
         view.keyDown(with: keyEvent(keyCode: 1, modifiers: [], characters: "s"))
         check("workspace: S starts a scrolling session on the current crop", entered == selected && view.isScrollActive)
         var commands: [CaptureToolbarAction] = []
@@ -19564,9 +19782,7 @@ enum OverlaySelfTest {
         let preview = ScrollPreviewFrame.make(from: document, size: view.scrollBandSize)
         view.updateScrollPreview(preview: preview, phase: .capturing, autoScrolling: true)
         host.layoutSubtreeIfNeeded()
-        if let image = renderImage(of: host) {
-            writePNG(image, to: directory.appendingPathComponent("scroll-editor.png"))
-        } else { check("workspace: render the scrolling editor", false) }
+        writeEditorPreview("scroll-editor")
         view.presentScrollResult(document, resumable: true)
         view.navigateScrollDocument(to: 1)
         let point = CGPoint(x: 0.5, y: 0.5)
@@ -19643,9 +19859,70 @@ enum OverlaySelfTest {
         let light = highlightedRedChannel(opacity: 0.2)
         let dark = highlightedRedChannel(opacity: 0.85)
         check("editor: highlighter opacity reaches the exported pixels", (light ?? 0) - (dark ?? 255) > 80)
+
+        for tool in [AnnotationTool.rectangle, .ellipse] {
+            var style = AnnotationStyle.defaultStyle(for: tool)
+            style.opacity = 0.5
+            style.color = .black
+            let points = [CGPoint(x: 0.2, y: 0.2), CGPoint(x: 0.8, y: 0.8)]
+            var shape = Annotation(tool: tool, points: points, color: style.color,
+                                   lineWidth: 8, opacity: style.opacity)
+            guard let white = solidImage(width: 100, height: 100, color: .white),
+                  let outline = AnnotationRenderer.flattened(base: white, annotations: [shape], referencePointSize: size)
+            else { check("editor: render outlined \(tool.title)", false); continue }
+            shape.isFilled = true
+            guard let filled = AnnotationRenderer.flattened(base: white, annotations: [shape], referencePointSize: size),
+                  let emptyCenter = pixel(outline, x: 50, y: 50), let solidCenter = pixel(filled, x: 50, y: 50),
+                  let border = pixel(filled, x: 22, y: 50) else {
+                check("editor: render and sample filled \(tool.title)", false)
+                continue
+            }
+            check("editor: \(tool.title) fill covers its interior and composites only once at the border",
+                  emptyCenter.r == 255 && solidCenter.r > 110 && solidCenter.r < 145
+                    && abs(solidCenter.r - border.r) < 3,
+                  "outline=\(emptyCenter.r) fill=\(solidCenter.r) border=\(border.r)")
+        }
+
+        // Yellow at full strength multiplies the blue source to black. A
+        // marker drawn over a transparent backing layer would show up yellow.
+        for scrolling in [false, true] {
+            let viewport = CGRect(x: 0, y: 0, width: 100, height: scrolling ? 50 : 100)
+            let canvas = AnnotationCanvasView(frame: viewport)
+            canvas.selectionRect = viewport
+            var style = AnnotationStyle.defaultStyle(for: .highlighter)
+            style.color = .yellow
+            let tipY: CGFloat = scrolling ? 0.4 : 0.7
+            let draft = Annotation(tool: .highlighter,
+                                   points: [CGPoint(x: 0.2, y: tipY), CGPoint(x: 0.8, y: tipY)], style: style)
+            let committed = scrolling ? draft.mappingY(offset: 1) : draft
+            if scrolling {
+                canvas.selectionImage = base.cropping(to: CGRect(x: 0, y: 50, width: 100, height: 50))
+                canvas.scrollDocument = (base, 50..<100)
+            } else {
+                canvas.mosaicBaseImage = base
+            }
+            canvas.draft = draft
+            let drafted = renderInk(canvas, scale: 1, ground: .white)
+            canvas.draft = nil
+            canvas.annotations = [committed]
+            let drawn = renderInk(canvas, scale: 1, ground: .white)
+            let exported = AnnotationRenderer.flattened(base: base, annotations: [committed],
+                                                       referencePointSize: viewport.size,
+                                                       viewportHeight: scrolling ? 50 : nil)
+            let y = scrolling ? 20 : 70
+            let samples = [drafted.flatMap { pixel($0.image, x: 50, y: y) },
+                           drawn.flatMap { pixel($0.image, x: 50, y: y) },
+                           exported.flatMap { pixel($0, x: 50, y: 70) }].compactMap { $0 }
+            check("editor: 100% marker blends with the source during drawing and export (scrolling=\(scrolling))",
+                  samples.count == 3 && samples.allSatisfy { max($0.r, $0.g, $0.b) < 5 },
+                  "pixels=\(samples)")
+        }
     }
 
     private static func runCaptureToolbarLayoutTests(into directory: URL) {
+        runCaptureToolbarGlyphTests()
+        runWindowBackedToolbarTests()
+        runToolbarControlClickTests()
         let toolbar = CaptureToolbarView(offscreen: true)
         let canvas = TestCanvasView(frame: CGRect(x: 0, y: 0, width: 1440, height: 900))
         canvas.addSubview(toolbar)
@@ -19659,35 +19936,146 @@ enum OverlaySelfTest {
             toolbar.layoutSubtreeIfNeeded()
             let buttons = toolbar.subviews.compactMap { $0 as? CaptureToolbarIconButton }.filter { !$0.isHidden }
             let frames = buttons.map(\.frame)
+            let rows = Set(frames.map(\.midY)).count
+            check("toolbar: every visible tool survives wrapping at \(width) pt",
+                  toolbar.toolButtonFramesForTesting().map(\.tool) == AnnotationToolbarLayout.visibleTools
+                  && (width == 320 ? rows > 1 : width < 1440 || rows == 1))
             check("toolbar: all controls fit a \(width) pt display", canvas.bounds.contains(toolbar.frame)
-                  && frames.allSatisfy { toolbar.bounds.contains($0) && !$0.isEmpty }
+                  && frames.allSatisfy { toolbar.bounds.contains($0) && $0.width >= 30 && $0.height >= 30 }
                   && frames.indices.allSatisfy { i in frames.dropFirst(i + 1).allSatisfy { !frames[i].intersects($0) } })
             check("toolbar: enabled buttons receive clicks on a \(width) pt display", buttons.filter(\.isEnabled).allSatisfy {
                 canvas.hitTest(CGPoint(x: toolbar.frame.minX + $0.frame.midX, y: toolbar.frame.minY + $0.frame.midY)) === $0
             })
+            if width == 320, let wrapped = renderImage(of: toolbar, appearance: .darkAqua) {
+                writePNG(wrapped, to: directory.appendingPathComponent("editor-toolbar-wrapped-dark.png"))
+            }
         }
-        check("toolbar: region strip is 526 × 40", toolbar.preferredSize == CGSize(width: 526, height: 40))
-        check("toolbar: drawing tools keep the reference order", toolbar.toolButtonFramesForTesting().map(\.tool) == CaptureToolbarView.compactTools)
+        check("toolbar: the default configuration shows every annotation tool on one row of a wide display",
+              toolbar.preferredSize == toolbar.frame.size && toolbar.preferredSize.height == 40
+              && Set(toolbar.toolButtonFramesForTesting().map(\.tool)) == Set(AnnotationTool.allCases))
         check("toolbar: pin, OCR, cancel, scroll, save and copy are direct actions",
               toolbar.buttonFramesForTesting().map(\.action) == [.pin, .ocr, .cancel, .scroll, .save, .copyClosing])
+        let controls = toolbar.subviews.compactMap { $0 as? CaptureToolbarIconButton }.filter { !$0.isHidden }
+        check("toolbar: there is no separate arrow beside the pin", !controls.contains { $0.symbol == "chevron.down" || $0.label == "更多" })
+        runToolbarEndpointFeedbackTests(toolbar, into: directory)
+        let contextClick = event(.rightMouseDown, at: .zero)
+        let menu = toolbar.menu(for: contextClick)
+        check("toolbar: secondary click on the plate offers exports and shadow settings",
+              menu?.item(withTitle: "另存为…") != nil && menu?.item(withTitle: "导出阴影")?.submenu != nil)
+        if let pin = controls.compactMap({ $0 as? CaptureToolbarButton }).first(where: { $0.toolbarAction == .pin }) {
+            let edge = CGPoint(x: pin.frame.maxX - 1, y: pin.frame.midY)
+            check("toolbar: the right edge of the full pin slot performs the pin action",
+                  pin.frame.width >= 30 && canvas.hitTest(canvas.convert(edge, from: toolbar)) === pin
+                  && pin.accessibilityPerformPress() && actions.last == .pin)
+            check("toolbar: the pin offers the same secondary-click menu as the plate",
+                  pin.menu(for: contextClick)?.items.map(\.title) == menu?.items.map(\.title) && menu != nil)
+            check("toolbar: the pin exposes more actions to VoiceOver",
+                  pin.accessibilityCustomActions()?.contains { $0.name == "更多截图操作" } == true)
+        } else { check("toolbar: the pin has a full-size control", false) }
         for (title, expected) in [("拷贝并继续编辑", CaptureToolbarAction.copyKeeping), ("另存为…", .saveAs), ("从选区开始长截图", .scroll)] {
             check("toolbar: menu dispatches \(title)", toolbar.performMoreMenuItemForTesting(title: title) && actions.last == expected)
         }
-        check("toolbar: menu tools remain available", toolbar.performMoreMenuItemForTesting(title: AnnotationTool.sticker.title))
-        toolbar.layoutSubtreeIfNeeded()
-        check("toolbar: the active menu tool has a visible button", toolbar.toolButtonFramesForTesting().contains { $0.tool == .sticker })
+        let sticker = controls.compactMap { $0 as? CaptureToolbarToolButton }.first { $0.tool == .sticker }
+        check("toolbar: sticker can be selected without opening a menu", sticker?.accessibilityPerformPress() == true && toolbar.currentTool == .sticker)
         toolbar.setCurrentTool(.arrow)
         toolbar.layoutSubtreeIfNeeded()
-        func render(_ name: String) {
-            guard let bitmap = toolbar.bitmapImageRepForCachingDisplay(in: toolbar.bounds) else { check(name, false); return }
-            toolbar.cacheDisplay(in: toolbar.bounds, to: bitmap)
-            guard let image = bitmap.cgImage else { check(name, false); return }
+
+        func render(_ name: String, testToolFeedback: Bool) {
+            let appearance = NSAppearance.Name.darkAqua
+            guard let image = renderImage(of: toolbar, appearance: appearance) else {
+                check("toolbar: render \(name) in dark mode", false)
+                return
+            }
+            writePNG(image, to: directory.appendingPathComponent("\(name)-dark.png"))
             writePNG(image, to: directory.appendingPathComponent(name + ".png"))
             let scale = CGFloat(image.width) / toolbar.bounds.width
-            let plate = pixel(image, x: Int(12 * scale), y: Int(3 * scale))
-            check("toolbar: \(name) uses Unseen’s dark surface", (plate?.r ?? 255) < 110 && (plate?.b ?? 255) < 120)
+            guard let plate = pixel(image, x: Int(55 * scale), y: Int(3 * scale)) else {
+                check("toolbar: sample the dark plate", false)
+                return
+            }
+            let brightness = (plate.r + plate.g + plate.b) / 3
+            check("toolbar: \(name) follows the dark appearance",
+                  plate.a > 0 && brightness < 115,
+                  "rgb=\(plate.r),\(plate.g),\(plate.b) alpha=\(plate.a)")
+            guard testToolFeedback else { return }
+
+            guard let frame = toolbar.toolButtonFramesForTesting().first(where: { $0.tool == .ellipse })?.frame else {
+                check("toolbar: the ellipse has a rendered slot", false)
+                return
+            }
+            toolbar.setToolHoverForTesting(.ellipse, hovering: true)
+            let hover = renderImage(of: toolbar, appearance: appearance)
+            toolbar.setToolHoverForTesting(.ellipse, hovering: false)
+            toolbar.setCurrentTool(.ellipse)
+            let selected = renderImage(of: toolbar, appearance: appearance)
+            toolbar.setCurrentTool(.arrow)
+            guard let idle = pixelBuffer(image), let hover = hover.flatMap(pixelBuffer),
+                  let selected = selected.flatMap(pixelBuffer) else {
+                check("toolbar: render button feedback in dark mode", false)
+                return
+            }
+            // Compare the same button in each state; its glyph alone cannot pass.
+            func changedFraction(_ first: PixelBuffer, _ second: PixelBuffer, in region: CGRect) -> Double {
+                let xs = Int(region.minX * scale)..<Int(region.maxX * scale)
+                let ys = Int((toolbar.bounds.height - region.maxY) * scale)..<Int((toolbar.bounds.height - region.minY) * scale)
+                var changed = 0
+                for y in ys {
+                    for x in xs {
+                        let a = first.rgb(x: x, y: y), b = second.rgb(x: x, y: y)
+                        if max(abs(a.0 - b.0), abs(a.1 - b.1), abs(a.2 - b.2)) > 2 { changed += 1 }
+                    }
+                }
+                return Double(changed) / Double(xs.count * ys.count)
+            }
+            // These strips lie beyond the previous 22 pt highlight on all four sides, clear of the glyph.
+            let sides = [
+                CGRect(x: frame.midX - 14, y: frame.midY - 3, width: 2, height: 6),
+                CGRect(x: frame.midX + 12, y: frame.midY - 3, width: 2, height: 6),
+                CGRect(x: frame.midX - 3, y: frame.midY - 14, width: 6, height: 2),
+                CGRect(x: frame.midX - 3, y: frame.midY + 12, width: 6, height: 2)
+            ]
+            for (name, feedback) in [("hover", hover), ("selection", selected)] {
+                check("toolbar: the dark \(name) visibly fills the expanded target",
+                      changedFraction(idle, feedback, in: frame) > 0.35
+                      && sides.allSatisfy { changedFraction(idle, feedback, in: $0) > 0.45 })
+                // Sample across the border and fill on both sides of the ellipse, outside its glyph.
+                var chroma = 0
+                for offsetX in [-15, -14, -11, 11, 14, 15] {
+                    for offsetY in [-2, 0, 2] {
+                        let x = Int((frame.midX + CGFloat(offsetX)) * scale)
+                        let y = Int((toolbar.bounds.height - frame.midY + CGFloat(offsetY)) * scale)
+                        let (r, g, b) = feedback.rgb(x: x, y: y)
+                        chroma = max(chroma, max(r, g, b) - min(r, g, b))
+                    }
+                }
+                check("toolbar: the dark \(name) fill and border stay neutral gray", chroma <= 6,
+                      "maximum RGB channel spread=\(chroma)")
+            }
+            func sample(_ bitmap: PixelBuffer, _ button: CGRect, dx: Int, dy: Int) -> (Int, Int, Int) {
+                bitmap.rgb(x: Int((button.midX + CGFloat(dx)) * scale),
+                           y: Int((toolbar.bounds.height - button.midY + CGFloat(dy)) * scale))
+            }
+            func difference(_ a: (Int, Int, Int), _ b: (Int, Int, Int)) -> Int {
+                max(abs(a.0 - b.0), abs(a.1 - b.1), abs(a.2 - b.2))
+            }
+
+            for (name, feedback) in [("hover", hover), ("selection", selected)] {
+                let reference = sample(feedback, frame, dx: 10, dy: 0)
+                let verticalVariation = [-8, -4, 4, 8].map {
+                    difference(sample(feedback, frame, dx: 10, dy: $0), reference)
+                }.max() ?? 0
+                // Mirror actual pixels across the center between rows to compare the two antialiased edges.
+                let cx = Int(frame.midX * scale), cy = Int((toolbar.bounds.height - frame.midY) * scale)
+                let rimVariation = (Int(13 * scale)...Int(15 * scale)).map {
+                    difference(feedback.rgb(x: cx, y: cy - 1 - $0), feedback.rgb(x: cx, y: cy + $0))
+                }.max() ?? 0
+                check("toolbar: the dark \(name) has even fill and no directional reflection",
+                      verticalVariation <= 3 && rimVariation <= 6,
+                      "fill difference=\(verticalVariation) rim difference=\(rimVariation)")
+            }
+            check("toolbar: selected and hovered have distinct dark feedback", changedFraction(selected, hover, in: frame) > 0.05)
         }
-        render("editor-toolbar-compact")
+        render("editor-toolbar-compact", testToolFeedback: true)
         toolbar.canStartScroll = false
         toolbar.layoutSubtreeIfNeeded()
         check("toolbar: ineligible selections omit both scrolling entries",
@@ -19697,20 +20085,11 @@ enum OverlaySelfTest {
         toolbar.layoutSubtreeIfNeeded()
         check("toolbar: scroll has four direct actions and a separate help button",
               toolbar.buttonFramesForTesting().map(\.action) == [.cancel, .ocr, .save, .copyClosing]
-              && toolbar.subviews.filter { !$0.isHidden }.count == 5
+              && toolbar.subviews.filter { $0 is CaptureToolbarIconButton && !$0.isHidden }.count == 5
               && toolbar.frame.width == 184 && toolbar.frame.maxY == selection.minY - 10)
-        render("editor-toolbar-scroll")
-        let palette = AnnotationStylePanelController(tool: .highlighter, style: .defaultStyle(for: .highlighter)) { _ in }
-        let panel = palette.view
-        panel.frame = CGRect(origin: .zero, size: palette.preferredContentSize)
-        canvas.addSubview(panel)
-        panel.layoutSubtreeIfNeeded()
-        check("annotation: property strip and its five ink wells fit the decoded accessory dimensions",
-              panel.bounds.size == CGSize(width: 292, height: 50) && AnnotationPalette.overlaySwatches.count == 5)
-        if let bitmap = panel.bitmapImageRepForCachingDisplay(in: panel.bounds) {
-            panel.cacheDisplay(in: panel.bounds, to: bitmap)
-            if let image = bitmap.cgImage { writePNG(image, to: directory.appendingPathComponent("editor-annotation-accessory.png")) }
-        }
+        check("toolbar: the capture menu is unavailable in scrolling mode", toolbar.menu(for: contextClick) == nil)
+        render("editor-toolbar-scroll", testToolFeedback: false)
+        runAnnotationStyleBarTests(into: directory)
         let ruler = SizeIndicatorView(frame: .zero)
         ruler.text = SizeIndicatorView.text(for: selection.size)
         let frame = ruler.placement(for: selection, screenBounds: canvas.bounds, avoiding: toolbar.frame)
@@ -19722,6 +20101,729 @@ enum OverlaySelfTest {
             ruler.cacheDisplay(in: ruler.bounds, to: bitmap)
             if let image = bitmap.cgImage { writePNG(image, to: directory.appendingPathComponent("editor-size-ruler.png")) }
         }
+        runAnnotationToolbarPreferenceTests()
+    }
+
+    private static func runToolbarEndpointFeedbackTests(_ toolbar: CaptureToolbarView, into directory: URL) {
+        let tools = toolbar.subviews.compactMap { $0 as? CaptureToolbarToolButton }
+        guard let move = tools.first(where: { $0.tool == .move }),
+              let ellipse = tools.first(where: { $0.tool == .ellipse }),
+              let done = toolbar.subviews.compactMap({ $0 as? CaptureToolbarButton }).first(where: { $0.toolbarAction == .copyClosing }),
+              let undo = toolbar.subviews.first(where: { $0 is CaptureToolbarHistoryButton }) as? CaptureToolbarHistoryButton else {
+            check("toolbar: the move, ellipse, undo and finish controls exist", false)
+            return
+        }
+        func crossing(_ type: NSEvent.EventType) -> NSEvent {
+            NSEvent.enterExitEvent(with: type, location: .zero, modifierFlags: [], timestamp: 0,
+                                   windowNumber: 0, context: nil, eventNumber: 0, trackingNumber: 0, userData: nil)!
+        }
+        let entered = crossing(.mouseEntered), exited = crossing(.mouseExited)
+        // Sample just inside the plate on either side of the glyph, using a transparent
+        // ground to distinguish a missing plate from a low-contrast tinted one.
+        func plateAlpha(_ button: CaptureToolbarIconButton, scale: Int) -> Int {
+            guard let ink = renderInk(button, scale: scale, ground: .clear) else { return -1 }
+            let row = ink.height / 2
+            let side = 12 * scale
+            let left = (row * ink.width + ink.width / 2 - side) * 4 + 3
+            let right = (row * ink.width + ink.width / 2 + side) * 4 + 3
+            return max(Int(ink.bytes[left]), Int(ink.bytes[right]))
+        }
+        check("toolbar: a new selection starts in move mode",
+              toolbar.currentTool == .move && move.isSelected && !ellipse.isSelected)
+        let scheme = NSAppearance.Name.darkAqua
+        if let idle = renderImage(of: toolbar, appearance: scheme) {
+            writePNG(idle, to: directory.appendingPathComponent("editor-toolbar-idle-dark.png"))
+        }
+        NSAppearance(named: scheme)!.performAsCurrentDrawingAppearance {
+            for scale in [1, 2] {
+                let mode = "dark \(scale)×"
+                for button in [move as CaptureToolbarIconButton, done] {
+                    let rest = plateAlpha(button, scale: scale)
+                    button.mouseEntered(with: entered)
+                    let hover = plateAlpha(button, scale: scale)
+                    button.mouseExited(with: exited)
+                    let afterExit = plateAlpha(button, scale: scale)
+                    check("toolbar: \(button.label) is bare on entry and after hover in \(mode)",
+                          rest == 0 && hover > 0 && afterExit == 0,
+                          "rest=\(rest) hover=\(hover) exit=\(afterExit)")
+                    button.mouseDown(with: event(.leftMouseDown, at: .zero))
+                    let pressed = plateAlpha(button, scale: scale)
+                    button.mouseUp(with: event(.leftMouseUp, at: .zero))
+                    check("toolbar: \(button.label) draws a plate only while pressed in \(mode)",
+                          pressed > 0 && plateAlpha(button, scale: scale) == 0)
+                }
+                undo.mouseEntered(with: entered)
+                check("toolbar: disabled undo stays bare under the pointer in \(mode)",
+                      !undo.isEnabled && plateAlpha(undo, scale: scale) == 0)
+                undo.mouseExited(with: exited)
+                _ = ellipse.accessibilityPerformPress()
+                check("toolbar: choosing a drawing tool marks only that tool in \(mode)",
+                      toolbar.currentTool == .ellipse && ellipse.isSelected && !move.isSelected
+                        && plateAlpha(ellipse, scale: scale) > 0 && plateAlpha(move, scale: scale) == 0
+                        && plateAlpha(done, scale: scale) == 0)
+                _ = move.accessibilityPerformPress()
+                check("toolbar: returning to move clears the drawing tool's plate in \(mode)",
+                      toolbar.currentTool == .move && move.isSelected && !ellipse.isSelected
+                        && plateAlpha(ellipse, scale: scale) == 0 && plateAlpha(move, scale: scale) == 0)
+            }
+        }
+    }
+
+    private static func runAnnotationStyleBarTests(into directory: URL) {
+        let frame = CGRect(x: 0, y: 0, width: 920, height: 520)
+        let overlay = CaptureOverlayView(frame: frame, mode: .region, prefilledSelection: nil,
+                                        showCrosshair: false, rendersOffscreen: true)
+        let canvas = TestCanvasView(frame: frame)
+        canvas.addSubview(overlay)
+        let crop = CGRect(x: 180, y: 210, width: 540, height: 240)
+
+        func select(_ tool: AnnotationTool) {
+            overlay.selectToolForTesting(tool)
+            overlay.layoutSubtreeIfNeeded()
+        }
+        func visibleBar() -> AnnotationStyleBar? {
+            findSubview(AnnotationStyleBar.self, in: overlay).flatMap { $0.isHiddenOrHasHiddenAncestor ? nil : $0 }
+        }
+
+        check("style bar: a fresh overlay has no visible style controls", visibleBar() == nil)
+        overlay.applySelectionForTesting(crop)
+        overlay.revealToolbarForTesting()
+        check("style bar: move starts with the primary toolbar alone",
+              overlay.isToolbarVisibleForTesting && visibleBar() == nil)
+        guard let rectangle = findSubview(CaptureToolbarView.self, in: overlay)?.subviews
+            .compactMap({ $0 as? CaptureToolbarToolButton }).first(where: { $0.tool == .rectangle }),
+              rectangle.accessibilityPerformPress(), let bar = visibleBar() else {
+            check("style bar: choosing a rectangle reveals the accessory", false)
+            return
+        }
+        overlay.layoutSubtreeIfNeeded()
+        let accessoryRect = bar.convert(bar.bounds, to: overlay)
+        let primaryRect = rectangle.convert(rectangle.bounds, to: overlay)
+        check("style bar: the accessory sits below the selected tool and inside the screen",
+              accessoryRect.height > 0 && accessoryRect.maxY <= primaryRect.minY && overlay.bounds.contains(accessoryRect),
+              "accessory=\(format(accessoryRect)) tool=\(format(primaryRect))")
+
+        func control(_ suffix: String, in view: NSView) -> NSControl? {
+            guard !view.isHiddenOrHasHiddenAncestor else { return nil }
+            let identifier = "annotation-style-" + suffix
+            if let result = view as? NSControl,
+               result.accessibilityIdentifier() == identifier || result.identifier?.rawValue == identifier {
+                return result
+            }
+            return view.subviews.lazy.compactMap { control(suffix, in: $0) }.first
+        }
+        guard let mainToolbar = bar.superview as? CaptureToolbarView,
+              let plate = mainToolbar.subviews.first(where: { $0 is CaptureToolbarPlate }),
+              let width = control("width", in: bar) as? NSSlider,
+              let opacity = control("opacity", in: bar) as? NSSlider,
+              let fill = control("fill", in: bar) as? NSButton,
+              let red = control("color-FF3B30", in: bar) as? NSButton,
+              let custom = control("custom", in: bar) else {
+            check("style bar: shapes expose both sliders, fill, standard colors and custom color", false)
+            return
+        }
+        func sameEdges(_ accessory: NSView, _ primary: NSView) -> Bool {
+            let a = accessory.convert(accessory.bounds, to: primary)
+            return abs(a.minX - primary.bounds.minX) < 0.01 && abs(a.maxX - primary.bounds.maxX) < 0.01
+        }
+        func sliderLayoutFits(_ slider: NSSlider) -> Bool {
+            guard let group = slider.superview else { return false }
+            let labels = group.subviews.compactMap { $0 as? NSTextField }
+            let frames = labels.map(\.frame) + [slider.frame]
+            return labels.count == 2 && labels.allSatisfy { $0.frame.width >= ceil($0.intrinsicContentSize.width) }
+                && frames.allSatisfy { group.bounds.contains($0) && !$0.isEmpty }
+                && frames.indices.allSatisfy { i in frames.dropFirst(i + 1).allSatisfy { !frames[i].intersects($0) } }
+        }
+        let palette = AnnotationPalette.overlaySwatches
+        let wells = palette.compactMap { control("color-" + $0.hex, in: bar) }
+        let wellFrames = (wells + [custom]).map { $0.convert($0.bounds, to: bar) }
+        check("style bar: both plates share their left and right edges", sameEdges(bar, plate))
+        check("style bar: eleven distinct classic colors and custom color fit in order on one row",
+              palette.count == 11 && Set(palette.map(\.hex)).count == 11 && wells.count == palette.count
+                && zip(wellFrames, wellFrames.dropFirst()).allSatisfy { $0.maxX <= $1.minX && $0.midY == $1.midY }
+                && [width, opacity, fill].allSatisfy {
+                    let controlRect = $0.convert($0.bounds, to: bar)
+                    return controlRect.maxY > custom.frame.minY && controlRect.minY < custom.frame.maxY
+                })
+        check("style bar: labels show 50% width and 100% opacity without overlapping the sliders",
+              width.doubleValue == 50 && width.minValue == 1 && width.maxValue == 100 && opacity.doubleValue == 1
+                && width.accessibilityValueDescription() == "50%" && opacity.accessibilityValueDescription() == "100%"
+                && sliderLayoutFits(width) && sliderLayoutFits(opacity))
+        func paintedBounds(_ view: NSView, scale: Int = 2, beforeX stop: CGFloat? = nil) -> CGRect? {
+            guard let ink = renderInk(view, scale: scale, ground: .clear) else { return nil }
+            var box = CGRect.null
+            let pixel = 1 / CGFloat(scale)
+            let end = min(ink.width, Int((stop ?? view.bounds.width) * CGFloat(scale)))
+            for y in 0..<ink.height {
+                for x in 0..<end where ink.bytes[(y * ink.width + x) * 4 + 3] >= 16 {
+                    box = box.union(CGRect(x: CGFloat(x) * pixel, y: CGFloat(y) * pixel, width: pixel, height: pixel))
+                }
+            }
+            return box.isNull ? nil : box
+        }
+        bar.effectiveAppearance.performAsCurrentDrawingAppearance {
+            for slider in [width, opacity] {
+                let original = slider.doubleValue
+                defer {
+                    slider.doubleValue = original
+                    _ = slider.sendAction(slider.action, to: slider.target)
+                }
+                let middle = slider === width ? 50.0 : 0.5
+                for value in [slider.minValue, middle, slider.maxValue] {
+                    slider.doubleValue = value
+                    _ = slider.sendAction(slider.action, to: slider.target)
+                    bar.layoutSubtreeIfNeeded()
+                    let labels = slider.superview?.subviews.compactMap { $0 as? NSTextField } ?? []
+                    for scale in [1, 2] {
+                        let labelsInk = labels.compactMap { label in
+                            paintedBounds(label, scale: scale).map { label.convert($0, to: bar) }
+                        }
+                        guard labelsInk.count == 2, let sliderInk = paintedBounds(slider, scale: scale) else {
+                            check("style bar: sample the slider and both labels at \(scale)×", false)
+                            continue
+                        }
+                        let text = labelsInk[0].union(labelsInk[1]), track = slider.convert(sliderInk, to: bar)
+                        let pixel = 1 / CGFloat(scale)
+                        check("style bar: \(slider.accessibilityLabel() ?? "") at \(value) aligns with the first and last visible glyph at \(scale)×",
+                              abs(track.minX - text.minX) <= pixel && abs(track.maxX - text.maxX) <= pixel,
+                              "text=\(text.minX)…\(text.maxX) rail=\(track.minX)…\(track.maxX)")
+                    }
+                }
+            }
+            if let tile = paintedBounds(red), let outline = paintedBounds(fill, beforeX: 22) {
+                check("style bar: fill checkbox and swatches have equal visible size and baseline",
+                      abs(tile.width - outline.width) <= 1 && abs(tile.height - outline.height) <= 1
+                        && abs(tile.midY - outline.midY) <= 1 && fill.frame.midY == red.frame.midY,
+                      "swatch=\(format(tile)) fill=\(format(outline))")
+            } else { check("style bar: sample fill and color tile", false) }
+        }
+        // Compare the silhouette at Retina scale. A disc occupies about 79% of its bounding square.
+        if let ink = renderInk(red, scale: 2, ground: .clear) {
+            var minX = ink.width, minY = ink.height, maxX = -1, maxY = -1, count = 0
+            for y in 0..<ink.height {
+                for x in 0..<ink.width {
+                    let offset = (y * ink.width + x) * 4
+                    if ink.bytes[offset + 3] > 127 {
+                        minX = min(minX, x); maxX = max(maxX, x)
+                        minY = min(minY, y); maxY = max(maxY, y)
+                        count += 1
+                    }
+                }
+            }
+            let w = maxX - minX + 1, h = maxY - minY + 1
+            let coverage = Double(count) / Double(max(1, w * h))
+            check("style bar: the swatch ink has four rounded corners on a square",
+                  w > 0 && abs(w - h) <= 1 && coverage > 0.84 && coverage < 0.99, "ink=\(w)×\(h) coverage=\(coverage)")
+        } else { check("style bar: render rounded-square swatch", false) }
+        func paletteIconInk() -> [UInt8]? {
+            var bytes: [UInt8]?
+            custom.effectiveAppearance.performAsCurrentDrawingAppearance {
+                bytes = renderInk(custom, scale: 2, ground: .clear)?.bytes
+            }
+            return bytes
+        }
+        let initialPaletteIcon = paletteIconInk()
+        red.performClick(nil)
+        let presetPaletteIcon = paletteIconInk()
+        // Use the actual overlay and its two toolbars for the preview rather than drawing a mockup.
+        let previewRect = overlay.toolbarFrameForTesting.union(accessoryRect).insetBy(dx: -6, dy: -6).integral
+        let appearance = NSAppearance(named: .darkAqua)!
+        canvas.appearance = appearance
+        for scale in [1, 2] {
+            let size = previewRect.size
+            guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(size.width) * scale,
+                pixelsHigh: Int(size.height) * scale, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
+                isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0) else {
+                check("style bar: allocate preview at \(scale)×", false)
+                continue
+            }
+            rep.size = size
+            appearance.performAsCurrentDrawingAppearance { canvas.cacheDisplay(in: previewRect, to: rep) }
+            if let image = rep.cgImage {
+                writePNG(image, to: directory.appendingPathComponent("annotation-style-bar-dark-\(scale)x.png"))
+            } else { check("style bar: render the complete dark toolbar at \(scale)×", false) }
+        }
+
+        let baseWidth = AnnotationStyle.defaultStyle(for: .rectangle).lineWidth
+        for percent in [25.0, 100.0] {
+            width.doubleValue = percent
+            _ = width.sendAction(width.action, to: width.target)
+            check("style bar: rectangle width at \(Int(percent))% scales from its 50% baseline",
+                  abs(overlay.style(for: .rectangle).lineWidth - baseWidth * percent / 50) < 0.001)
+        }
+        opacity.doubleValue = 0.5
+        _ = opacity.sendAction(opacity.action, to: opacity.target)
+        fill.performClick(nil)
+        let edited = overlay.style(for: .rectangle)
+        let selectedColor = edited.color.usingColorSpace(.sRGB)
+        check("style bar: controls update the selected shape's width, opacity, fill and color",
+              abs(edited.lineWidth - 2 * baseWidth) < 0.001 && abs(edited.opacity - 0.5) < 0.01 && edited.isFilled
+                && (selectedColor?.redComponent ?? 0) > 0.98 && (selectedColor?.greenComponent ?? 1) < 0.25)
+
+        let start = CGPoint(x: crop.midX - 65, y: crop.midY - 38)
+        let end = CGPoint(x: crop.midX + 65, y: crop.midY + 38)
+        drag(overlay, from: start, to: end)
+        let drawn = overlay.annotationsForExport
+        if let shape = drawn.last, let paper = solidImage(width: 540, height: 240, color: .white),
+           let image = AnnotationRenderer.flattened(base: paper, annotations: drawn, referencePointSize: crop.size),
+           let center = pixel(image, x: 270, y: 120) {
+            check("style bar: the exported rectangle has a half-transparent red interior",
+                  shape.isFilled && shape.lineWidth == 2 * baseWidth && center.r > 245 && center.g > 130
+                    && center.g < 185 && abs(center.g - center.b) < 20,
+                  "pixel=\(center.r),\(center.g),\(center.b)")
+        } else { check("style bar: export the styled rectangle", false) }
+
+        check("style bar: undo and redo preserve the shape and its style",
+              overlay.undoForTesting() && overlay.annotationsForExport.isEmpty
+                && overlay.redoForTesting() && overlay.annotationsForExport == drawn)
+        bar.applyCustomColor(NSColor(srgbRed: 0.2, green: 0.3, blue: 0.6, alpha: 1))
+        check("style bar: the custom color icon stays neutral on opening and after any ink selection",
+              initialPaletteIcon?.contains(where: { $0 > 0 }) == true
+                && initialPaletteIcon == presetPaletteIcon && initialPaletteIcon == paletteIconInk())
+        let editedCustomStyle = overlay.style(for: .rectangle)
+        check("style bar: a custom color affects the next annotation and preserves existing ink",
+              abs((overlay.style(for: .rectangle).color.usingColorSpace(.sRGB)?.blueComponent ?? 0) - 0.6) < 0.01
+                && overlay.annotationsForExport == drawn)
+
+        select(.highlighter)
+        check("style bar: the highlighter starts at 50% width and 100% opacity",
+              width.doubleValue == 50 && opacity.doubleValue == 1 && overlay.style(for: .highlighter).opacity == 1)
+        select(.line)
+        check("style bar: a line exposes stroke settings without a fill toggle",
+              visibleBar() != nil && control("fill", in: bar) == nil && control("width", in: bar) != nil)
+        select(.text)
+        check("style bar: text exposes font size and opacity",
+              control("font-size", in: bar) != nil && control("opacity", in: bar) != nil && control("fill", in: bar) == nil)
+        for tool in [AnnotationTool.mosaic, .sticker] {
+            select(tool)
+            check("style bar: \(tool.title) exposes opacity and omits inapplicable color controls",
+                  visibleBar() != nil && control("opacity", in: bar) != nil && control("custom", in: bar) == nil)
+        }
+        select(.ellipse)
+        check("style bar: ellipse has its own independent fill choice",
+              control("fill", in: bar) != nil && !overlay.style(for: .ellipse).isFilled)
+        select(.rectangle)
+        check("style bar: revisiting a tool restores its controls",
+              (control("width", in: bar) as? NSSlider)?.doubleValue == 100
+                && (control("opacity", in: bar) as? NSSlider)?.doubleValue == 0.5 && overlay.style(for: .rectangle).isFilled)
+        overlay.flagsChanged(with: flagsEvent(.control))
+        overlay.flagsChanged(with: flagsEvent([]))
+        check("style bar: Control hides both rows", visibleBar() == nil && !overlay.isToolbarVisibleForTesting)
+        overlay.flagsChanged(with: flagsEvent(.control))
+        overlay.flagsChanged(with: flagsEvent([]))
+        check("style bar: Control restores both rows and the chosen style",
+              visibleBar() != nil && overlay.isToolbarVisibleForTesting && overlay.style(for: .rectangle) == editedCustomStyle)
+        select(.move)
+        check("style bar: returning to move hides the subtoolbar", visibleBar() == nil)
+        overlay.keyDown(with: keyEvent(keyCode: digitEvent(3).keyCode, modifiers: .command, characters: "3"))
+        check("style bar: an annotation shortcut opens the same tool and accessory",
+              overlay.currentToolForTesting == .rectangle && visibleBar() != nil)
+
+        overlay.frame.size = CGSize(width: 320, height: 340)
+        overlay.applySelectionForTesting(CGRect(x: 20, y: 18, width: 260, height: 65))
+        select(.rectangle)
+        guard let compact = visibleBar() else { check("style bar: narrow screen keeps the accessory", false); return }
+        let compactFrame = compact.convert(compact.bounds, to: overlay)
+        let compactToolFrame = rectangle.convert(rectangle.bounds, to: overlay)
+        check("style bar: a bottom-edge selection places both rows above it in primary/accessory order",
+              compactFrame.minY >= overlay.selectionRectForTesting.maxY && compactFrame.maxY <= compactToolFrame.minY)
+        let identifiers = ["width", "opacity", "fill", "custom"] + palette.map { "color-" + $0.hex }
+        let visibleControls = identifiers.compactMap { control($0, in: compact) }
+        let compactFrames = visibleControls.map { $0.convert($0.bounds, to: compact) }
+        check("style bar: every control fits the matching primary width on a 320-point display",
+              overlay.bounds.contains(compactFrame) && sameEdges(compact, plate) && visibleControls.count == identifiers.count
+                && compactFrames.allSatisfy(compact.bounds.contains)
+                && compactFrames.indices.allSatisfy { i in compactFrames.dropFirst(i + 1).allSatisfy { !compactFrames[i].intersects($0) } }
+                && sliderLayoutFits(width) && sliderLayoutFits(opacity),
+              "frame=\(format(compactFrame)) controls=\(visibleControls.count)")
+
+        // Measure in the canvas before and after the accessory opens. The shared
+        // plates could agree with each other and still enlarge a short primary.
+        func checkWidth(name: String, displayWidth: CGFloat, expectedRows: Int, scrolling: Bool = false) {
+            let toolbar = CaptureToolbarView(offscreen: true)
+            toolbar.isScrollingCapture = scrolling
+            canvas.addSubview(toolbar)
+            defer { toolbar.removeFromSuperview() }
+            let screen = CGRect(x: 0, y: 0, width: displayWidth, height: canvas.bounds.height)
+            func arrange() {
+                toolbar.frame = toolbar.placement(for: crop, screenBounds: screen)
+                toolbar.layoutSubtreeIfNeeded()
+            }
+            arrange()
+            guard let primary = toolbar.subviews.compactMap({ $0 as? CaptureToolbarPlate }).first else {
+                check("style bar: find primary for " + name, false)
+                return
+            }
+            let before = primary.convert(primary.bounds, to: canvas)
+            let buttons = toolbar.subviews.compactMap { $0 as? CaptureToolbarIconButton }.filter { !$0.isHidden }
+            let centers = buttons.map { $0.convert($0.bounds, to: canvas).midX }
+            toolbar.setCurrentTool(.rectangle)
+            toolbar.setAnnotationStyle(.defaultStyle(for: .rectangle))
+            arrange()
+            guard let accessory = toolbar.styleBar else {
+                check("style bar: find secondary for " + name, false)
+                return
+            }
+            let after = primary.convert(primary.bounds, to: canvas)
+            check("style bar: " + name + " retains its primary edges and button positions",
+                  before.minX == after.minX && before.maxX == after.maxX && before.height == after.height
+                    && zip(buttons, centers).allSatisfy { !$0.isHidden && $0.convert($0.bounds, to: canvas).midX == $1 }
+                    && sameEdges(accessory, primary),
+                  "primary=\(format(before)), expanded=\(format(after))")
+            let visibleItems = identifiers.compactMap { control($0, in: accessory) }
+            let rowCenters = Set(visibleItems.map { item in
+                let group = item is NSSlider ? item.superview ?? item : item
+                return group.convert(group.bounds, to: accessory).midY
+            })
+            let expectedHeight = expectedRows == 1 ? before.height : CGFloat(expectedRows * 34 + 8)
+            check("style bar: " + name + " sizes its plate for the visible rows",
+                  rowCenters.count == expectedRows && accessory.bounds.height == expectedHeight
+                    && (expectedRows > 1 || expectedHeight == 40),
+                  "rows=\(rowCenters.count) primary=\(before.height) accessory=\(accessory.bounds.height)")
+            check("style bar: " + name + " fits every control inside the original toolbar width",
+                  visibleItems.count == identifiers.count && visibleItems.allSatisfy {
+                      let rect = $0.convert($0.bounds, to: accessory)
+                      return !rect.isEmpty && accessory.bounds.contains(rect)
+                  })
+            if scrolling {
+                check("style bar: the 138-point scrolling strip keeps help in its own lane",
+                      after.width == 138 && buttons.contains {
+                          $0.symbol == "questionmark" && $0.convert($0.bounds, to: canvas).minX >= after.maxX
+                      })
+                if let image = renderImage(of: toolbar, appearance: .darkAqua) {
+                    writePNG(image, to: directory.appendingPathComponent("annotation-style-bar-scroll-dark.png"))
+                }
+            }
+        }
+        checkWidth(name: "ordinary editor", displayWidth: canvas.bounds.width, expectedRows: 1)
+        checkWidth(name: "wrapped editor", displayWidth: 320, expectedRows: 2)
+        checkWidth(name: "scrolling editor", displayWidth: canvas.bounds.width, expectedRows: 5, scrolling: true)
+        let savedHidden = AnnotationToolbarLayout.hidden, savedOrder = AnnotationToolbarLayout.order
+        AnnotationToolbarLayout.rebuild(hidden: Set(AnnotationTool.allCases).subtracting([.move, .rectangle]),
+                                        order: savedOrder)
+        checkWidth(name: "custom two-tool editor", displayWidth: canvas.bounds.width, expectedRows: 2)
+        AnnotationToolbarLayout.rebuild(hidden: savedHidden, order: savedOrder)
+        runStylePercentTests()
+    }
+
+    private static func runStylePercentTests() {
+        check("style: all annotation tools start at 100% opacity",
+              AnnotationTool.allCases.filter(\.supportsStyle).allSatisfy { AnnotationStyle.defaultStyle(for: $0).opacity == 1 })
+
+        let savedWidth = AnnotationDefaults.lineWidth
+        defer { AnnotationDefaults.lineWidth = savedWidth }
+        // A nonfactory baseline checks both the saved preference and the actual exported stroke.
+        AnnotationDefaults.lineWidth = 8
+        guard let paper = solidImage(width: 200, height: 200, color: .white) else {
+            check("style: create paper for the stroke samples", false)
+            return
+        }
+        let points = [CGPoint(x: 0.2, y: 0.5), CGPoint(x: 0.8, y: 0.5)]
+        var style = AnnotationStyle.defaultStyle(for: .line)
+        style.color = .black
+        check("style: a custom 8 pt stroke becomes the 50% baseline", style.lineWidth == 8 && style.strokePercent(for: .line) == 50)
+        for percent: CGFloat in [1, 25, 50, 100] {
+            style.setStrokePercent(percent, for: .line)
+            let applied = style.clamped(for: .line)
+            let stroke = Annotation(tool: .line, points: points, style: applied)
+            let pixels = 2 * 8 * percent / 50
+            guard let exported = AnnotationRenderer.flattened(base: paper, annotations: [stroke],
+                        referencePointSize: CGSize(width: 100, height: 100)), let bitmap = pixelBuffer(exported) else {
+                check("style: export the \(Int(percent))% stroke", false)
+                continue
+            }
+            let coverage = (0..<bitmap.height).reduce(0.0) {
+                $0 + Double(255 - bitmap.rgb(x: bitmap.width / 2, y: $1).0) / 255
+            }
+            check("style: at \(Int(percent))% a custom stroke exports at its proportional Retina width",
+                  abs(applied.strokePercent(for: .line) - percent) < 0.001
+                    && abs(coverage - pixels) < 0.32 && coverage > 0, "covered=\(coverage) expected=\(pixels) px")
+        }
+    }
+
+    private static func runAnnotationToolbarPreferenceTests() {
+        let suite = "UnseenCaptureToolPreferences-\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suite) else {
+            check("toolbar preferences: open an isolated suite", false)
+            return
+        }
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            AnnotationDefaults.reset()
+        }
+        func selection(_ settings: AppSettings) -> CaptureOverlayView {
+            let overlay = makeOverlay(settings: settings)
+            overlay.applySelectionForTesting(CGRect(x: 120, y: 220, width: 500, height: 300))
+            return overlay
+        }
+        let settings = AppSettings(defaults: defaults)
+        let original = selection(settings)
+        let shipped = AppSettings.defaultAnnotationToolOrder.compactMap(AnnotationTool.init(rawValue:))
+        check("toolbar preferences: a fresh install exposes the complete shipping order",
+              original.toolbarToolFramesForTesting().map(\.tool) == shipped && shipped.count == AnnotationTool.allCases.count)
+
+        // These are the same two keys written by older versions of the Annotation > Tools page.
+        let custom: [AnnotationTool] = [.sticker, .move, .ellipse, .counter]
+        settings.annotationToolOrder = custom.map(\.rawValue)
+        settings.annotationHiddenTools = AnnotationTool.allCases.filter { !custom.contains($0) }.map(\.rawValue)
+        let reopened = AppSettings(defaults: defaults)
+        let few = selection(reopened)
+        check("toolbar preferences: reopening preserves the chosen order and hidden tools",
+              few.toolbarToolFramesForTesting().map(\.tool) == custom
+              && few.toolbarFrameForTesting.width < original.toolbarFrameForTesting.width
+              && few.toolbarButtonFramesForTesting().map(\.action) == original.toolbarButtonFramesForTesting().map(\.action))
+        let options = few.toolbarMoreMenuTitlesForTesting
+        check("toolbar preferences: secondary-click options honor which tools were checked",
+              options.contains(AnnotationTool.sticker.title) && !options.contains(AnnotationTool.arrow.title)
+              && options.contains("另存为…"))
+        few.keyDown(with: keyEvent(keyCode: digitEvent(2).keyCode, modifiers: .command, characters: "2"))
+        check("toolbar preferences: a hidden tool's shortcut still works without changing the strip",
+              few.currentToolForTesting == .arrow && few.toolbarToolFramesForTesting().map(\.tool) == custom)
+
+        reopened.annotationHiddenTools = AnnotationTool.allCases.map(\.rawValue)
+        let minimal = selection(reopened)
+        check("toolbar preferences: Move remains available when every optional tool is hidden",
+              minimal.toolbarToolFramesForTesting().map(\.tool) == [.move]
+              && minimal.toolbarButtonFramesForTesting().map(\.action) == original.toolbarButtonFramesForTesting().map(\.action))
+        reopened.annotationHiddenTools = []
+        reopened.annotationToolOrder = AppSettings.defaultAnnotationToolOrder
+        check("toolbar preferences: restoring the original choices restores all tools",
+              selection(AppSettings(defaults: defaults)).toolbarToolFramesForTesting().map(\.tool) == shipped)
+    }
+
+    private static func runCaptureToolbarGlyphTests() {
+        let toolbar = CaptureToolbarView(offscreen: true)
+        toolbar.canStartScroll = true
+        let appearance = NSAppearance(named: .darkAqua)!
+        toolbar.appearance = appearance
+
+        // Only the glyph changes opacity when disabled. Subtracting the two real drawings
+        // excludes the selected tool's gray plate and the separate help button's border.
+        func measureInk(_ button: CaptureToolbarIconButton, scale: Int) -> (bounds: CGRect, centerY: CGFloat)? {
+            let wasEnabled = button.isEnabled
+            defer { button.isEnabled = wasEnabled }
+            button.isEnabled = true
+            guard let ink = renderInk(button, scale: scale, ground: .black) else { return nil }
+            button.isEnabled = false
+            guard let dim = renderInk(button, scale: scale, ground: .black) else { return nil }
+            func weight(atX x: Int, y: Int) -> Int {
+                let i = (y * ink.width + x) * 4
+                return abs(Int(ink.bytes[i]) - Int(dim.bytes[i]))
+            }
+            var pixels = CGRect.null
+            var totalInk = 0
+            var momentY: CGFloat = 0
+            for y in 0..<ink.height {
+                for x in 0..<ink.width {
+                    let amount = weight(atX: x, y: y)
+                    totalInk += amount
+                    momentY += CGFloat(amount) * (CGFloat(y) + 0.5)
+                    if amount >= 22 {
+                        pixels = pixels.union(CGRect(x: x, y: y, width: 1, height: 1))
+                    }
+                }
+            }
+            guard !pixels.isNull else { return nil }
+            if button.symbol == "number.circle" {
+                // A freestanding # crosses each center line twice. Scanning the entire
+                // button also detects a ring added around an otherwise legible hash.
+                func strokeRuns(_ samples: [Int]) -> Int {
+                    zip([0] + samples, samples).filter { $0.0 < 48 && $0.1 >= 48 }.count
+                }
+                let across = (0..<ink.width).map { weight(atX: $0, y: Int(pixels.midY)) }
+                let down = (0..<ink.height).map { weight(atX: Int(pixels.midX), y: $0) }
+                let h = strokeRuns(across), v = strokeRuns(down)
+                check("toolbar glyphs: the freestanding counter has two clear strokes on each axis at \(scale)× (selected=\(button.isSelected))",
+                      h == 2 && v == 2, "horizontal runs=\(h) vertical runs=\(v)")
+            }
+            if let history = button as? CaptureToolbarHistoryButton, !history.isRedo {
+                // A's return arrow curls back under its center. The simple bent
+                // arrow from C ends at the far right and leaves this area empty.
+                let lowerRows = Int(pixels.minY + pixels.height * 0.8)..<Int(pixels.maxY)
+                let centerColumns = Int(pixels.midX - CGFloat(scale))...Int(pixels.midX)
+                check("toolbar glyphs: the undo arrow has a returning tail at \(scale)×",
+                      lowerRows.contains { y in centerColumns.contains { x in weight(atX: x, y: y) >= 48 } })
+            }
+            let point = 1 / CGFloat(scale)
+            return (pixels.applying(CGAffineTransform(scaleX: point, y: point)), momentY / CGFloat(totalInk) * point)
+        }
+
+        func checkVisibleGlyphs(_ mode: String) {
+            toolbar.frame.size = toolbar.preferredSize
+            toolbar.layoutSubtreeIfNeeded()
+            let buttons = toolbar.subviews.compactMap { $0 as? CaptureToolbarIconButton }.filter { !$0.isHidden }
+            for scale in [1, 2] {
+                var misaligned: [String] = []
+                for button in buttons {
+                    let wasSelected = button.isSelected
+                    defer { button.isSelected = wasSelected }
+                    for selected in (button is CaptureToolbarToolButton ? [false, true] : [wasSelected]) {
+                        button.isSelected = selected
+                        guard let ink = measureInk(button, scale: scale) else {
+                            misaligned.append("\(button.symbol) missing")
+                            continue
+                        }
+                        let box = ink.bounds
+                        let isSave = (button as? CaptureToolbarButton)?.toolbarAction == .save
+                        if isSave {
+                            let offset = ink.centerY - button.bounds.midY
+                            // The open tray puts the reference artwork's ink centroid
+                            // 1.5 pt below center, even with its outline aligned to the row.
+                            check("toolbar glyphs: \(mode) save tray matches its reference alignment at \(scale)×",
+                                  abs(offset - 1.5) <= 0.4, String(format: "ink centroid offset=%+.2f pt", offset))
+                        }
+                        // Check ink height directly: a wide silhouette must not mask a short glyph.
+                        let sameSize = abs(box.height - 14) <= 1 && box.width <= 25
+                        let centered = abs(box.midX - button.bounds.midX) <= 1
+                            && abs(box.midY - button.bounds.midY) <= (isSave ? 1.5 : 1)
+                        let circleIsRound = button.symbol != "circle" || abs(box.width - box.height) <= 1
+                        if !centered || !sameSize || !circleIsRound {
+                            misaligned.append("\(button.symbol)\(selected ? "*" : "") \(format(box))")
+                        }
+                    }
+                }
+                check("toolbar glyphs: \(mode) ink is centered and consistently sized at \(scale)×",
+                      !buttons.isEmpty && misaligned.isEmpty, misaligned.joined(separator: " / "))
+            }
+        }
+
+        appearance.performAsCurrentDrawingAppearance {
+            checkVisibleGlyphs("capture")
+            toolbar.isScrollingCapture = true
+            checkVisibleGlyphs("scroll")
+            toolbar.isScrollingCapture = false
+            toolbar.isRecordingMode = true
+            checkVisibleGlyphs("record")
+        }
+    }
+
+    private static func runWindowBackedToolbarTests() {
+        let suite = "UnseenCaptureToolbar-\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suite) else {
+            check("toolbar: isolated preferences are available for the window-backed toolbar", false)
+            return
+        }
+        let previousGlass = AppearanceRuntime.useGlass
+        defer {
+            AppearanceRuntime.useGlass = previousGlass
+            defaults.removePersistentDomain(forName: suite)
+        }
+        for legacy in ["light", "system", "dark"] {
+            defaults.set(legacy, forKey: "appearanceTheme")
+            let settings = AppSettings(defaults: defaults)
+            check("appearance: existing \(legacy) theme migrates to fixed dark",
+                  defaults.persistentDomain(forName: suite)?["appearanceTheme"] == nil
+                    && settings.exportPreferences()["appearanceTheme"] == nil
+                    && AppearanceRuntime.appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua)
+            let backup = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".plist")
+            defer { try? FileManager.default.removeItem(at: backup) }
+            do {
+                let old: [String: Any] = ["appearanceTheme": legacy, "showCrosshair": false]
+                try PropertyListSerialization.data(fromPropertyList: old, format: .xml, options: 0).write(to: backup)
+                settings.showCrosshair = true
+                try settings.readPreferences(from: backup)
+                check("appearance: restoring a \(legacy) backup ignores the theme and restores other settings",
+                      !settings.showCrosshair && settings.exportPreferences()["appearanceTheme"] == nil
+                        && defaults.persistentDomain(forName: suite)?["appearanceTheme"] == nil)
+            } catch { check("appearance: read legacy preferences", false, "\(error)") }
+        }
+        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 640, height: 40),
+                              styleMask: .borderless, backing: .buffered, defer: true)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        for glassEnabled in [true, false] {
+            AppearanceRuntime.useGlass = glassEnabled
+            let expected = NSAppearance.Name.darkAqua
+            window.appearance = NSAppearance(named: .aqua)
+            let toolbar = CaptureToolbarView(offscreen: false, defaults: defaults)
+            window.contentView = toolbar
+            window.setContentSize(toolbar.preferredSize)
+            toolbar.layoutSubtreeIfNeeded()
+            let material = findSubview(GlassSurfaceContainer.self, in: toolbar)
+            check("toolbar: fixed dark appearance overrides a light host window (glass=\(glassEnabled))",
+                  toolbar.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == expected
+                  && material?.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == expected)
+            if #available(macOS 26.0, *), glassEnabled {
+                let glass = material.flatMap { findSubview(NSGlassEffectView.self, in: $0) }
+                check("toolbar: the attached plate uses regular native glass",
+                      glass?.style == .regular && glass?.cornerRadius == CaptureToolbarView.cornerRadius)
+            } else {
+                let blur = material.flatMap { findSubview(NSVisualEffectView.self, in: $0) }
+                check("toolbar: the attached plate samples the image inside the window",
+                      blur?.blendingMode == .withinWindow && blur?.material == .underWindowBackground)
+            }
+
+            let gap = CGPoint(x: 24, y: 4)
+            let dragTarget = toolbar.hitTest(gap)
+            let end = CGPoint(x: gap.x + 14, y: gap.y + 8)
+            // Deliver directly to the hit-tested view, without posting a system event.
+            if dragTarget === toolbar {
+                toolbar.mouseDown(with: event(.leftMouseDown, at: gap))
+                toolbar.mouseDragged(with: event(.leftMouseDragged, at: end))
+                toolbar.mouseUp(with: event(.leftMouseUp, at: end))
+            }
+            check("toolbar: dragging the material between controls moves the toolbar",
+                  dragTarget === toolbar && toolbar.userOffset == CGSize(width: 14, height: 8))
+            var action: CaptureToolbarAction?
+            toolbar.onAction = { action = $0 }
+            let save = toolbar.buttonFramesForTesting().first { $0.action == .save }
+            let hit = save.flatMap { toolbar.hitTest(CGPoint(x: $0.frame.midX, y: $0.frame.midY)) as? CaptureToolbarIconButton }
+            check("toolbar: the material passes the save click to its control",
+                  hit?.accessibilityPerformPress() == true && action == .save)
+            if #available(macOS 26.0, *) {
+                toolbar.setCurrentTool(.ellipse)
+                toolbar.setAnnotationStyle(.defaultStyle(for: .ellipse))
+                window.setContentSize(toolbar.preferredSize)
+                toolbar.layoutSubtreeIfNeeded()
+                guard let styleBar = toolbar.styleBar else {
+                    check("toolbar: selecting a shape creates its style bar", false)
+                    continue
+                }
+                let accessoryMaterial = findSubview(GlassSurfaceContainer.self, in: styleBar)
+                let primary = toolbar.subviews.compactMap { $0 as? CaptureToolbarPlate }.first
+                let secondary = styleBar.subviews.compactMap { $0 as? CaptureToolbarPlate }.first
+                let surfaces = [material, primary?.rim, accessoryMaterial, secondary?.rim].compactMap { $0 }
+                let edges = surfaces.map { $0.convert($0.bounds, to: toolbar) }
+                check("toolbar: both native material surfaces and rims draw to the primary edges",
+                      edges.count == 4 && edges.allSatisfy { rect in
+                          !rect.isEmpty && rect.minX == primary?.frame.minX && rect.maxX == primary?.frame.maxX
+                      })
+                func hasExtraGlass(_ view: NSView) -> Bool {
+                    if view === material || view === accessoryMaterial { return false }
+                    return view is NSGlassEffectView || view.subviews.contains(where: hasExtraGlass)
+                }
+                check("toolbar: each visible toolbar has its own single backing material",
+                      !styleBar.isHidden && accessoryMaterial != nil && material !== accessoryMaterial
+                        && countSubviews(of: GlassSurfaceContainer.self, in: toolbar) == 2
+                        && countSubviews(of: GlassSurfaceContainer.self, in: styleBar) == 1)
+                check("toolbar: an active tool adds no glass above either plate",
+                      !hasExtraGlass(toolbar)
+                        && countSubviews(of: NSGlassEffectView.self, in: styleBar) == (glassEnabled ? 1 : 0))
+            }
+            check("toolbar: the material fixture stays off the desktop", !window.isVisible && !window.isKeyWindow)
+        }
+    }
+
+    private static func runToolbarControlClickTests() {
+        let overlay = makeOverlay()
+        overlay.applySelectionForTesting(CGRect(x: 300, y: 300, width: 200, height: 150))
+        guard let toolbar = findSubview(CaptureToolbarView.self, in: overlay) else {
+            check("toolbar: a selection has an editor toolbar", false)
+            return
+        }
+        let point = CGPoint(x: toolbar.frame.midX, y: toolbar.frame.midY)
+        overlay.flagsChanged(with: flagsEvent(.control, at: point))
+        check("toolbar: pressing Control over the toolbar leaves it available for a click", overlay.isToolbarVisibleForTesting)
+        let menu = toolbar.menu(for: event(.leftMouseDown, at: point, modifiers: .control))
+        overlay.flagsChanged(with: flagsEvent([]))
+        check("toolbar: releasing Control after a context click keeps the toolbar visible", menu != nil && overlay.isToolbarVisibleForTesting)
+
+        overlay.flagsChanged(with: flagsEvent(.control, at: point))
+        overlay.flagsChanged(with: flagsEvent([]))
+        check("toolbar: a standalone Control tap over the toolbar still hides it on release", !overlay.isToolbarVisibleForTesting)
+        overlay.flagsChanged(with: flagsEvent(.control))
+        overlay.flagsChanged(with: flagsEvent([]))
+        check("toolbar: the next standalone Control tap restores the toolbar", overlay.isToolbarVisibleForTesting)
     }
 
     private static func runSizeChipTests(into directory: URL) {
@@ -20171,10 +21273,10 @@ enum OverlaySelfTest {
     }
 
     /// Synthetic modifier change for the iShot "tap Control" toolbar toggle.
-    private static func flagsEvent(_ modifiers: NSEvent.ModifierFlags) -> NSEvent {
+    private static func flagsEvent(_ modifiers: NSEvent.ModifierFlags, at point: CGPoint = .zero) -> NSEvent {
         NSEvent.keyEvent(
             with: .flagsChanged,
-            location: .zero,
+            location: point,
             modifierFlags: modifiers,
             timestamp: ProcessInfo.processInfo.systemUptime,
             windowNumber: 0,
@@ -20582,7 +21684,7 @@ private struct CaptureModesPreview: View {
                     .font(.system(size: 9))
                 VStack(alignment: .leading, spacing: 2) {
                     Text("区域 ⌥A")
-                    Text("即时窗口 ⌥S")
+                    Text("即时窗口 ⌥X")
                 }
                 .font(.system(size: 10))
                 Spacer(minLength: 0)

@@ -519,6 +519,7 @@ final class AppModel {
     /// Re-apply everything after a preference import / reset.
     func preferencesDidChange() {
         settingsDidChange()
+        folderWatcher.restart(watching: settings.autoImportEnabled ? settings.watchedFolderPath : nil)
         onHotKeyChanged?()
         onRequestApplyActivationPolicy?()
     }
@@ -545,7 +546,7 @@ final class AppModel {
     /// a new folder, a new recursion flag or the master switch immediately
     /// instead of on the next launch.
     func albumSettingsDidChange() {
-        guard settings.autoImportEnabled else {
+        guard settings.autoImportEnabled, !settings.watchedFolderPath.isEmpty else {
             folderWatcher.stop()
             return
         }

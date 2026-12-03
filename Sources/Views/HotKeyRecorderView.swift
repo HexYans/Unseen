@@ -42,7 +42,6 @@ struct HotKeyRecorderView: View {
 
     @State private var isRecording = false
     @State private var monitor: Any?
-    @Environment(\.colorScheme) private var colorScheme
 
     /// The label area keeps this width, bound or not; the capsule adds 9 pt of
     /// padding on each side, for the 136 pt column the 快捷键 page reserves.
@@ -171,8 +170,7 @@ struct HotKeyRecorderView: View {
         // the dark ground (it is ~3.1:1 in light). Lifting the ink 25 % towards
         // white keeps the accent state while restoring the contrast; the fill
         // and hairline stay the user's accent.
-        guard colorScheme == .dark,
-              let lifted = NSColor.controlAccentColor
+        guard let lifted = NSColor.controlAccentColor
                   .blended(withFraction: 0.25, of: .white)
         else { return .accentColor }
         return Color(nsColor: lifted)

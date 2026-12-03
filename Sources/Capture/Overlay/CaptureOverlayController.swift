@@ -6,6 +6,11 @@ import QuartzCore
 final class CaptureOverlayPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
+
+    override func orderOut(_ sender: Any?) {
+        (contentView as? CaptureOverlayView)?.relinquishTrackingCursor()
+        super.orderOut(sender)
+    }
 }
 
 /// Owns one overlay panel per screen and the overlay's lifecycle.
@@ -59,6 +64,7 @@ final class CaptureOverlayController {
     private var isPreparing = false
     private var initialDisplayTask: Task<Void, Never>?
     private var deliveringRegionOn: NSScreen?
+    private var deliveringWindowID: CGWindowID?
     private var recoveredRegion: (rect: CGRect, shot: CapturedScreenshot)?
     /// Only the wheel switch and its hint need independent hit testing.
     private var scrollWheelPanel: ScrollWheelPanelController?
@@ -291,15 +297,17 @@ final class CaptureOverlayController {
             )
             view.windowSelection = windowSelection
             view.screenFrame = screen.frame
-            view.onConfirm = { [weak self] localRect, annotations, action in
-                self?.finishRegion(localRect, annotations: annotations, action: action, on: screen, snapshot: snapshot)
+            view.onConfirm = { [weak self, weak view] localRect, annotations, action in
+                self?.finishRegion(localRect, annotations: annotations, action: action, on: screen, snapshot: snapshot,
+                                   windowID: view?.wholeWindowID(for: localRect))
             }
-            view.onCopyKeeping = { [weak self] localRect, annotations in
+            view.onCopyKeeping = { [weak self, weak view] localRect, annotations in
                 self?.copyKeeping(
                     localRect,
                     annotations: annotations,
                     on: screen,
-                    snapshot: snapshot
+                    snapshot: snapshot,
+                    windowID: view?.wholeWindowID(for: localRect)
                 )
             }
             let canSwitchToScroll = mode == .region && !autoConfirmOnSelectionEnd && !recordingMode && !startsInWindowPick
@@ -590,6 +598,7 @@ final class CaptureOverlayController {
             entry.view.setScrollPointerOverToolbar(hot)
             let ignoresMouseEvents = !hot
             guard entry.panel.ignoresMouseEvents != ignoresMouseEvents else { continue }
+            if ignoresMouseEvents { entry.view.relinquishTrackingCursor() }
             entry.panel.ignoresMouseEvents = ignoresMouseEvents
             DebugLog.log(
                 "scroll: pointer \(hot ? "on" : "off") the toolbar → panel "
@@ -661,6 +670,7 @@ final class CaptureOverlayController {
         isPreparing = false
         initialDisplayTask?.cancel()
         deliveringRegionOn = nil
+        deliveringWindowID = nil
         recoveredRegion = nil
         // A direct close (cancel, a failed start) must never leave the
         // recording HUD or the pointer poller behind.
@@ -713,20 +723,16 @@ final class CaptureOverlayController {
         _ localRect: CGRect,
         annotations: [Annotation],
         on screen: NSScreen,
-        snapshot: CapturedScreenshot?
+        snapshot: CapturedScreenshot?,
+        windowID: CGWindowID?
     ) {
         guard !didFinish, deliveringRegionOn == nil else { return }
         let global = Self.globalRect(localRect, on: screen)
 
-        if let snapshot, let cropped = Self.crop(snapshot, localRect: localRect, screenSize: screen.frame.size) {
-            onCopyKeeping?(global, annotations, CapturedScreenshot(
-                image: cropped,
-                scale: snapshot.scale
-            ))
-            return
-        }
-        if let recoveredRegion, recoveredRegion.rect == global {
-            onCopyKeeping?(global, annotations, recoveredRegion.shot)
+        let cached = Self.selectedShot(snapshot, localRect, screen)
+            ?? (recoveredRegion?.rect == global ? recoveredRegion?.shot : nil)
+        if windowID == nil, let cached {
+            onCopyKeeping?(global, annotations, cached)
             return
         }
 
@@ -735,11 +741,15 @@ final class CaptureOverlayController {
         let panelIDs = Set(entries.map { CGWindowID($0.panel.windowNumber) })
         Task { @MainActor [weak self] in
             guard let self else { return }
-            let shot = try? await ScreenCapture.captureArea(
-                global, on: screen, includeCursor: includeCursor, excludingWindowIDs: panelIDs
-            )
+            var shot = await Self.regionWindowShot(windowID, matching: global.size, capture: captureRegionWindow) ?? cached
+            if shot == nil {
+                shot = try? await ScreenCapture.captureArea(
+                    global, on: screen, includeCursor: includeCursor, excludingWindowIDs: panelIDs
+                )
+            }
             guard !didFinish, deliveringRegionOn == nil else { return }
-            onCopyKeeping?(global, annotations, shot)
+            let export = shot.map { Self.displayCrop($0, windowID: windowID) }
+            onCopyKeeping?(global, annotations, export)
         }
     }
 
@@ -760,7 +770,8 @@ final class CaptureOverlayController {
         annotations: [Annotation],
         action: CaptureToolbarAction,
         on screen: NSScreen,
-        snapshot: CapturedScreenshot?
+        snapshot: CapturedScreenshot?,
+        windowID: CGWindowID?
     ) {
         guard !didFinish, deliveringRegionOn == nil else { return }
         let global = Self.globalRect(localRect, on: screen)
@@ -779,6 +790,7 @@ final class CaptureOverlayController {
         guard let onRegionConfirmed else { cancel(); return }
         initialDisplayTask?.cancel()
         deliveringRegionOn = screen
+        deliveringWindowID = windowID
         for entry in entries { entry.panel.orderOut(nil) }
         OverlayActivation.sinkIfNeeded()
         onRegionConfirmed(global, annotations, action, Self.selectedShot(snapshot, localRect, screen))
@@ -788,8 +800,13 @@ final class CaptureOverlayController {
     /// the user retries the same selection after dismissing the save panel.
     func pixelsForRegionDelivery(_ rect: CGRect, snapshot: CapturedScreenshot?) async throws -> CapturedScreenshot {
         guard let screen = deliveringRegionOn else { throw CaptureError.noDisplay }
-        if let snapshot { return snapshot }
-        if let recoveredRegion, recoveredRegion.rect == rect { return recoveredRegion.shot }
+        let windowShot = await Self.regionWindowShot(deliveringWindowID, matching: rect.size, capture: captureRegionWindow)
+        guard !didFinish else { throw CancellationError() }
+        if let windowShot { return windowShot }
+        if let snapshot { return Self.displayCrop(snapshot, windowID: deliveringWindowID) }
+        if let recoveredRegion, recoveredRegion.rect == rect {
+            return Self.displayCrop(recoveredRegion.shot, windowID: deliveringWindowID)
+        }
         let panelIDs = Set(entries.map { CGWindowID($0.panel.windowNumber) })
         let shot = try await ScreenCapture.captureArea(
             rect, on: screen, includeCursor: includeCursor, excludingWindowIDs: panelIDs
@@ -800,18 +817,41 @@ final class CaptureOverlayController {
            let localRect = Self.localRect(for: rect, on: screen) {
             view.retainRegionPixels(shot.image, in: localRect)
         }
-        return shot
+        return Self.displayCrop(shot, windowID: deliveringWindowID)
     }
 
     func restoreRegionEditing() {
         guard !didFinish, let screen = deliveringRegionOn else { return }
         deliveringRegionOn = nil
+        deliveringWindowID = nil
         OverlayActivation.activate()
         for entry in entries { entry.panel.orderFrontRegardless() }
         if let selected = entries.first(where: { $0.screen === screen }) {
             selected.panel.makeKeyAndOrderFront(nil)
             selected.panel.makeFirstResponder(selected.view)
         }
+    }
+
+    private func captureRegionWindow(_ id: CGWindowID) async throws -> CapturedScreenshot {
+        try await ScreenCapture.captureWindow(id, includeCursor: includeCursor)
+    }
+
+    static func displayCrop(_ shot: CapturedScreenshot, windowID: CGWindowID?) -> CapturedScreenshot {
+        guard windowID != nil, shot.contour == .region else { return shot }
+        return CapturedScreenshot(image: shot.image, scale: shot.scale, contour: .windowFromDisplay)
+    }
+
+    static func regionWindowShot(
+        _ id: CGWindowID?, matching size: CGSize,
+        capture: (CGWindowID) async throws -> CapturedScreenshot
+    ) async -> CapturedScreenshot? {
+        guard let id, let shot = try? await capture(id) else { return nil }
+        let pixel = 1 / shot.scale
+        // The window may have resized since the selection was made.
+        guard abs(shot.pointSize.width - size.width) <= pixel,
+              abs(shot.pointSize.height - size.height) <= pixel
+        else { return nil }
+        return shot
     }
 
     // MARK: - Live recording
@@ -828,6 +868,7 @@ final class CaptureOverlayController {
 
         entry.view.beginRecordingUI()
         for panelEntry in entries {
+            panelEntry.view.relinquishTrackingCursor()
             panelEntry.panel.ignoresMouseEvents = true
         }
 

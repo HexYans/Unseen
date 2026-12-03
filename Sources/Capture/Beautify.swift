@@ -186,30 +186,10 @@ enum BeautifyRenderer {
             width: CGFloat(image.width),
             height: CGFloat(image.height)
         )
-        let radius = max(
-            0,
-            min(options.cornerRadius, min(imageRect.width, imageRect.height) / 2)
-        )
-        let roundedPath = CGPath(
-            roundedRect: imageRect,
-            cornerWidth: radius,
-            cornerHeight: radius,
-            transform: nil
-        )
-
-        drawShadow(
-            around: roundedPath,
-            options: options,
-            in: context,
-            colorSpace: colorSpace
-        )
-
-        context.saveGState()
-        context.addPath(roundedPath)
-        context.clip()
-        context.draw(image, in: imageRect)
-        context.restoreGState()
-
+        ScreenshotDecorator.draw(image, in: imageRect, context: context,
+                                 cornerRadius: options.cornerRadius,
+                                 shadowOffset: CGSize(width: 0, height: -options.shadowRadius * 0.25),
+                                 shadowBlur: options.shadowRadius, shadowOpacity: options.shadowOpacity)
         return context.makeImage() ?? image
     }
 
@@ -247,29 +227,4 @@ enum BeautifyRenderer {
         }
     }
 
-    private static func drawShadow(
-        around path: CGPath,
-        options: BeautifyOptions,
-        in context: CGContext,
-        colorSpace: CGColorSpace
-    ) {
-        let opacity = min(max(options.shadowOpacity, 0), 1)
-        guard options.shadowRadius > 0, opacity > 0 else { return }
-
-        context.saveGState()
-        // A slight downward offset reads as a real object sitting on the
-        // background instead of a halo painted around it.
-        context.setShadow(
-            offset: CGSize(width: 0, height: -(options.shadowRadius * 0.25)),
-            blur: options.shadowRadius,
-            color: CGColor(
-                colorSpace: colorSpace,
-                components: [0, 0, 0, CGFloat(opacity)]
-            )
-        )
-        context.addPath(path)
-        context.setFillColor(CGColor(colorSpace: colorSpace, components: [0, 0, 0, 1]) ?? NSColor.black.cgColor)
-        context.fillPath()
-        context.restoreGState()
-    }
 }

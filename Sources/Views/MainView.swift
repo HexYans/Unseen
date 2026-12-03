@@ -41,19 +41,8 @@ struct MainView: View {
     @FocusState private var searchFocused: Bool
 
     var body: some View {
-        // Read both appearance inputs from the observable settings **here**, so
-        // one change re-renders the whole window: the `preferredColorScheme`
-        // modifier and every column card are recreated with the new tier.
-        //
-        // The cards are AppKit-backed (`GlassSurfaceRepresentable`), and a
-        // representable only receives `updateNSView` when SwiftUI has something
-        // new to hand it. Reading the tier from a global inside the AppKit
-        // backdrop worked for the columns whose subtree happened to re-render,
-        // and left the others painted for the previous tier — that was the
-        // "left column looks different after switching theme" report. Passing
-        // it in as a value gives all three columns the same update path.
+        // Pass the material explicitly so all three AppKit-backed columns update together.
         let backgroundStyle = model.settings.backgroundStyleValue
-        let colorScheme = model.settings.preferredColorScheme
 
         HStack(spacing: MainColumnMetrics.gutter) {
             navColumn
@@ -78,7 +67,7 @@ struct MainView: View {
             AppBackground(style: backgroundStyle)
                 .ignoresSafeArea()
         }
-        .preferredColorScheme(colorScheme)
+        .preferredColorScheme(.dark)
     }
 
     /// The middle column's contents. History and pins list their items;
@@ -659,10 +648,7 @@ extension View {
                     // The card coat scales with 板块不透明度 inside
                     // `GlassWash.fill`; its plate is the black depth wash, also
                     // scaled by that slider (0 % erases both — the owner's
-                    // requirement was that 0 % really clears the card). The plate
-                    // is not a copy of the window background: in 浅色 that is
-                    // white, so a window-coloured plate made the column
-                    // *brighter* than the window (2026-10-25).
+                    // requirement was that 0 % really clears the card).
                     // The stronger hairline carries the structure now that the
                     // fill is close to the window.
                     fillOpacity: GlassWash.card,

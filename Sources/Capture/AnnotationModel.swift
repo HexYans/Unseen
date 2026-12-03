@@ -146,6 +146,9 @@ struct Annotation: Equatable {
     var points: [CGPoint]
 
     var color: NSColor
+    var opacity: CGFloat
+    var isFilled: Bool
+    var mosaicBlockSize: CGFloat
 
     /// Stroke width in *points*. The renderer scales it when the target is a
     /// pixel buffer (Retina), so 3 pt stays 3 pt on screen and becomes 6 px at
@@ -173,14 +176,32 @@ struct Annotation: Equatable {
         color: NSColor,
         lineWidth: CGFloat,
         fontSize: CGFloat? = nil,
-        text: String? = nil
+        text: String? = nil,
+        opacity: CGFloat? = nil,
+        isFilled: Bool = false,
+        mosaicBlockSize: CGFloat = MosaicSource.blockPoints
     ) {
         self.tool = tool
         self.points = points
-        self.color = color
+        // Older callers pass the marker's opacity in its colour. Store the ink
+        // and the annotation-wide opacity separately so compositing applies it once.
+        self.color = color.alphaComponent == 1 ? color : color.withAlphaComponent(1)
+        self.opacity = opacity ?? color.alphaComponent
+        self.isFilled = tool.supportsFill && isFilled
+        self.mosaicBlockSize = mosaicBlockSize
         self.lineWidth = lineWidth
         self.fontSize = fontSize
         self.text = text
+    }
+
+    init(tool: AnnotationTool, points: [CGPoint], style: AnnotationStyle, text: String? = nil) {
+        self.init(
+            tool: tool, points: points, color: style.color,
+            lineWidth: tool.isDrawingTool ? style.lineWidth : 0,
+            fontSize: tool.supportsFontSize ? style.fontSize : nil, text: text,
+            opacity: style.opacity, isFilled: style.isFilled,
+            mosaicBlockSize: tool == .mosaic ? style.lineWidth : MosaicSource.blockPoints
+        )
     }
 
     /// Convert viewport-relative Y coordinates to another origin or image height.
@@ -207,13 +228,13 @@ struct Annotation: Equatable {
     /// Freehand tools use every point; the rest use the first and the last.
     var isFreehand: Bool { tool.isFreehand }
 
-    /// Highlighter is a broad translucent marker, not a fat opaque pencil.
+    /// The highlighter nib stays four times wider at every stroke setting.
     var effectiveLineWidth: CGFloat {
         tool == .highlighter ? lineWidth * 4 : lineWidth
     }
 
     var effectiveAlpha: CGFloat {
-        tool == .highlighter ? color.alphaComponent : 1
+        min(1, max(0, opacity))
     }
 
     var boundingRectNormalized: CGRect {
@@ -348,10 +369,10 @@ enum AnnotationRenderer {
 
     /// Digit size before fitting. 15 pt fits two digits in the 26 pt badge; a
     /// longer number is scaled down until it fits.
-    static let counterFontSize: CGFloat = 15
+    nonisolated static let counterFontSize: CGFloat = 15
 
     /// Sticker glyph size in points.
-    static let stickerFontSize: CGFloat = 40
+    nonisolated static let stickerFontSize: CGFloat = 40
 
     /// Padding between note text and the bubble edge.
     static let notePadding: CGFloat = 7
@@ -359,10 +380,8 @@ enum AnnotationRenderer {
     /// - Parameters:
     ///   - scale: target pixels per annotation point. `1` for overlay drawing,
     ///     `2` for a 2× Retina export.
-    ///   - highlighterBlendMode: the overlay passes `.normal` because its
-    ///     layer has a transparent backing store (there is no desktop in it to
-    ///     multiply against); the flattener uses `.multiply`, which is what
-    ///     makes the marker look like a real highlighter over the image.
+    ///   - highlighterBlendMode: multiply the ink into the image when available.
+    ///     A transparent overlay without captured pixels falls back to normal.
     ///   - mosaic: pixels for `.mosaic`. Passing `nil` (snapshot unavailable)
     ///     covers the selected pixels with an opaque fill.
     static func draw(
@@ -376,17 +395,18 @@ enum AnnotationRenderer {
         guard renderSize.width > 0, renderSize.height > 0 else { return }
 
         for annotation in annotations {
-            guard annotation.points.count >= 2 else { continue }
-            let width = max(1, annotation.effectiveLineWidth * scale)
+            guard annotation.points.count >= 2, annotation.effectiveAlpha > 0 else { continue }
+            // A fine stroke can be a fraction of a pixel at the current scale.
+            // Preserve the one-pixel fallback for older zero-width strokes.
+            let width = annotation.effectiveLineWidth > 0 ? annotation.effectiveLineWidth * scale : 1
             let points = annotation.points.map {
                 CGPoint(x: $0.x * renderSize.width, y: $0.y * renderSize.height)
             }
-            let color = (annotation.color.usingColorSpace(.sRGB) ?? annotation.color)
-                .withAlphaComponent(annotation.effectiveAlpha)
-                .cgColor
+            let color = (annotation.color.usingColorSpace(.sRGB) ?? annotation.color).cgColor
 
             context.saveGState()
             defer { context.restoreGState() }
+            context.setAlpha(annotation.effectiveAlpha)
 
             switch annotation.tool {
             case .move:
@@ -405,24 +425,22 @@ enum AnnotationRenderer {
                 context.setLineCap(.round)
                 context.strokePath()
 
-            case .rectangle:
+            case .rectangle, .ellipse:
                 let box = rect(from: points[0], to: points[points.count - 1])
                 let radius = min(6 * scale, width)
-                context.addPath(CGPath(
-                    roundedRect: box,
-                    cornerWidth: radius,
-                    cornerHeight: radius,
-                    transform: nil
-                ))
+                let path = annotation.tool == .ellipse
+                    ? CGPath(ellipseIn: box, transform: nil)
+                    : CGPath(roundedRect: box, cornerWidth: radius, cornerHeight: radius, transform: nil)
+                let group = annotation.isFilled && annotation.effectiveAlpha < 1
+                if group {
+                    context.beginTransparencyLayer(in: box.insetBy(dx: -width, dy: -width), auxiliaryInfo: nil)
+                }
+                context.addPath(path)
+                context.setFillColor(color)
                 context.setStrokeColor(color)
                 context.setLineWidth(width)
-                context.strokePath()
-
-            case .ellipse:
-                let box = rect(from: points[0], to: points[points.count - 1])
-                context.setStrokeColor(color)
-                context.setLineWidth(width)
-                context.strokeEllipse(in: box)
+                context.drawPath(using: annotation.isFilled ? .fillStroke : .stroke)
+                if group { context.endTransparencyLayer() }
 
             case .pencil:
                 strokePolyline(points, color: color, width: width, in: context)
@@ -539,7 +557,7 @@ enum AnnotationRenderer {
         if let source,
            let pixelRect = source.pixelRect(annotation.boundingRectNormalized),
            let crop = source.image.cropping(to: pixelRect),
-           let pixelated = Pixelator.pixelate(crop, blockSize: source.blockSizePixels) {
+           let pixelated = Pixelator.pixelate(crop, blockSize: source.blockSizePixels(for: annotation.mosaicBlockSize)) {
             context.saveGState()
             context.interpolationQuality = .none
             context.clip(to: destination)
@@ -554,6 +572,10 @@ enum AnnotationRenderer {
 
         // A missing snapshot or a failed crop must still cover the selected pixels.
         context.saveGState()
+        let group = annotation.effectiveAlpha < 1
+        if group {
+            context.beginTransparencyLayer(in: destination.insetBy(dx: -scale, dy: -scale), auxiliaryInfo: nil)
+        }
         context.setFillColor(NSColor(white: 0.35, alpha: 1).cgColor)
         context.fill(destination)
         context.setStrokeColor(
@@ -563,6 +585,7 @@ enum AnnotationRenderer {
         context.setLineDash(phase: 0, lengths: [4 * scale, 3 * scale])
         context.stroke(destination.insetBy(dx: 0.5 * scale, dy: 0.5 * scale))
         context.setLineDash(phase: 0, lengths: [])
+        if group { context.endTransparencyLayer() }
         context.restoreGState()
     }
 
@@ -639,9 +662,10 @@ enum AnnotationRenderer {
     static func counterRect(
         anchor: CGPoint,
         renderSize: CGSize,
-        scale: CGFloat = 1
+        scale: CGFloat = 1,
+        fontSize: CGFloat = counterFontSize
     ) -> CGRect {
-        let diameter = counterDiameter * scale
+        let diameter = counterDiameter * (fontSize / counterFontSize) * scale
         let maxX = max(0, renderSize.width - diameter)
         let maxY = max(0, renderSize.height - diameter)
         return CGRect(
@@ -716,7 +740,7 @@ enum AnnotationRenderer {
               let text = annotation.text,
               let run = textRun(
                   text,
-                  fontSize: stickerFontSize * scale,
+                  fontSize: (annotation.fontSize ?? stickerFontSize) * scale,
                   weight: .regular,
                   color: nil
               ),
@@ -835,6 +859,10 @@ enum AnnotationRenderer {
         )
 
         if annotation.tool == .note {
+            let group = annotation.effectiveAlpha < 1
+            if group {
+                context.beginTransparencyLayer(in: placement.bubble.insetBy(dx: -1, dy: -1), auxiliaryInfo: nil)
+            }
             drawNoteBubble(placement.bubble, scale: scale, in: context)
             // A bubble narrowed by the selection edge clips its text instead of
             // leaking glyphs outside itself.
@@ -842,6 +870,7 @@ enum AnnotationRenderer {
             context.clip(to: placement.content)
             drawLine(run, baseline: baseline, in: context)
             context.restoreGState()
+            if group { context.endTransparencyLayer() }
         } else {
             drawLine(run, baseline: baseline, in: context)
         }
@@ -897,7 +926,13 @@ enum AnnotationRenderer {
         in context: CGContext
     ) {
         guard let text = annotation.text, !text.isEmpty else { return }
-        let badge = counterRect(anchor: anchor, renderSize: renderSize, scale: scale)
+        let pointSize = annotation.fontSize ?? counterFontSize
+        let badge = counterRect(anchor: anchor, renderSize: renderSize, scale: scale, fontSize: pointSize)
+        let group = annotation.effectiveAlpha < 1
+        if group {
+            context.beginTransparencyLayer(in: badge.insetBy(dx: -1, dy: -1), auxiliaryInfo: nil)
+        }
+        defer { if group { context.endTransparencyLayer() } }
 
         context.saveGState()
         context.setFillColor(
@@ -908,7 +943,7 @@ enum AnnotationRenderer {
 
         // Shrink the digits until they fit; 3+ digit sequences get smaller.
         let available = badge.width * 0.78
-        var fontSize = counterFontSize * scale
+        var fontSize = pointSize * scale
         var run = textRun(
             text,
             fontSize: fontSize,
@@ -949,7 +984,7 @@ enum AnnotationRenderer {
         guard let text = annotation.text,
               let run = textRun(
                   text,
-                  fontSize: stickerFontSize * scale,
+                  fontSize: (annotation.fontSize ?? stickerFontSize) * scale,
                   weight: .regular,
                   color: nil
               )
@@ -1016,16 +1051,10 @@ enum AnnotationRenderer {
         context.beginPath()
         context.move(to: start)
         context.addLine(to: end)
-        context.setStrokeColor(color)
-        context.setLineWidth(width)
-        context.setLineCap(.round)
-        context.strokePath()
-
         let angle = atan2(end.y - start.y, end.x - start.x)
         let headLength = max(10 * scale, width * 4)
         let spread = CGFloat.pi / 7
 
-        context.beginPath()
         context.move(to: end)
         context.addLine(to: CGPoint(
             x: end.x - headLength * cos(angle - spread),
@@ -1056,6 +1085,6 @@ extension CapturedScreenshot {
             annotations: annotations,
             referencePointSize: pointSize
         ) else { return nil }
-        return CapturedScreenshot(image: flattened, scale: scale)
+        return CapturedScreenshot(image: flattened, scale: scale, contour: contour)
     }
 }

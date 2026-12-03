@@ -34,6 +34,22 @@ enum ScreenshotDecorator {
     /// iShot: `[NSColor.shadowColor colorWithAlphaComponent:0.3]`. [0x10003f874]
     static let shadowOpacity: CGFloat = 0.30
 
+    static func exportStyle(_ settings: ScreenshotDecoration, for contour: CapturedScreenshot.Contour) -> ScreenshotDecoration {
+        var style = settings
+        switch contour {
+        case .region:
+            break
+        case .nativeWindow:
+            // The window server already supplied its clip, including the edge coverage.
+            style.cornerRadius = 0
+        case .windowFromDisplay:
+            // A display crop can include wallpaper within the window's frame.
+            // Keep the fallback geometric and use the same contour on every corner.
+            if style.cornerRadius > 0 { style.cornerRadius = max(style.cornerRadius, 28) }
+        }
+        return style
+    }
+
     /// Padding added on each side when a shadow is on. iShot's
     /// `+[NSImage addShadow:withSize:]` grows the canvas by `2 × size` and
     /// draws the image at `(size, size)`, so the shadow has room to fade.
@@ -70,7 +86,14 @@ enum ScreenshotDecorator {
         let pad = padding(for: decoration, scale: safeScale)
         let width = image.width + Int(pad * 2)
         let height = image.height + Int(pad * 2)
-        guard width > 0, height > 0, width <= 32_768, height <= 32_768 else { return image }
+        guard width > 0, height > 0, width <= 32_768 else { return image }
+        if height > 32_768 {
+            // A stitched document can reach 60,000 px before padding. Reuse its
+            // source budget and allow up to 25% extra bitmap space for the shadow.
+            let paddedPixelLimit = ScrollStitcher.maximumOutputPixels + ScrollStitcher.maximumOutputPixels / 4
+            guard image.height <= ScrollStitcher.heightLimit(forWidth: image.width),
+                  width <= paddedPixelLimit / height else { return image }
+        }
 
         guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
               let context = CGContext(
@@ -100,42 +123,33 @@ enum ScreenshotDecorator {
             width: CGFloat(image.width),
             height: CGFloat(image.height)
         )
-        // A radius larger than half the shorter side is not a radius any more.
-        let radius = max(
-            0,
-            min(decoration.cornerRadius * safeScale, min(imageRect.width, imageRect.height) / 2)
-        )
-        let clipPath = CGPath(
-            roundedRect: imageRect,
-            cornerWidth: radius,
-            cornerHeight: radius,
-            transform: nil
-        )
-
-        if decoration.shadowSize > 0 {
-            context.saveGState()
-            context.setShadow(
-                offset: .zero,
-                blur: decoration.shadowSize * safeScale * shadowBlurFactor,
-                color: CGColor(
-                    colorSpace: colorSpace,
-                    components: [0, 0, 0, shadowOpacity]
-                )
-            )
-            context.addPath(clipPath)
-            context.setFillColor(
-                CGColor(colorSpace: colorSpace, components: [0, 0, 0, 1]) ?? NSColor.black.cgColor
-            )
-            context.fillPath()
-            context.restoreGState()
-        }
-
-        context.saveGState()
-        context.addPath(clipPath)
-        context.clip()
-        context.draw(image, in: imageRect)
-        context.restoreGState()
-
+        draw(image, in: imageRect, context: context,
+             cornerRadius: decoration.cornerRadius * safeScale, shadowOffset: .zero,
+             shadowBlur: decoration.shadowSize * safeScale * shadowBlurFactor, shadowOpacity: shadowOpacity)
         return context.makeImage() ?? image
+    }
+
+    /// Draw once, using the clipped image's alpha as the shadow silhouette.
+    /// Opaque backing shapes would turn a window's transparent corners black.
+    static func draw(_ image: CGImage, in rect: CGRect, context: CGContext,
+                     cornerRadius: CGFloat, shadowOffset: CGSize, shadowBlur: CGFloat, shadowOpacity: CGFloat) {
+        let radius = min(max(0, cornerRadius), min(rect.width, rect.height) / 2)
+        let hasShadow = shadowBlur > 0 && shadowOpacity > 0
+        context.saveGState()
+        if hasShadow {
+            context.setShadow(offset: shadowOffset, blur: shadowBlur,
+                              color: CGColor(gray: 0, alpha: min(shadowOpacity, 1)))
+        }
+        // Clip inside a group so the fillet shapes the content while the
+        // resulting shadow can extend beyond it into the surrounding padding.
+        let group = hasShadow && radius > 0
+        if group { context.beginTransparencyLayer(in: rect, auxiliaryInfo: nil) }
+        if radius > 0 {
+            context.addPath(CGPath(roundedRect: rect, cornerWidth: radius, cornerHeight: radius, transform: nil))
+            context.clip()
+        }
+        context.draw(image, in: rect)
+        if group { context.endTransparencyLayer() }
+        context.restoreGState()
     }
 }

@@ -20,8 +20,12 @@ struct MosaicSource {
     static let blockPoints: CGFloat = 10
 
     let image: CGImage
-    let blockSizePixels: CGFloat
+    let pixelsPerPoint: CGFloat
     let pixelRect: (CGRect) -> CGRect?
+
+    func blockSizePixels(for points: CGFloat) -> CGFloat {
+        max(2, (points * pixelsPerPoint).rounded())
+    }
 
     /// Export mapping: normalised rectangle → image pixels, 1:1.
     static func flattening(image: CGImage, scale: CGFloat) -> MosaicSource {
@@ -30,7 +34,7 @@ struct MosaicSource {
         let bounds = CGRect(x: 0, y: 0, width: width, height: height)
         return MosaicSource(
             image: image,
-            blockSizePixels: max(2, (blockPoints * max(scale, 1)).rounded()),
+            pixelsPerPoint: max(scale, 1),
             pixelRect: { normalized in
                 let rect = CGRect(
                     x: normalized.minX * width,
@@ -55,7 +59,7 @@ struct MosaicSource {
         let bounds = CGRect(x: 0, y: 0, width: CGFloat(image.width), height: CGFloat(image.height))
         return MosaicSource(
             image: image,
-            blockSizePixels: max(2, (blockPoints * max(imageScale.width, 1)).rounded()),
+            pixelsPerPoint: max(imageScale.width, 1),
             pixelRect: { normalized in
                 guard !selection.isEmpty,
                       viewSize.width > 0, viewSize.height > 0 else { return nil }

@@ -166,6 +166,7 @@ final class StickerPickerController: NSObject, NSPopoverDelegate {
 
     override init() {
         super.init()
+        popover.appearance = AppearanceRuntime.appearance
         popover.behavior = .transient
         popover.animates = false
         popover.delegate = self

@@ -31,7 +31,7 @@ enum AnnotationDefaults {
         toolOrder: [String]
     ) {
         self.color = parseHex(colorHex)
-        self.lineWidth = lineWidth > 0 ? CGFloat(lineWidth) : nil
+        self.lineWidth = lineWidth.isFinite && lineWidth > 0 ? CGFloat(lineWidth) : nil
         self.fontSize = min(max(CGFloat(fontSize), AnnotationStyle.fontSizeRange.lowerBound),
                             AnnotationStyle.fontSizeRange.upperBound)
 
@@ -115,12 +115,15 @@ struct AnnotationStyle: Equatable {
     var color: NSColor
     var lineWidth: CGFloat
     var fontSize: CGFloat
-    /// Highlighter alpha; ignored by other tools.
     var opacity: CGFloat
+    var isFilled = false
 
+    static let strokePercentRange: ClosedRange<CGFloat> = 1...100
+    private static let defaultStrokePercent: CGFloat = 50
+    /// Mosaic block size is still adjusted in points.
     static let lineWidthRange: ClosedRange<CGFloat> = 1...24
     static let fontSizeRange: ClosedRange<CGFloat> = 10...72
-    static let opacityRange: ClosedRange<CGFloat> = 0.15...1
+    static let opacityRange: ClosedRange<CGFloat> = 0...1
 
     static func defaultStyle(for tool: AnnotationTool) -> AnnotationStyle {
         var color = tool.defaultColor
@@ -128,34 +131,53 @@ struct AnnotationStyle: Equatable {
            AnnotationDefaults.colorOverrideTools.contains(tool) {
             color = override
         }
-        let lineWidth: CGFloat
-        if let override = AnnotationDefaults.lineWidth,
-           AnnotationDefaults.lineWidthOverrideTools.contains(tool) {
-            lineWidth = max(1, override)
-        } else {
-            lineWidth = max(1, tool.defaultLineWidth)
+        let fontSize: CGFloat = switch tool {
+        case .counter: AnnotationRenderer.counterFontSize
+        case .sticker: AnnotationRenderer.stickerFontSize
+        default: AnnotationDefaults.fontSize
         }
         return AnnotationStyle(
             color: color,
-            lineWidth: lineWidth,
-            fontSize: AnnotationDefaults.fontSize,
-            opacity: tool == .highlighter ? 0.35 : 1
+            lineWidth: defaultLineWidth(for: tool),
+            fontSize: fontSize,
+            opacity: 1
         )
     }
 
-    /// Tool-appropriate clamping, so a slider can never store a 0-width stroke
-    /// or an invisible highlighter.
+    private static func defaultLineWidth(for tool: AnnotationTool) -> CGFloat {
+        if tool == .mosaic { return MosaicSource.blockPoints }
+        if AnnotationDefaults.lineWidthOverrideTools.contains(tool), let width = AnnotationDefaults.lineWidth {
+            return max(1, width)
+        }
+        return max(1, tool.defaultLineWidth)
+    }
+
+    /// Annotations store points so existing strokes keep their size if the default changes.
+    func strokePercent(for tool: AnnotationTool) -> CGFloat {
+        let percent = lineWidth / Self.defaultLineWidth(for: tool) * Self.defaultStrokePercent
+        return min(max(percent, Self.strokePercentRange.lowerBound), Self.strokePercentRange.upperBound)
+    }
+
+    mutating func setStrokePercent(_ percent: CGFloat, for tool: AnnotationTool) {
+        let bounded = min(max(percent, Self.strokePercentRange.lowerBound), Self.strokePercentRange.upperBound)
+        lineWidth = Self.defaultLineWidth(for: tool) * (bounded / Self.defaultStrokePercent)
+    }
+
+    /// Keep stored values within the ranges presented by the style controls.
     func clamped(for tool: AnnotationTool) -> AnnotationStyle {
         var copy = self
-        copy.lineWidth = min(max(copy.lineWidth, Self.lineWidthRange.lowerBound),
-                             Self.lineWidthRange.upperBound)
+        if AnnotationDefaults.lineWidthOverrideTools.contains(tool) {
+            let unit = Self.defaultLineWidth(for: tool) / Self.defaultStrokePercent
+            copy.lineWidth = min(max(lineWidth, unit * Self.strokePercentRange.lowerBound),
+                                 unit * Self.strokePercentRange.upperBound)
+        } else if tool == .mosaic {
+            copy.lineWidth = min(max(lineWidth, Self.lineWidthRange.lowerBound), Self.lineWidthRange.upperBound)
+        }
         copy.fontSize = min(max(copy.fontSize, Self.fontSizeRange.lowerBound),
                             Self.fontSizeRange.upperBound)
         copy.opacity = min(max(copy.opacity, Self.opacityRange.lowerBound),
                            Self.opacityRange.upperBound)
-        if !tool.isDrawingTool, tool != .counter {
-            copy.lineWidth = max(1, tool.defaultLineWidth)
-        }
+        copy.isFilled = tool.supportsFill && copy.isFilled
         return copy
     }
 
@@ -167,6 +189,7 @@ struct AnnotationStyle: Equatable {
         lhs.lineWidth == rhs.lineWidth
             && lhs.fontSize == rhs.fontSize
             && lhs.opacity == rhs.opacity
+            && lhs.isFilled == rhs.isFilled
             && lhs.nsColor.isEqual(rhs.nsColor)
     }
 }
@@ -174,17 +197,21 @@ struct AnnotationStyle: Equatable {
 /// The style-aware bits of `AnnotationTool` used by the panel. Kept here so the
 /// model does not need a direct dependency on the overlay view.
 extension AnnotationTool {
-    var supportsStyle: Bool { self != .move && self != .sticker && self != .mosaic }
+    var supportsStyle: Bool { self != .move }
+
+    var supportsColor: Bool { supportsStyle && self != .mosaic && self != .sticker }
+
+    var supportsFill: Bool { self == .rectangle || self == .ellipse }
 
     var supportsLineWidth: Bool {
-        AnnotationDefaults.lineWidthOverrideTools.contains(self)
+        self == .mosaic || AnnotationDefaults.lineWidthOverrideTools.contains(self)
     }
 
     var supportsFontSize: Bool {
-        self == .text || self == .note
+        isTextTool || self == .sticker || self == .counter
     }
 
     var supportsOpacity: Bool {
-        self == .highlighter
+        supportsStyle
     }
 }

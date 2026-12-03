@@ -21,12 +21,6 @@ struct ClipPreviewView: View {
     static let quickLookUsesGlassChrome = true
 
     @State private var image: NSImage?
-    /// The appearance the picture's drop shadow is tuned for (深色 needs more
-    /// of it before the plate reads as dark; 浅色 only a whisper). Read from the
-    /// environment so switching 外观 repaints the preview without rebuilding
-    /// the item.
-    @Environment(\.colorScheme) private var colorScheme
-
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             header
@@ -39,7 +33,7 @@ struct ClipPreviewView: View {
             }
         }
         .background {
-            if drawsGlassChrome, colorScheme == .dark {
+            if drawsGlassChrome {
                 floatingGlassCard
             }
         }
@@ -124,13 +118,7 @@ struct ClipPreviewView: View {
                 Image(nsImage: image)
                     .resizable()
                     .aspectRatio(contentMode: .fit)
-                    // The picture used to sit on a deliberately dark plate so
-                    // its own edges were the brightest thing in the pane. Now
-                    // that the plate *is* the app background (see
-                    // `previewPlate()`), a light screenshot on the light pane
-                    // would dissolve into it: the picture carries its own
-                    // hairline and a very soft shadow instead, so the edge is
-                    // still readable without a dark stage behind it.
+                    // Define the image edge against the preview material.
                     .clipShape(Self.imageShape)
                     .overlay(
                         Self.imageShape.strokeBorder(
@@ -142,7 +130,7 @@ struct ClipPreviewView: View {
                     // is cast by the unclipped bitmap.
                     .compositingGroup()
                     .shadow(
-                        color: .black.opacity(colorScheme == .dark ? 0.45 : 0.16),
+                        color: .black.opacity(0.45),
                         radius: 5,
                         x: 0,
                         y: 1
@@ -325,29 +313,8 @@ extension View {
             .padding(12)
     }
 
-    /// The one background every preview area uses — image, text and file list.
-    ///
-    /// It is the **app's own surface**, not a second material, which is the
-    /// whole point: the preview used to be a dark stage (`Color(white: 0.10)`
-    /// 深色 / `0.22` 浅色) that read as a black hole cut into a translucent
-    /// window. The recipe per 外观 → 背景:
-    ///
-    /// * 纯色 — `windowBackgroundColor`, i.e. literally the window's own
-    ///   colour, so the pane *is* the app background.
-    /// * 液态玻璃 / 半透明 — `GlassWash.inset`, the exact wash the left
-    ///   column's list already paints over its card (`GlassWash.inset` is
-    ///   documented as "a content area inside a card — history list, preview
-    ///   pane"). No new material, no extra glass layer: the card's own
-    ///   glass/blur still shows through, so the preview transmits the desktop
-    ///   exactly like its neighbours.
-    ///
-    /// Both appearances follow the appearance automatically (the wash is
-    /// `windowBackgroundColor` under the hood).
-    ///
-    /// The hairline is what keeps "harmonious" from becoming "no boundary":
-    /// measured against the card ring directly above it the plate differs by
-    /// 0.9 RGB 浅色 / 0.2 RGB 深色 — invisible on its own, so the 0.07 border is
-    /// the edge.
+    /// Image, text and file previews share the window tint for solid backgrounds
+    /// and the list inset wash for translucent materials.
     func previewPlate(cornerRadius: CGFloat = 11) -> some View {
         self
             .background { PreviewPlate() }

@@ -151,7 +151,7 @@ struct ScrollFrameBudget {
 @MainActor
 final class ScrollCaptureController {
     nonisolated static let maximumFrames = 400
-    nonisolated static let defaultInterval: TimeInterval = 0.1
+    nonisolated static let defaultInterval: TimeInterval = 0.35
     nonisolated static let autoStillnessLimit: TimeInterval = 0.9
     /// Consecutive **unchanged** frames required on top of the time window. The
     /// clock can run while nothing is being sampled; three samples of a

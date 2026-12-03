@@ -7,54 +7,50 @@ struct HotKeyConfiguration: Hashable, Sendable {
     var keyCode: UInt32
     var modifiers: UInt32
 
-    /// Matching actions follow the configured iShot profile. Unseen-only shortcuts
-    /// keep their own combinations when those keys are available.
+    /// Factory shortcuts for capture, tools, and the clipboard panel.
     static let `default` = HotKeyConfiguration(keyCode: UInt32(kVK_ANSI_P), modifiers: UInt32(cmdKey))
     static let pinLastImage = HotKeyConfiguration(keyCode: UInt32(kVK_ANSI_P), modifiers: UInt32(cmdKey | shiftKey))
     static let screenshot = option(kVK_ANSI_A)
-    static let instantWindow = option(kVK_ANSI_S)
+    static let windowCapture = option(kVK_ANSI_S)
     static let capturePreset = option(kVK_ANSI_D)
-    static let delayCapture = option(kVK_ANSI_F)
+    static let fullScreenCapture = option(kVK_ANSI_F)
+    static let scroll = option(kVK_ANSI_Z)
+    static let instantWindow = option(kVK_ANSI_X)
+    static let instantFullScreen = option(kVK_ANSI_C)
+    static let beautify = option(kVK_ANSI_V)
     static let record = option(kVK_ANSI_Q)
-    static let ocr = option(kVK_ANSI_O)
-    static let pinClipboard = option(kVK_ANSI_Z)
-    static let togglePins = option(kVK_ANSI_C)
-    static let openPins = option(kVK_ANSI_X)
+    static let ocr = option(kVK_ANSI_W)
+    static let colorPicker = option(kVK_ANSI_E)
+    static let keyDisplay = option(kVK_ANSI_R)
 
-    static let scroll = HotKeyConfiguration.unbound
-    static let windowCapture = HotKeyConfiguration.unbound
-    static let fullScreenCapture = option(kVK_ANSI_W)
-    static let instantFullScreen = HotKeyConfiguration.unbound
-    static let colorPicker = HotKeyConfiguration.unbound
-    static let beautify = HotKeyConfiguration.unbound
+    static let delayCapture = HotKeyConfiguration.unbound
+    static let multiWindowCapture = HotKeyConfiguration.unbound
+    static let pinClipboard = HotKeyConfiguration.unbound
+    static let togglePins = HotKeyConfiguration.unbound
+    static let openPins = HotKeyConfiguration.unbound
     static let cameraOverlay = HotKeyConfiguration.unbound
     static let openSettings = HotKeyConfiguration.unbound
-    static let multiWindowCapture = HotKeyConfiguration(
-        keyCode: UInt32(kVK_ANSI_M), modifiers: UInt32(controlKey | optionKey | cmdKey)
-    )
 
     private static func option(_ code: Int) -> Self {
         Self(keyCode: UInt32(code), modifiers: UInt32(optionKey))
     }
 
     static func annotationTool(_ tool: AnnotationTool) -> Self {
-        func key(_ code: Int, _ modifiers: Int = 0) -> Self {
-            Self(keyCode: UInt32(code), modifiers: UInt32(modifiers))
+        let code = switch tool {
+        case .move: kVK_ANSI_1
+        case .arrow: kVK_ANSI_2
+        case .rectangle: kVK_ANSI_3
+        case .ellipse: kVK_ANSI_4
+        case .line: kVK_ANSI_5
+        case .pencil: kVK_ANSI_6
+        case .highlighter: kVK_ANSI_7
+        case .mosaic: kVK_ANSI_8
+        case .text: kVK_ANSI_9
+        case .note: kVK_ANSI_0
+        case .counter: kVK_ANSI_Minus
+        case .sticker: kVK_ANSI_Equal
         }
-        return switch tool {
-        case .rectangle: key(kVK_ANSI_1)
-        case .ellipse: key(kVK_ANSI_2)
-        case .line: key(kVK_ANSI_3)
-        case .arrow: key(kVK_ANSI_4)
-        case .pencil: key(kVK_ANSI_5)
-        case .mosaic: key(kVK_ANSI_6)
-        case .text: key(kVK_ANSI_7)
-        case .note: key(kVK_ANSI_8)
-        case .highlighter: key(kVK_ANSI_9)
-        case .move: key(kVK_ANSI_1, cmdKey)
-        case .counter: key(kVK_ANSI_Minus, cmdKey)
-        case .sticker: key(kVK_ANSI_Equal, cmdKey)
-        }
+        return Self(keyCode: UInt32(code), modifiers: UInt32(cmdKey))
     }
 
     /// Bare number keys are valid only in the annotation editor.
@@ -144,16 +140,16 @@ enum HotKeyBindingID: String, CaseIterable, Identifiable, Sendable {
     case window
     case capturePreset
     case fullScreen
+    case scroll
     case instantWindow
     case instantFullScreen
-    case scroll
     case beautify
 
     // 工具
+    case record
     case ocr
     case colorPicker
     case keyDisplay
-    case record
 
     // 应用
     case openPanel
@@ -346,9 +342,9 @@ enum HotKeyGroup: String, CaseIterable, Identifiable, Sendable {
         case .capture:
             [
                 .region, .window, .capturePreset, .fullScreen,
-                .instantWindow, .instantFullScreen, .scroll, .beautify
+                .scroll, .instantWindow, .instantFullScreen, .beautify
             ]
-        case .tools: [.ocr, .colorPicker, .keyDisplay, .record]
+        case .tools: [.record, .ocr, .colorPicker, .keyDisplay]
         case .application:
             [.openPanel, .pin, .pinClipboard, .togglePins, .openPins, .delayCapture, .multiWindow, .camera, .openSettings]
         }

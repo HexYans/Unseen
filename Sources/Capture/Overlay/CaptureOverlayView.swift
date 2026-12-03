@@ -118,7 +118,9 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     private let showLoupe: Bool
     /// Last pointer position in view coordinates. The loupe follows it, and
     /// the freeze/unfreeze paths reuse it so the loupe cannot be left behind.
-    private var lastPointerPoint: CGPoint?
+    private var lastPointerPoint: CGPoint? {
+        didSet { updatePointerPresentation() }
+    }
     /// Keep the selected region and compact toolbar available throughout capture.
     private var scrollMode: Bool
     /// 设置 → 滚图 → 显示长图预览.
@@ -222,6 +224,10 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     // MARK: - Window hit testing
 
     private var candidateWindows: [WindowCandidate] = []
+    private var hoverPicker = WindowHoverPicker()
+    private var usesInjectedHoverPicker = false
+    private var hoverTask: Task<Void, Never>?
+    private var pendingHoverPoint: CGPoint?
     private var hoveredWindowID: CGWindowID?
     /// Window-pick candidates in this view's coordinates, front-most first.
     private var windowPickCandidates: [WindowCandidate] = []
@@ -236,6 +242,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     /// click on the *same* window captures it; a click anywhere else (or a
     /// drag, or Esc) drops back to normal region drawing.
     private var armedWindowPick: WindowPick?
+    private var selectedWindowCrop: (rect: CGRect, windowID: CGWindowID)?
     /// The armed pick that was on screen when the mouse went down. Mouse-up
     /// needs it to tell "second click on the same window" from "clicked
     /// somewhere else", because mouse-down already clears the visual state.
@@ -252,9 +259,19 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     /// iShot's "tap Control to hide the toolbar" state.
     private var toolbarSuppressed = false
     private var controlWasDown = false
-    /// Whether the cursor rects currently describe the armed (arrow) state.
-    /// Only the transition invalidates them; moving the pointer does not.
-    private var cursorShowsArrow = false
+    private var pendingToolbarControlTap = false
+    enum PointerCursorMode {
+        case overlay, crosshair, arrow, iBeam
+    }
+
+    private var pointerCursorMode: PointerCursorMode = .crosshair
+
+    // A cursor rect belongs to this overlay window. AppKit restores the
+    // receiving window's cursor when the pointer leaves or the overlay closes.
+    private static let transparentCursor = NSCursor(
+        image: NSImage(size: NSSize(width: 16, height: 16), flipped: false) { _ in true },
+        hotSpot: NSPoint(x: 8, y: 8)
+    )
     /// How far outside a committed window the pointer may roam before the arm
     /// is dropped. It has to clear the 12 pt gap to the toolbar, otherwise the
     /// toolbar could never be reached without cancelling the selection.
@@ -275,7 +292,6 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     /// Per-tool style overrides from the annotation style panel. Missing tools
     /// fall back to `AnnotationStyle.defaultStyle(for:)`.
     private var toolStyles: [AnnotationTool: AnnotationStyle] = [:]
-    private var stylePopover: NSPopover?
     /// A Shift-click on a window consumed the mouse cycle (multi-select).
     private var suppressMouseUp = false
     /// Mouse-down origin for the click-vs-drag decision.
@@ -291,6 +307,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     var windowSelection = MultiWindowSelection()
     private var lastWindowRefresh: TimeInterval = 0
     private var trackingArea: NSTrackingArea?
+    private var cursorTrackingArea: NSTrackingArea?
 
     // MARK: - Inline text input
 
@@ -429,9 +446,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         loupe.isHidden = true
         loupe.magnifiedImage = baseImage
         loupe.imageScale = baseImageScale
-        // Above the crosshair: the magnified pixels are the point of the card,
-        // and the tracking cross has a 5 pt gap plus an 18 pt offset, so it
-        // never reaches under it in practice.
+        // The magnified pixels stay readable where the guides cross the card.
         addSubview(loupe)
 
         toolbar.isHidden = true
@@ -460,8 +475,10 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         toolbar.onRedo = { [weak self] in
             self?.redoAnnotation()
         }
-        toolbar.onStyle = { [weak self] in
-            self?.presentStylePanel()
+        toolbar.onStyle = { [weak toolbar] in toolbar?.styleBar?.focusFirstControl() }
+        toolbar.onStyleChange = { [weak self] style in
+            guard let self else { return }
+            self.setStyle(style, for: self.currentTool)
         }
         // Left auxiliary group: the chip is the same `SizeIndicatorView` the
         // overlay has always owned, placed in the plate's reserved slot. The
@@ -483,6 +500,11 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         toolbar.onUserMoved = { [weak self] in
             self?.layoutSelection()
         }
+        toolbar.onControlClick = { [weak self] in
+            self?.pendingToolbarControlTap = false
+            // AppKit can consume the key-up while a context menu is tracking.
+            self?.controlWasDown = false
+        }
         let radius: CGFloat = settings?.captureCornerRadiusEnabled == true ? (settings?.exportCornerRadius ?? 0) : 0
         indicator.cornerRadiusValue = radius
         selectionBorder.cornerRadius = radius
@@ -496,6 +518,13 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         }
         toolbar.setCrosshairOn(showCrosshair)
         toolbar.setShadowLevel(Self.shadowLevel(for: settings))
+        if !rendersOffscreen {
+            let center = NotificationCenter.default
+            center.addObserver(self, selector: #selector(applicationActivityChanged(_:)),
+                               name: NSApplication.didBecomeActiveNotification, object: NSApp)
+            center.addObserver(self, selector: #selector(applicationActivityChanged(_:)),
+                               name: NSApplication.didResignActiveNotification, object: NSApp)
+        }
 
         annotationStore.onChange = { [weak self] in
             self?.annotationsChanged()
@@ -564,8 +593,15 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     /// every drag tick so the toolbar visibly follows the selection; nothing
     /// is frozen at mouse-up.
     private func layoutSelection() {
-        if annotationCanvas.recoveredRegion != nil { needsDisplay = true }
+        defer { updatePointerPresentation() }
+        if selectionBorder.hasSelection || armedWindowPick != nil || !windowSelection.windows.isEmpty { cancelRegionHover() }
         let rect = selectionBorder.selectionRect
+        if selectedWindowCrop?.rect != rect { selectedWindowCrop = nil }
+        if annotationCanvas.selectionRect != rect,
+           annotationCanvas.recoveredRegion != nil || (isScrollActive && annotationCanvas.selectionImage != nil) {
+            setNeedsDisplay(annotationCanvas.selectionRect)
+            setNeedsDisplay(rect)
+        }
         // No box, no freeze — unless a window is armed: an armed window *is* a
         // settled selection, it just lives in `armedWindowPick` instead of the
         // border. Unfreezing there was what put the cross back under the pointer
@@ -590,7 +626,6 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         if selectionBorder.hasSelection, armedWindowPick != nil {
             armedWindowPick = nil
         }
-        updateCursorForArmedState()
 
         if !isScrollActive {
             scrollPod.isHidden = true
@@ -739,6 +774,8 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
             self.toolbarIsRevealed = true
             self.toolbar.alphaValue = 0
             self.toolbar.isHidden = false
+            self.refreshCrosshairExclusions()
+            self.updatePointerPresentation()
             NSAnimationContext.beginGrouping()
             NSAnimationContext.current.duration = 0.12
             self.toolbar.animator().alphaValue = 1
@@ -787,6 +824,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         }
 
         toolbar.isScrollingCapture = isScrollActive
+        updateAnnotationStyleBar()
         toolbar.frame = toolbar.placement(for: rect, screenBounds: bounds)
         toolbar.layoutSubtreeIfNeeded()
 
@@ -818,6 +856,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     /// chosen.
     func beginRecordingUI() {
         guard recordingMode, !isRecordingLive else { return }
+        cancelRegionHover()
         isRecordingLive = true
 
         commitTextInput()
@@ -945,6 +984,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
 
     func beginScrollSession() {
         guard scrollMode, committedRect != nil else { return }
+        cancelRegionHover()
         // The cross only helps while framing. Once the box is settled it is in
         // the way of the thing the user is actually looking at — the page they
         // are about to scroll — so it goes away and stays away.
@@ -1021,7 +1061,8 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         autoScrolling: Bool
     ) {
         guard isScrollActive else { return }
-        if scrollPhase == .finished, phase != .finished {
+        let wasFinished = scrollPhase == .finished
+        if wasFinished, phase != .finished {
             reviewImage = nil
             annotationCanvas.scrollDocument = nil
             reviewTopRow = 0
@@ -1033,6 +1074,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
             needsDisplay = true
         }
         scrollPhase = phase
+        if wasFinished != (phase == .finished) { layoutSelection() }
         if scrollWheelButton.isDriving != autoScrolling { scrollWheelButton.isDriving = autoScrolling }
         if scrollPreviewEnabled {
             scrollPod.update(preview: preview, phase: phase, autoScrolling: autoScrolling)
@@ -1063,6 +1105,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     func presentScrollResult(_ image: CGImage?, resumable: Bool = false) {
         guard isScrollActive else { return }
         scrollPhase = .finished
+        layoutSelection()
         selectionBorder.style = .locked
         toolbar.setSizeControlsEnabled(false)
         scrollPod.isResumable = resumable
@@ -1207,15 +1250,59 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         }
     }
 
-    /// The armed window is a committed selection, so the crosshair gives way to
-    /// the ordinary arrow and no crossline is drawn. iShot draws its crosshair
-    /// as a software cursor image and swaps it for the arrow over its own
-    /// chrome (§15); a committed selection has no crosshair to show either.
-    private func updateCursorForArmedState() {
-        let armed = armedWindowPick != nil && !selectionBorder.hasSelection
-        guard armed != cursorShowsArrow else { return }
-        cursorShowsArrow = armed
-        window?.invalidateCursorRects(for: self)
+    private func isPointOnToolbar(_ point: CGPoint, padding: CGFloat = 0) -> Bool {
+        !toolbar.isHidden && toolbar.containsControl(at: toolbar.convert(point, from: self), padding: padding)
+    }
+
+    private func pointerMode(at point: CGPoint?) -> PointerCursorMode {
+        if isRecordingLive || mode == .multiWindow { return .arrow }
+        if !rendersOffscreen, window != nil, !NSApp.isActive { return .arrow }
+        if let point {
+            if let field = textInputField, field.frame.contains(point) { return .iBeam }
+            if !indicator.isHidden, indicator.frame.contains(point) { return sizeEditActive ? .iBeam : .arrow }
+            if isPointOnToolbar(point)
+                || !scrollPod.isHidden && scrollPod.frame.contains(point)
+                || !scrollWheelButton.isHidden && scrollWheelButton.frame.contains(point) { return .arrow }
+        }
+        if isScrollActive || armedWindowPick != nil || !windowSelection.windows.isEmpty { return .arrow }
+        if !crosshair.isHidden, !crosshair.isFrozen, crosshair.hasTrackingCursorImage,
+           let point, bounds.contains(point) { return .overlay }
+        if currentTool.isTextTool { return .iBeam }
+        if currentTool == .move && selectionBorder.hasSelection { return .arrow }
+        return .crosshair
+    }
+
+    private func updatePointerPresentation() {
+        let mode = pointerMode(at: lastPointerPoint)
+        let axes: CrosshairView.Axes = switch selectionBorder.activeHandle {
+        case .left, .right: .vertical
+        case .top, .bottom: .horizontal
+        default: .both
+        }
+        crosshair.trackingAxes = axes
+        crosshair.showsTrackingCursor = mode == .overlay
+        if !crosshair.isFrozen { crosshair.point = mode == .overlay ? lastPointerPoint : nil }
+        if pointerCursorMode != mode {
+            pointerCursorMode = mode
+            window?.invalidateCursorRects(for: self)
+            // AppKit defers cursor-rect invalidation on a non-key panel.
+            if let window, !window.isKeyWindow, lastPointerPoint != nil, ownsLivePointer(in: window) {
+                canvasCursor.set()
+            }
+        }
+    }
+
+    private func ownsLivePointer(in window: NSWindow) -> Bool {
+        guard !rendersOffscreen, window.isVisible, NSApp.isActive, !window.ignoresMouseEvents else { return false }
+        let point = NSEvent.mouseLocation
+        return window.frame.contains(point)
+            && NSWindow.windowNumber(at: point, belowWindowWithWindowNumber: 0) == window.windowNumber
+    }
+
+    func relinquishTrackingCursor() {
+        guard let window, !rendersOffscreen, NSCursor.current === Self.transparentCursor,
+              ownsLivePointer(in: window) else { return }
+        NSCursor.arrow.set()
     }
 
     /// Keep the arm while the pointer is on the window or on the chrome that
@@ -1225,7 +1312,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
             .contains(point) {
             return true
         }
-        if !toolbar.isHidden, toolbar.frame.insetBy(dx: -8, dy: -8).contains(point) {
+        if isPointOnToolbar(point, padding: 8) {
             return true
         }
         if !indicator.isHidden, indicator.frame.insetBy(dx: -8, dy: -8).contains(point) {
@@ -1306,7 +1393,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
               let point,
               bounds.contains(point),
               loupe.magnifiedImage != nil,
-              toolbar.isHidden || !toolbar.frame.insetBy(dx: -6, dy: -6).contains(point),
+              !isPointOnToolbar(point, padding: 6),
               indicator.isHidden || !indicator.frame.insetBy(dx: -6, dy: -6).contains(point),
               scrollPod.isHidden || !scrollPod.frame.insetBy(dx: -6, dy: -6).contains(point)
         else {
@@ -1329,7 +1416,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     private func refreshCrosshairExclusions() {
         var rects: [CGRect] = []
         if !toolbar.isHidden, toolbar.frame.width > 0 {
-            rects.append(toolbar.frame)
+            rects += toolbar.chromeFrames.map { toolbar.convert($0, to: self) }
         }
         if !indicator.isHidden, indicator.frame.width > 0 {
             rects.append(indicator.frame)
@@ -1361,6 +1448,8 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     }
 
     override func mouseDown(with event: NSEvent) {
+        pendingToolbarControlTap = false
+        cancelRegionHover()
         // The panels are click-through for a live recording; if an event does
         // arrive (test seam, a synthetic click), the rectangle is frozen.
         guard !isRecordingLive else { return }
@@ -1393,7 +1482,6 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         // next gesture's mouse-up forever.
         sizeEditConsumedClick = false
         pressStartedAt = Self.clickTimingEnabled ? CFAbsoluteTimeGetCurrent() : nil
-        let hoveredAtPress = hoveredPick
 
         // The pre-click window preview stays on screen through the press.
         //
@@ -1403,7 +1491,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         // press read as a black flash followed by the selection appearing.
         // Nothing is lost by keeping it: `mouseDragged` drops the preview the
         // moment the gesture becomes a rectangle, and mouse-up still decides
-        // click-versus-drag from `armedPickAtPress` / `hoveredAtPress` copies.
+        // click-versus-drag from the press origin and `armedPickAtPress`.
         armedPickAtPress = armedWindowPick
 
         if windowConfirmationOnly {
@@ -1411,7 +1499,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
             // The pointer is already on a window when the overlay opens; if
             // not, resolve now so the first click has a target.
             if !usesInjectedWindowCandidates { refreshCandidateWindows() }
-            hoveredPick = hoveredAtPress ?? pickWindowUnderPoint(point).pick
+            hoveredPick = pickWindowUnderPoint(point).pick
             hoverPoint = point
             layoutSelection()
             return
@@ -1474,15 +1562,6 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
             }
         }
 
-        // Only a tracking cross may follow the press. A frozen cross is pinned
-        // to the selection's corner, and this line used to move it to every
-        // mouse-down on the canvas — so starting a paint stroke inside a
-        // committed box dragged the "coordinate readout" to the pointer and
-        // left it there for the rest of the stroke.
-        if !crosshair.isFrozen {
-            crosshair.point = point
-        }
-
         // Text and note wait for a click inside the selection and open an
         // inline field instead of starting a stroke.
         if currentTool.isTextTool, canBeginText(at: point) {
@@ -1530,7 +1609,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         if sizeEditActive || sizeEditConsumedClick { return }
         // Window confirmation has no rectangle gesture.
         if windowConfirmationOnly { return }
-        var point = localPoint(for: event)
+        let point = localPoint(for: event)
         lastPointerPoint = point
 
         // A paint stroke must not disturb the box that defines it. In the
@@ -1540,7 +1619,6 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         // `continueStroke`, and the whole stroke was discarded on mouse-up.
         // Painting therefore wins over the drop.
         if isPainting {
-            if !crosshair.isFrozen { crosshair.point = point }
             updateLoupe(at: point)
             continueStroke(to: point)
             return
@@ -1556,19 +1634,17 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
             armedWindowPick = nil
         }
 
+        var selectionPoint = point
         if selectionBorder.isCreatingSelection, let origin = pressOrigin {
             if max(abs(point.x - origin.x), abs(point.y - origin.y)) >= selectionBorder.pixelSide {
                 draggedSelection = true
             }
             if !draggedSelection { return }
-            point = creationEndpoint(from: origin, to: point)
-        }
-        if !crosshair.isFrozen {
-            crosshair.point = point
+            selectionPoint = creationEndpoint(from: origin, to: point)
         }
         updateLoupe(at: point)
 
-        selectionBorder.continueInteraction(to: point)
+        selectionBorder.continueInteraction(to: selectionPoint)
         layoutSelection()
     }
 
@@ -1602,9 +1678,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
             return
         }
         let point = localPoint(for: event)
-        if !crosshair.isFrozen {
-            crosshair.point = point
-        }
+        lastPointerPoint = point
 
         if windowConfirmationOnly {
             guard let origin = pressOrigin else { return }
@@ -1710,16 +1784,10 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     private func beginStroke(at point: CGPoint) {
         guard let rect = committedRect else { return }
         let normalized = AnnotationCanvasView.normalized(point, in: rect)
-        let style = style(for: currentTool)
-        var color = style.color
-        if currentTool == .highlighter {
-            color = color.withAlphaComponent(style.opacity)
-        }
         var annotation = Annotation(
             tool: currentTool,
             points: [normalized, normalized],
-            color: color,
-            lineWidth: style.lineWidth
+            style: style(for: currentTool)
         )
         if currentTool.isFreehand {
             annotation.points = [normalized]
@@ -1795,7 +1863,8 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         // Top-left of the field (AppKit y-up) sits exactly on the click; the
         // field is normally 28 pt tall, and `layoutTextInputField` may push it
         // back inside the screen, which the commit then follows.
-        let fontSize = style(for: currentTool).fontSize
+        let style = style(for: currentTool)
+        let fontSize = style.fontSize
         let fieldHeight = max(28, ceil(fontSize * 1.45))
         let field = NSTextField(frame: CGRect(
             x: point.x,
@@ -1803,7 +1872,6 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
             width: 180,
             height: fieldHeight
         ))
-        field.font = NSFont.systemFont(ofSize: fontSize, weight: .semibold)
         field.focusRingType = .none
         field.isBordered = false
         field.bezelStyle = .squareBezel
@@ -1812,7 +1880,6 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         field.cell?.sendsActionOnEndEditing = false
 
         if currentTool == .note {
-            field.textColor = AnnotationTool.note.defaultColor
             field.drawsBackground = true
             field.backgroundColor = NSColor(
                 srgbRed: 1.00,
@@ -1831,7 +1898,6 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
             ).cgColor
             field.placeholderString = "输入备注，回车确认"
         } else {
-            field.textColor = AnnotationTool.text.defaultColor
             field.drawsBackground = false
             field.placeholderString = "输入文字，回车确认"
         }
@@ -1842,11 +1908,25 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         addSubview(field)
         textInputField = field
         textInputAnchor = point
-        layoutTextInputField()
+        updateTextInputStyle(style)
         installTextKeyMonitor()
 
         window?.makeFirstResponder(field)
         field.selectText(nil)
+    }
+
+    private func updateTextInputStyle(_ style: AnnotationStyle) {
+        guard let field = textInputField else { return }
+        let font = NSFont.systemFont(ofSize: style.fontSize, weight: .semibold)
+        field.font = font
+        field.textColor = style.color.withAlphaComponent(1)
+        field.alphaValue = style.opacity
+        var frame = field.frame
+        let top = frame.maxY
+        frame.size.height = max(28, ceil(style.fontSize * 1.45))
+        frame.origin.y = top - frame.height
+        field.frame = frame
+        layoutTextInputField()
     }
 
     /// Size the field to its content without letting it run off the screen.
@@ -1897,13 +1977,10 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         }
         let normalized = AnnotationCanvasView.normalized(boxOrigin, in: rect)
         let tool = currentTool
-        let style = style(for: tool)
         let annotation = Annotation(
             tool: tool,
             points: [normalized, normalized],
-            color: style.color,
-            lineWidth: 1,
-            fontSize: tool.isTextTool ? style.fontSize : nil,
+            style: style(for: tool),
             text: trimmed
         )
         annotationStore.add(annotation.mappingY(offset: reviewPageOffset))
@@ -2060,6 +2137,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     private func applyCrosshairVisibility(_ on: Bool) {
         showCrosshair = on
         crosshair.isHidden = !crosshairWanted
+        updatePointerPresentation()
         settings?.showCrosshair = on
         toolbar.setCrosshairOn(on)
         DebugLog.log("toolbar crosshair: \(on)")
@@ -2180,12 +2258,10 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         guard let rect = committedRect, !rect.isEmpty else { return }
         let normalized = AnnotationCanvasView.normalized(point, in: rect)
         let value = annotationStore.nextCounterValue
-        let style = style(for: .counter)
         let annotation = Annotation(
             tool: .counter,
             points: [normalized, normalized],
-            color: style.color,
-            lineWidth: 0,
+            style: style(for: .counter),
             text: String(value)
         )
         annotationStore.add(annotation.mappingY(offset: reviewPageOffset))
@@ -2199,8 +2275,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         let annotation = Annotation(
             tool: .sticker,
             points: [normalized, normalized],
-            color: AnnotationTool.sticker.defaultColor,
-            lineWidth: 0,
+            style: style(for: .sticker),
             text: emoji
         )
         annotationStore.add(annotation.mappingY(offset: reviewPageOffset))
@@ -2258,34 +2333,19 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     }
 
     func setStyle(_ style: AnnotationStyle, for tool: AnnotationTool) {
-        toolStyles[tool] = style.clamped(for: tool)
+        let next = style.clamped(for: tool)
+        toolStyles[tool] = next
+        if tool == currentTool {
+            updateAnnotationStyleBar()
+            if tool.isTextTool { updateTextInputStyle(next) }
+        }
     }
 
-    /// Present the style popover anchored to the toolbar's palette button.
-    private func presentStylePanel() {
-        guard window != nil, let frame = toolbar.styleButtonFrame else {
-            DebugLog.log("style panel: offscreen, suppressed")
-            return
-        }
-        stylePopover?.close()
-        let tool = currentTool
-        let controller = AnnotationStylePanelController(
-            tool: tool,
-            style: style(for: tool)
-        ) { [weak self] style in
-            guard let self else { return }
-            self.setStyle(style, for: tool)
-        }
-        let popover = NSPopover()
-        popover.behavior = .transient
-        popover.animates = true
-        popover.contentViewController = controller
-        popover.show(relativeTo: frame, of: toolbar, preferredEdge: .maxY)
-        stylePopover = popover
+    private func updateAnnotationStyleBar() {
+        let canEdit = !recordingMode && !windowConfirmationOnly && (!isScrollActive || isEditingLongImage)
+        toolbar.setAnnotationStyle(canEdit && currentTool.supportsStyle ? style(for: currentTool) : nil)
     }
 
-    /// Selecting a tool never touches the selection or the stored annotations;
-    /// after painting, the tool stays selected for the next stroke.
     /// Match one key-down against the configured annotation-tool shortcuts.
     ///
     /// The settings store is optional so the offscreen harness can build an
@@ -2323,8 +2383,6 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         if sizeEditActive { commitSizeEdit() }
         commitTextInput()
         dismissStickerPicker()
-        stylePopover?.close()
-        stylePopover = nil
         currentTool = tool
         toolbar.setCurrentTool(tool)
 
@@ -2334,7 +2392,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
             activeStroke = nil
             annotationCanvas.draft = nil
         }
-        window?.invalidateCursorRects(for: self)
+        layoutSelection()
     }
 
     private func annotationsChanged() {
@@ -2381,7 +2439,15 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
 
     override func mouseMoved(with event: NSEvent) {
         guard !isRecordingLive else { return }
-        let point = localPoint(for: event)
+        // A coalesced move may already be behind the native cursor when
+        // AppKit delivers it. Only hover samples the latest position; clicks
+        // and drags retain the event coordinates that define the gesture.
+        let point: CGPoint
+        if !rendersOffscreen, let window, event.window === window {
+            point = convert(window.mouseLocationOutsideOfEventStream, from: nil)
+        } else {
+            point = localPoint(for: event)
+        }
         // A live scrolling session is click-through, so the only `mouseMoved`
         // that can arrive is a trip across the toolbar's interactive hot zone.
         // The pointer is then on the chrome, not on the page: neither the
@@ -2396,9 +2462,6 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         // chip. Those are clickable either way; unfreezing for them was the bug.
         // Only a new gesture (drag / handle / new box) or a cleared selection
         // unfreezes it.
-        if !crosshair.isFrozen {
-            crosshair.point = point
-        }
         lastPointerPoint = point
         updateLoupe(at: point)
         // While the size editor is open the pointer cannot re-arm / dismiss a
@@ -2435,9 +2498,46 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
             return
         }
 
-        if !usesInjectedWindowCandidates { refreshCandidateWindowsIfStale() }
-        let target = pickWindowUnderPoint(point).pick
-        guard target?.candidate.windowNumber != hoveredPick?.candidate.windowNumber else {
+        if !usesInjectedHoverPicker && (usesInjectedWindowCandidates || rendersOffscreen || window == nil) {
+            updateRegionHover(pickWindowUnderPoint(point).pick, at: point)
+        } else {
+            requestRegionHover(at: point)
+        }
+    }
+
+    private func requestRegionHover(at point: CGPoint) {
+        pendingHoverPoint = point
+        guard hoverTask == nil else { return }
+        hoverTask = Task { [weak self] in
+            guard !Task.isCancelled, let self else { return }
+            while let point = pendingHoverPoint {
+                pendingHoverPoint = nil
+                let primaryHeight = rendersOffscreen ? screenFrame.maxY : (NSScreen.screens.first?.frame.maxY ?? 0)
+                let ownWindows = rendersOffscreen ? Set<Int>() : OwnWindowCapture.capturableWindowNumbers
+                let result = await hoverPicker.pick(at: point, screenFrame: screenFrame,
+                                                    primaryHeight: primaryHeight, ownWindows: ownWindows)
+                guard !Task.isCancelled else { return }
+                guard !selectionBorder.hasSelection, windowSelection.windows.isEmpty, armedWindowPick == nil,
+                      !isScrollActive, !isRecordingLive else { break }
+                if let result, result.readAt > lastWindowRefresh {
+                    applyWindowStack(result.stack, readAt: result.readAt)
+                }
+                // Input may have moved during WindowServer I/O. Discard its
+                // stale highlight and consume only the newest pending point.
+                if pendingHoverPoint == nil { updateRegionHover(result?.target, at: point) }
+            }
+            hoverTask = nil
+        }
+    }
+
+    private func cancelRegionHover() {
+        hoverTask?.cancel()
+        hoverTask = nil
+        pendingHoverPoint = nil
+    }
+
+    private func updateRegionHover(_ target: WindowPick?, at point: CGPoint) {
+        guard target != hoveredPick else {
             if hoverPoint != point {
                 hoverPoint = point
                 windowHighlight.hintAnchor = point
@@ -2450,7 +2550,10 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     }
 
     override func mouseExited(with event: NSEvent) {
+        cancelRegionHover()
         guard mode == .region else { return }
+        lastPointerPoint = nil
+        updateLoupe(at: nil)
         clearWindowHover()
     }
 
@@ -2518,7 +2621,8 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
             ? event.scrollingDeltaY
             : event.scrollingDeltaY * 3
         var style = style(for: .highlighter)
-        style.opacity = min(max(0.15, style.opacity + delta * 0.02), 1.0)
+        style.opacity = min(max(AnnotationStyle.opacityRange.lowerBound, style.opacity + delta * 0.02),
+                            AnnotationStyle.opacityRange.upperBound)
         setStyle(style, for: .highlighter)
         DebugLog.log(
             "highlighter: opacity=\(Int((style.opacity * 100).rounded()))%"
@@ -2538,22 +2642,37 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         requestCancel("right click")
     }
 
-    override func resetCursorRects() {
-        let cursor: NSCursor
-        if armedWindowPick != nil, !selectionBorder.hasSelection {
-            // No crosshair over a committed window: it is a selection now.
-            cursor = .arrow
-        } else if currentTool.isTextTool {
-            cursor = .iBeam
-        } else {
-            cursor = .crosshair
+    private var canvasCursor: NSCursor {
+        switch pointerCursorMode {
+        case .overlay: Self.transparentCursor
+        case .crosshair: .crosshair
+        case .arrow: .arrow
+        case .iBeam: .iBeam
         }
-        addCursorRect(bounds, cursor: cursor)
+    }
+
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        addCursorRect(visibleRect, cursor: canvasCursor)
+    }
+
+    override func cursorUpdate(with event: NSEvent) {
+        guard !rendersOffscreen, let window, window.isVisible, !window.ignoresMouseEvents,
+              event.window === window else { return }
+        let point = convert(window.mouseLocationOutsideOfEventStream, from: nil)
+        guard visibleRect.contains(point) else { return }
+        lastPointerPoint = point
+        canvasCursor.set()
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        mouseMoved(with: event)
     }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         if let trackingArea { removeTrackingArea(trackingArea) }
+        if let cursorTrackingArea { removeTrackingArea(cursorTrackingArea) }
         let area = NSTrackingArea(
             rect: bounds,
             options: [.mouseMoved, .mouseEnteredAndExited, .activeAlways, .inVisibleRect],
@@ -2562,6 +2681,12 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         )
         addTrackingArea(area)
         trackingArea = area
+        // The panel on another display may not be key. AppKit delivers cursor
+        // updates in an active app, but suppresses them for an activeAlways area.
+        let cursorArea = NSTrackingArea(rect: .zero, options: [.cursorUpdate, .activeInActiveApp, .inVisibleRect],
+                                        owner: self, userInfo: nil)
+        addTrackingArea(cursorArea)
+        cursorTrackingArea = cursorArea
     }
 
     private func clearWindowHover() {
@@ -2727,8 +2852,9 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
             requestCancel("escape")
         case 36, 76:  // return / keypad enter
             if windowConfirmationOnly {
-                if let hoveredPick {
-                    onWindowPicked?(CGWindowID(hoveredPick.candidate.windowNumber), hoveredPick.rect)
+                cancelRegionHover()
+                if let point = lastPointerPoint ?? hoverPoint {
+                    pickWindowImmediately(at: point)
                 } else {
                     NSSound.beep()
                 }
@@ -2762,7 +2888,23 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         let down = event.modifierFlags.contains(.control)
         guard down != controlWasDown else { return }
         controlWasDown = down
-        guard down, selectionBorder.hasSelection else { return }
+        if down {
+            guard selectionBorder.hasSelection else { return }
+            let point: CGPoint
+            if let window, !rendersOffscreen {
+                point = convert(window.mouseLocationOutsideOfEventStream, from: nil)
+            } else {
+                point = localPoint(for: event)
+            }
+            // Keep a visible tool under the pointer until Control-click has
+            // had a chance to request its context menu or annotation style.
+            pendingToolbarControlTap = isPointOnToolbar(point)
+            if pendingToolbarControlTap { return }
+        } else {
+            guard pendingToolbarControlTap else { return }
+            pendingToolbarControlTap = false
+            guard selectionBorder.hasSelection else { return }
+        }
         toolbarSuppressed.toggle()
         if !toolbarSuppressed {
             cancelToolbarReveal()
@@ -2774,6 +2916,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     /// One funnel for the five ways the overlay can be dismissed, so a trace
     /// can tell which one fired.
     private func requestCancel(_ reason: String) {
+        cancelRegionHover()
         DebugLog.log("overlay: cancel from \(reason)")
         onCancel?()
     }
@@ -2864,6 +3007,8 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         // overlay is closed while the user is still editing, plus any open
         // emoji grid.
         if window == nil {
+            lastPointerPoint = nil
+            cancelRegionHover()
             cancelToolbarReveal()
             finishSizeEditing()
             removeTextInput()
@@ -2871,19 +3016,28 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
             return
         }
         if mode == .multiWindow { refreshCandidateWindows() }
-        if windowConfirmationOnly {
-            // The view only has a real window (and screenFrame) after init.
-            refreshCandidateWindows()
-            if let window {
-                let local = convert(
-                    window.convertPoint(fromScreen: NSEvent.mouseLocation),
-                    from: nil
-                )
-                hoverPoint = local
-                hoveredPick = pickWindowUnderPoint(local).pick
-                layoutSelection()
-            }
+        resyncPointerAfterActivation()
+    }
+
+    @objc private func applicationActivityChanged(_ notification: Notification) {
+        if notification.name == NSApplication.didBecomeActiveNotification {
+            resyncPointerAfterActivation()
+            return
         }
+        cancelRegionHover()
+        lastPointerPoint = nil
+        updateLoupe(at: nil)
+    }
+
+    private func resyncPointerAfterActivation() {
+        // A shortcut or a focus change can present this panel without a mouse move.
+        guard mode == .region, !rendersOffscreen, let window, !window.ignoresMouseEvents,
+              NSApp.isActive else { return }
+        let point = convert(window.mouseLocationOutsideOfEventStream, from: nil)
+        guard bounds.contains(point) else { return }
+        lastPointerPoint = point
+        updateLoupe(at: point)
+        if windowConfirmationOnly { requestRegionHover(at: point) }
     }
 
     private func refreshCandidateWindowsIfStale() {
@@ -2902,67 +3056,24 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     /// apps. The picker owns the per-window decision and reports why each window
     /// lost, which `pickWindowImmediately` logs.
     private func refreshCandidateWindows() {
-        lastWindowRefresh = ProcessInfo.processInfo.systemUptime
-        let primaryHeight = NSScreen.screens.first?.frame.maxY ?? 0
-        let ownPID = ProcessInfo.processInfo.processIdentifier
-        guard let raw = CGWindowListCopyWindowInfo(
-            [.optionOnScreenOnly], kCGNullWindowID
-        ) as? [[String: Any]] else { return }
+        guard !rendersOffscreen,
+              let stack = OverlayWindowStack.read(screenFrame: screenFrame, primaryHeight: NSScreen.screens.first?.frame.maxY ?? 0)
+        else { return }
+        applyWindowStack(stack, readAt: ProcessInfo.processInfo.systemUptime)
+    }
 
-        var pickCandidates: [WindowCandidate] = []
-        var menubarHeights: Set<Int> = []
-
-        for info in raw {
-            guard
-                let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue,
-                let ownerPID = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
-                let windowID = (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
-                let boundsDictionary = info[kCGWindowBounds as String] as? NSDictionary,
-                let quartz = CGRect(dictionaryRepresentation: boundsDictionary as CFDictionary)
-            else { continue }
-
-            let owner = info[kCGWindowOwnerName as String] as? String ?? ""
-            let windowName = info[kCGWindowName as String] as? String ?? ""
-
-            // iShot's pass 1: the real menu bar heights.
-            if layer == 24, windowName == "Menubar",
-               owner == "Window Server" || owner == "WindowServer" {
-                menubarHeights.insert(Int(quartz.height.rounded()))
-            }
-
-            // Quartz window bounds are top-left global; this view is
-            // bottom-left local to its screen.
-            let local = CGRect(
-                x: quartz.minX - screenFrame.minX,
-                y: primaryHeight - quartz.maxY - screenFrame.minY,
-                width: quartz.width,
-                height: quartz.height
-            )
-            guard local.intersects(bounds) else { continue }
-
-            pickCandidates.append(WindowCandidate(
-                windowNumber: Int(windowID),
-                bounds: local,
-                layer: layer,
-                ownerPID: ownerPID,
-                ownerName: owner,
-                windowName: windowName,
-                isOwnedBySelf: ownerPID == ownPID
-            ))
-
-        }
-
-        candidateWindows = multiWindowCandidates(in: pickCandidates)
-        windowPickCandidates = pickCandidates
-        windowPickMenubarHeights = menubarHeights
+    private func applyWindowStack(_ stack: OverlayWindowStack, readAt: TimeInterval) {
+        lastWindowRefresh = readAt
+        candidateWindows = multiWindowCandidates(in: stack.candidates)
+        windowPickCandidates = stack.candidates
+        windowPickMenubarHeights = stack.menubarHeights
         windowPickScreenHeight = screenFrame.height
         snapTargets = candidateWindows.map { $0.bounds.intersection(bounds) } + [bounds]
         if mode == .multiWindow || !windowSelection.windows.isEmpty {
             // Windows close while the overlay is up; a stale id would be
             // impossible to capture later.
             if !windowSelection.windows.isEmpty {
-                let visible = raw.compactMap { ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value }
-                windowSelection.keepVisible(Set(visible))
+                windowSelection.keepVisible(stack.visibleIDs)
             }
             updateWindowHighlights()
         }
@@ -2974,6 +3085,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     /// `CGWindowListCreateImage` bounds belong to), so the candidate is lifted
     /// back to global, probed, and the answer shifted into this view's space.
     private func contentProbe(for candidate: WindowCandidate) -> WindowContentProbe {
+        guard !rendersOffscreen, !usesInjectedWindowCandidates, window != nil else { return .unavailable }
         let global = WindowCandidate(
             windowNumber: candidate.windowNumber,
             bounds: candidate.bounds.offsetBy(dx: screenFrame.minX, dy: screenFrame.minY),
@@ -3004,6 +3116,21 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
                 self?.contentProbe(for: candidate) ?? .unavailable
             }
         )
+    }
+
+    /// Full window selections can use the window's actual alpha contour.
+    /// Partial selections still sample the display at their selected bounds.
+    func wholeWindowID(for rect: CGRect) -> CGWindowID? {
+        guard allowsWindowPick else { return nil }
+        if let selectedWindowCrop, selectedWindowCrop.rect == rect { return selectedWindowCrop.windowID }
+        let pixel = selectionBorder.pixelSide
+        func matches(_ frame: CGRect) -> Bool {
+            bounds.contains(frame) && abs(rect.minX - frame.minX) <= pixel
+                && abs(rect.minY - frame.minY) <= pixel && abs(rect.maxX - frame.maxX) <= pixel
+                && abs(rect.maxY - frame.maxY) <= pixel
+        }
+        let matching = windowPickCandidates.filter { matches($0.bounds) }
+        return multiWindowCandidates(in: matching).first.map { CGWindowID($0.windowNumber) }
     }
 
     private func multiWindowCandidates(in windows: [WindowCandidate]) -> [WindowCandidate] {
@@ -3151,7 +3278,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         // already on screen. Promoting that preview is both faster and more
         // honest than querying the stack again — the user clicked the window
         // they could see, and nothing has to be torn down and rebuilt.
-        if let preview = hoveredPick,
+        if let preview = hoveredPick, hoverPoint == point,
            preview.rect.insetBy(dx: -1, dy: -1).contains(point) {
             armWindow(preview, at: point)
             return
@@ -3211,6 +3338,9 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
             armedWindowPick = nil
             toolbarIsRevealed = true
             selectionBorder.setSelection(rect)
+            if bounds.contains(target.candidate.bounds) {
+                selectedWindowCrop = (selectionBorder.selectionRect, CGWindowID(target.candidate.windowNumber))
+            }
             layoutSelection()
             freezeCrosshair(for: rect, releasedAt: point)
             return
@@ -3328,6 +3458,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     var isSelectionBorderVisibleForTesting: Bool { !selectionBorder.isHidden }
     var isAnnotationCanvasHiddenForTesting: Bool { annotationCanvas.isHidden }
     var isLoupeHiddenForTesting: Bool { loupe.isHidden }
+    var cursorModeForTesting: PointerCursorMode { pointerCursorMode }
     var isCrosshairHiddenForTesting: Bool { crosshair.isHidden }
     var sizeIndicatorTextForTesting: String { indicator.text }
 
@@ -3367,10 +3498,6 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
 
     // MARK: - Capture-toolbar self-test hooks
 
-    /// The left auxiliary group's visible extent, in overlay coordinates.
-    var toolbarMoreFrameForTesting: CGRect {
-        toolbar.moreButtonFrame.offsetBy(dx: toolbar.frame.minX, dy: toolbar.frame.minY)
-    }
     var toolbarShadowLevelForTesting: CaptureToolbarShadowLevel { toolbar.shadowLevelForTesting }
     var toolbarCrosshairSwitchOnForTesting: Bool { toolbar.isCrosshairOnForTesting }
     var toolbarUserOffsetForTesting: CGSize { toolbar.userOffsetForTesting }
@@ -3446,7 +3573,6 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
 
     func selectToolForTesting(_ tool: AnnotationTool) {
         selectTool(tool)
-        toolbar.setCurrentTool(tool)
     }
 
     func addAnnotationForTesting(_ annotation: Annotation) {
@@ -3545,7 +3671,8 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         return CrosshairView.segments(
             point: point,
             in: crosshair.bounds,
-            frozenRect: crosshair.frozenRect
+            frozenRect: crosshair.frozenRect,
+            axes: crosshair.trackingAxes
         )
     }
     var crosshairExclusionRectsForTesting: [CGRect] { crosshair.exclusionRects }
@@ -3650,6 +3777,13 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         armedWindowPick?.rect ?? hoveredPick?.rect
     }
 
+    func setHoverPickerForTesting(_ picker: WindowHoverPicker) {
+        hoverPicker = picker
+        usesInjectedHoverPicker = true
+        screenFrame = bounds
+    }
+    var hoverTaskForTesting: Task<Void, Never>? { hoverTask }
+
     /// Feed the picker a synthetic window stack in view coordinates. Production
     /// builds the same values from `CGWindowListCopyWindowInfo`.
     func setWindowPickCandidatesForTesting(_ candidates: [WindowCandidate]) {
@@ -3659,144 +3793,4 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         usesInjectedWindowCandidates = true
     }
 
-}
-
-/// Crosshair lines through the cursor. Isolated so the root view has no
-/// drawing of its own to speak of.
-///
-/// Two states:
-///
-/// * **tracking** — the classic cross with a gap around the pointer, following
-///   the mouse while the user hunts for a region;
-/// * **frozen** — after the mouse is released on a finished selection the cross
-///   is pinned to the corner the drag ended on and becomes **two full-screen
-///   lines**: one vertical through that corner's `x`, one horizontal through
-///   its `y`. Because the corner is a real corner of the selection, those lines
-///   lie exactly on the selection's two edges *and* continue through it. The
-///   old frozen state drew only the two arms that pointed away from the box, so
-///   the segments inside the selection were missing — the "缺了一部分" the owner
-///   reported. A coordinate readout is either the whole line or nothing.
-///
-/// Both states draw a dark halo under a light core. The core is 1.2 pt — a
-/// step above the original 1 pt hairline so it cannot be mistaken for a seam,
-/// and a clear step down from the 1.8 pt the owner found too heavy. The halo is
-/// 2.8 pt: it keeps the line visible over a light document, a dark terminal and
-/// a photo alike, without the thick black edging that made the stroke read as a
-/// 4 pt bar. Measured offscreen, the ink spans 6 device pixels at 2× (2 px white
-/// core inside a 2 px dark shoulder on each side) instead of the old 8 px with
-/// a 4 px core.
-final class CrosshairView: NSView {
-    /// White core width, in points.
-    static let coreWidth: CGFloat = 1.2
-    /// Black halo width under the core, in points.
-    static let haloWidth: CGFloat = 2.8
-
-    var point: CGPoint? {
-        didSet {
-            guard point != oldValue else { return }
-            needsDisplay = true
-        }
-    }
-
-    /// Non-nil while the cross is pinned to a finished selection.
-    var frozenRect: CGRect? {
-        didSet {
-            guard frozenRect != oldValue else { return }
-            needsDisplay = true
-        }
-    }
-
-    var isFrozen: Bool { frozenRect != nil }
-
-    /// Rects the stroke must not paint over, in this view's coordinates. The
-    /// overlay fills these with the toolbar / size chip / viewfinder frames,
-    /// which are translucent glass above the cross: without the clip the frozen
-    /// line reads straight through the plate.
-    var exclusionRects: [CGRect] = [] {
-        didSet {
-            guard exclusionRects != oldValue else { return }
-            needsDisplay = true
-        }
-    }
-
-    override var isOpaque: Bool { false }
-
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
-
-    /// The segments drawn for a given state, in this view's coordinates.
-    /// Exposed so the self test can assert the frozen lines sit *on* the
-    /// selection's edges and reach both screen edges, instead of trusting the
-    /// rendered pixels.
-    ///
-    /// Frozen: exactly two segments spanning the whole view. Tracking: four
-    /// short arms with a gap around the pointer, so the cursor stays visible
-    /// while hunting.
-    static func segments(
-        point: CGPoint,
-        in bounds: CGRect,
-        frozenRect: CGRect?,
-        gap: CGFloat = 5
-    ) -> [(CGPoint, CGPoint)] {
-        guard let rect = frozenRect, !rect.isEmpty else {
-            return [
-                (CGPoint(x: bounds.minX, y: point.y), CGPoint(x: point.x - gap, y: point.y)),
-                (CGPoint(x: point.x + gap, y: point.y), CGPoint(x: bounds.maxX, y: point.y)),
-                (CGPoint(x: point.x, y: bounds.minY), CGPoint(x: point.x, y: point.y - gap)),
-                (CGPoint(x: point.x, y: point.y + gap), CGPoint(x: point.x, y: bounds.maxY))
-            ]
-        }
-        // Which corner was the release point on? The nearest one — snap / ratio
-        // lock can leave the raw pointer a few points away from the final edge.
-        let goesRight = abs(point.x - rect.maxX) <= abs(point.x - rect.minX)
-        let goesDown = abs(point.y - rect.minY) <= abs(point.y - rect.maxY)
-        let corner = CGPoint(
-            x: goesRight ? rect.maxX : rect.minX,
-            y: goesDown ? rect.minY : rect.maxY
-        )
-        // Two lines through the corner, each spanning the screen. The corner is
-        // on both the selection's vertical edge and its horizontal edge, so
-        // these coincide with those edges by construction.
-        return [
-            (
-                CGPoint(x: corner.x, y: bounds.minY),
-                CGPoint(x: corner.x, y: bounds.maxY)
-            ),
-            (
-                CGPoint(x: bounds.minX, y: corner.y),
-                CGPoint(x: bounds.maxX, y: corner.y)
-            )
-        ]
-    }
-
-    override func draw(_ dirtyRect: NSRect) {
-        guard let point else { return }
-        NSGraphicsContext.current?.shouldAntialias = true
-
-        let path = NSBezierPath()
-        for (start, end) in Self.segments(point: point, in: bounds, frozenRect: frozenRect) {
-            path.move(to: start)
-            path.line(to: end)
-        }
-        path.lineCapStyle = .butt
-
-        NSGraphicsContext.saveGraphicsState()
-        // Even-odd clip: the bounds minus every exclusion rect. AppKit treats
-        // the full-view rect as the outer region and each chrome rect as a hole.
-        if !exclusionRects.isEmpty {
-            let clip = NSBezierPath(rect: bounds)
-            for rect in exclusionRects where rect.width > 0 && rect.height > 0 {
-                clip.append(NSBezierPath(rect: rect))
-            }
-            clip.windingRule = .evenOdd
-            clip.addClip()
-        }
-
-        NSColor.black.withAlphaComponent(isFrozen ? 0.36 : 0.34).setStroke()
-        path.lineWidth = Self.haloWidth
-        path.stroke()
-        NSColor.white.withAlphaComponent(isFrozen ? 0.90 : 0.78).setStroke()
-        path.lineWidth = Self.coreWidth
-        path.stroke()
-        NSGraphicsContext.restoreGraphicsState()
-    }
 }

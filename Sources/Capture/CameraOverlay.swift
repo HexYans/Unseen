@@ -111,44 +111,38 @@ enum CameraSize: String, CaseIterable, Identifiable, Sendable {
 /// Pure placement arithmetic, so the self test can assert every corner and the
 /// clamping behaviour without a screen or a camera.
 enum CameraPlacement {
-    static let margin: CGFloat = 24
+    static let margin: CGFloat = 16
 
-    /// The panel frame for a screen. The requested size is first reduced to
-    /// the screen's own size (a 320 × 240 camera cannot be larger than a tiny
-    /// display), then the origin is clamped so the whole panel stays visible.
-    static func frame(
-        size: CGSize,
-        screenFrame: CGRect,
-        position: CameraPosition,
-        margin: CGFloat = CameraPlacement.margin
-    ) -> CGRect {
-        let width = max(1, min(max(size.width, 1), screenFrame.width))
-        let height = max(1, min(max(size.height, 1), screenFrame.height))
+    /// Anchor inside AppKit's visible frame, which already accounts for the
+    /// current Dock and menu bar on that display, in global screen coordinates.
+    static func frame(size: CGSize, visibleFrame: CGRect, position: CameraPosition) -> CGRect {
+        let scale = min(1, visibleFrame.width / size.width, visibleFrame.height / size.height)
+        let width = size.width * scale
+        let height = size.height * scale
+        let insetX = min(margin, visibleFrame.width - width)
+        let insetY = min(margin, visibleFrame.height - height)
+        let left = visibleFrame.minX + insetX
+        let right = visibleFrame.maxX - width - insetX
+        let bottom = visibleFrame.minY + insetY
+        let top = visibleFrame.maxY - height - insetY
 
-        var x: CGFloat
-        var y: CGFloat
-        switch position {
-        case .topLeft:
-            x = screenFrame.minX + margin
-            y = screenFrame.maxY - height - margin
-        case .topRight:
-            x = screenFrame.maxX - width - margin
-            y = screenFrame.maxY - height - margin
-        case .bottomLeft:
-            x = screenFrame.minX + margin
-            y = screenFrame.minY + margin
-        case .bottomRight:
-            x = screenFrame.maxX - width - margin
-            y = screenFrame.minY + margin
+        let origin: CGPoint = switch position {
+        case .topLeft: CGPoint(x: left, y: top)
+        case .topRight: CGPoint(x: right, y: top)
+        case .bottomLeft: CGPoint(x: left, y: bottom)
+        case .bottomRight: CGPoint(x: right, y: bottom)
         }
+        return CGRect(origin: origin, size: CGSize(width: width, height: height))
+    }
 
-        // Clamp into the screen even when the margin does not fit (small
-        // displays, or a screen frame with an unusual origin).
-        let maxX = max(screenFrame.minX, screenFrame.maxX - width)
-        let maxY = max(screenFrame.minY, screenFrame.maxY - height)
-        x = min(max(x, screenFrame.minX), maxX)
-        y = min(max(y, screenFrame.minY), maxY)
-
+    /// Keep the grip's opposite corner fixed until the enlarged preview reaches
+    /// an edge of the work area, then grow inward to keep the whole preview visible.
+    static func resizedFrame(from start: CGRect, width requested: CGFloat, visibleFrame: CGRect) -> CGRect {
+        let maximum = min(640, visibleFrame.width, visibleFrame.height * 4 / 3)
+        let width = min(max(requested, 120), maximum)
+        let height = width * 0.75
+        let x = min(max(start.minX, visibleFrame.minX), visibleFrame.maxX - width)
+        let y = min(max(start.maxY - height, visibleFrame.minY), visibleFrame.maxY - height)
         return CGRect(x: x, y: y, width: width, height: height)
     }
 }
@@ -193,7 +187,6 @@ private final class CameraSessionBox: @unchecked Sendable {
 final class CameraPreviewView: NSView {
     static let cornerRadius: CGFloat = 16
     static let gripSide: CGFloat = 22
-    static let minimumWidth: CGFloat = 120
 
     private let previewLayer: AVCaptureVideoPreviewLayer?
     private let borderLayer = CAShapeLayer()
@@ -299,22 +292,13 @@ final class CameraPreviewView: NSView {
               let window else { return }
 
         let current = NSEvent.mouseLocation
-        // Width drives the resize; 4:3 is preserved and the top-left stays put.
-        let dx = current.x - startMouse.x
-        let screen = window.screen?.visibleFrame ?? NSScreen.main?.visibleFrame
-            ?? CGRect(x: 0, y: 0, width: 1_440, height: 900)
-
-        let maxWidth = min(max(screen.width, Self.minimumWidth), 640)
-        let width = min(max(startFrame.width + dx, Self.minimumWidth), maxWidth)
-        let height = width * 0.75
-        guard height <= screen.height else { return }
-
-        // The grip is bottom-right, so the top-left stays put.
-        let origin = CGPoint(x: startFrame.minX, y: startFrame.maxY - height)
-        window.setFrame(
-            CGRect(x: origin.x, y: origin.y, width: width, height: height),
-            display: true
+        guard let visible = window.screen?.visibleFrame ?? NSScreen.main?.visibleFrame else { return }
+        let frame = CameraPlacement.resizedFrame(
+            from: startFrame,
+            width: startFrame.width + current.x - startMouse.x,
+            visibleFrame: visible
         )
+        window.setFrame(frame, display: true)
         needsLayout = true
     }
 
@@ -361,7 +345,7 @@ final class CameraOverlayController: NSObject {
     /// Returns `false` without crashing, showing an alert, or asking again when
     /// permission is missing or there is no usable camera.
     @discardableResult
-    func start(position: CameraPosition, size: CameraSize, screenFrame: CGRect) -> Bool {
+    func start(position: CameraPosition, size: CameraSize, visibleFrame: CGRect) -> Bool {
         if isActive, panel != nil { return true }
 
         switch permission {
@@ -409,7 +393,7 @@ final class CameraOverlayController: NSObject {
         session.commitConfiguration()
 
         self.session = session
-        showPanel(session: session, position: position, size: size, screenFrame: screenFrame)
+        showPanel(session: session, position: position, size: size, visibleFrame: visibleFrame)
         isActive = true
         lastFailureReason = nil
 
@@ -447,9 +431,9 @@ final class CameraOverlayController: NSObject {
     }
 
     /// Follow a settings change without restarting the camera stream.
-    func updatePlacement(position: CameraPosition, size: CameraSize, screenFrame: CGRect) {
+    func updatePlacement(position: CameraPosition, size: CameraSize, visibleFrame: CGRect) {
         guard let panel else { return }
-        let frame = CameraPlacement.frame(size: size.size, screenFrame: screenFrame, position: position)
+        let frame = CameraPlacement.frame(size: size.size, visibleFrame: visibleFrame, position: position)
         panel.setFrame(frame, display: true)
     }
 
@@ -461,11 +445,11 @@ final class CameraOverlayController: NSObject {
     /// (and no hardware) is available.
     @discardableResult
     func presentPanelForTesting(
-        screenFrame: CGRect,
+        visibleFrame: CGRect,
         position: CameraPosition = .bottomRight,
         size: CameraSize = .medium
     ) -> CGRect {
-        showPanel(session: nil, position: position, size: size, screenFrame: screenFrame)
+        showPanel(session: nil, position: position, size: size, visibleFrame: visibleFrame)
         return panel?.frame ?? .zero
     }
 
@@ -475,7 +459,7 @@ final class CameraOverlayController: NSObject {
         session: AVCaptureSession?,
         position: CameraPosition,
         size: CameraSize,
-        screenFrame: CGRect
+        visibleFrame: CGRect
     ) {
         // One panel per controller; a second start replaces the old one.
         if let panel {
@@ -488,7 +472,7 @@ final class CameraOverlayController: NSObject {
 
         let frame = CameraPlacement.frame(
             size: size.size,
-            screenFrame: screenFrame,
+            visibleFrame: visibleFrame,
             position: position
         )
         let panel = CameraOverlayPanel(

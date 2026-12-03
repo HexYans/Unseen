@@ -7,7 +7,7 @@ import AppKit
 /// not what a set of clicked windows does. Keeping this in its own view also
 /// guarantees the frozen handle semantics are untouched.
 final class WindowHighlightView: NSView {
-    struct Entry {
+    struct Entry: Equatable {
         let frame: CGRect
         let selected: Bool
         let hovered: Bool
@@ -44,7 +44,7 @@ final class WindowHighlightView: NSView {
     }
 
     var entries: [Entry] = [] {
-        didSet { needsDisplay = true }
+        didSet { if entries != oldValue { needsDisplay = true } }
     }
 
     /// Timing probe for the single-click window pick: called with the wall
@@ -55,7 +55,9 @@ final class WindowHighlightView: NSView {
     var hint: String = "" {
         didSet {
             guard hint != oldValue else { return }
-            needsDisplay = true
+            invalidateHint(at: hintAnchor)
+            hintTextSize = (hint as NSString).size(withAttributes: Self.hintAttributes)
+            invalidateHint(at: hintAnchor)
         }
     }
 
@@ -65,7 +67,8 @@ final class WindowHighlightView: NSView {
     var hintAnchor: CGPoint? {
         didSet {
             guard hintAnchor != oldValue else { return }
-            needsDisplay = true
+            invalidateHint(at: oldValue)
+            invalidateHint(at: hintAnchor)
         }
     }
 
@@ -131,50 +134,59 @@ final class WindowHighlightView: NSView {
         drawHint()
     }
 
-    private func drawHint() {
-        guard !hint.isEmpty else { return }
-        let attributes: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 12, weight: .medium),
-            .foregroundColor: NSColor.white
-        ]
-        let text = hint as NSString
-        let textSize = text.size(withAttributes: attributes)
-        let width = ceil(textSize.width) + 28
+    private static let hintAttributes: [NSAttributedString.Key: Any] = [
+        .font: NSFont.systemFont(ofSize: 12, weight: .medium),
+        .foregroundColor: NSColor.white
+    ]
+    private var hintTextSize: CGSize = .zero
+
+    private func invalidateHint(at anchor: CGPoint?) {
+        guard hintTextSize.width > 0 else { return }
+        setNeedsDisplay(hintFrame(at: anchor).insetBy(dx: -1, dy: -1))
+    }
+
+    private func hintFrame(at anchor: CGPoint?) -> CGRect {
+        let width = ceil(hintTextSize.width) + 28
         let height: CGFloat = 28
 
         // Near the pointer by default; clamped so a cursor at the screen edge
         // still shows the whole capsule. No anchor keeps multi-window's fixed
         // bottom-centre footer.
         let proposed: CGPoint
-        if let hintAnchor {
-            proposed = CGPoint(x: hintAnchor.x + 14, y: hintAnchor.y + 14)
+        if let anchor {
+            proposed = CGPoint(x: anchor.x + 14, y: anchor.y + 14)
         } else {
             proposed = CGPoint(x: bounds.midX - width / 2, y: 34)
         }
         let maxX = max(8, bounds.maxX - width - 8)
         let maxY = max(8, bounds.maxY - height - 8)
-        let frame = CGRect(
+        return CGRect(
             x: min(max(proposed.x, 8), maxX),
             y: min(max(proposed.y, 8), maxY),
             width: width,
             height: height
         )
+    }
+
+    private func drawHint() {
+        guard !hint.isEmpty else { return }
+        let frame = hintFrame(at: hintAnchor)
         let capsule = NSBezierPath(
             roundedRect: frame,
-            xRadius: height / 2,
-            yRadius: height / 2
+            xRadius: frame.height / 2,
+            yRadius: frame.height / 2
         )
         SelectionBorderStyle.borderColor.setFill()
         capsule.fill()
         NSColor.white.withAlphaComponent(0.16).setStroke()
         capsule.lineWidth = 1
         capsule.stroke()
-        text.draw(
+        (hint as NSString).draw(
             at: CGPoint(
-                x: frame.midX - textSize.width / 2,
-                y: frame.midY - textSize.height / 2
+                x: frame.midX - hintTextSize.width / 2,
+                y: frame.midY - hintTextSize.height / 2
             ),
-            withAttributes: attributes
+            withAttributes: Self.hintAttributes
         )
     }
 }

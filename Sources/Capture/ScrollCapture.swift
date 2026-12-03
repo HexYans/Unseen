@@ -78,8 +78,10 @@ enum ScrollStitcher {
     static let maximumOutputHeight = 60_000
     // Reserve at most 384 MiB for the final 8-bit RGBA bitmap. Source strips
     // are retained during composition and use a comparable amount of memory.
+    static let maximumOutputPixels = 96 * 1024 * 1024
+
     static func heightLimit(forWidth width: Int) -> Int {
-        min(maximumOutputHeight, 96 * 1024 * 1024 / max(1, width))
+        min(maximumOutputHeight, maximumOutputPixels / max(1, width))
     }
 
     /// Draw a small nearest-neighbour raster instead of decoding and copying

@@ -18,7 +18,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // touching the database or the window server.
         if OverlaySelfTest.isRequested {
             NSApp.setActivationPolicy(OverlaySelfTest.isOffscreenOnly ? .prohibited : .accessory)
-            NSApp.appearance = NSAppearance(named: .darkAqua)
             DispatchQueue.main.async {
                 // The harness is async now: the recording group records real
                 // SCStream sessions and reads the files back with AVURLAsset.
@@ -41,7 +40,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             print("showInDock      : \(probe.showInDock)")
             print("menuBarIcon     : \(probe.menuBarIconVisible)")
             print("appearanceStyle : \(probe.appearanceStyle)")
-            print("appearanceTheme : \(probe.appearanceTheme)")
             let raw = UserDefaults.standard.bool(forKey: "showInDock")
             print("rawShowInDock   : \(raw)")
             exit(0)

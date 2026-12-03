@@ -33,9 +33,22 @@ enum CaptureError: LocalizedError {
 
 /// One captured frame plus the scale factor that maps its pixels to points.
 struct CapturedScreenshot {
+    enum Contour {
+        case region
+        case nativeWindow
+        case windowFromDisplay
+    }
+
     let image: CGImage
     /// Pixels per point of the display the frame came from.
     let scale: CGFloat
+    let contour: Contour
+
+    init(image: CGImage, scale: CGFloat, contour: Contour = .region) {
+        self.image = image
+        self.scale = scale
+        self.contour = contour
+    }
 
     /// Logical (point) size — what the size indicator showed before the shot.
     var pointSize: CGSize {
@@ -740,13 +753,26 @@ enum ScreenCapture {
         }
 
         let scale = screenScale(forQuartzFrame: window.frame)
+        let width = max(1, Int((window.frame.width * scale).rounded()))
+        let height = max(1, Int((window.frame.height * scale).rounded()))
+        // Quartz captures only the selected window and retains its native alpha.
+        // The legacy API cannot draw the cursor, so that option uses ScreenCaptureKit.
+        if !includeCursor, let image = CGImage(
+            windowListFromArrayScreenBounds: .null,
+            windowArray: [NSNumber(value: windowID)] as CFArray,
+            imageOption: [.boundsIgnoreFraming, .bestResolution]
+        ), abs(image.width - width) <= 1, abs(image.height - height) <= 1 {
+            return CapturedScreenshot(image: image, scale: scale, contour: .nativeWindow)
+        }
+
         let configuration = SCStreamConfiguration()
-        configuration.width = max(1, Int((window.frame.width * scale).rounded()))
-        configuration.height = max(1, Int((window.frame.height * scale).rounded()))
+        configuration.width = width
+        configuration.height = height
         configuration.showsCursor = includeCursor
         // A single window shot with its drop shadow looks like a sticker with a
         // grey halo on a white document; the pin/annotation stages want pixels.
         configuration.ignoreShadowsSingleWindow = true
+        if #available(macOS 14.2, *) { configuration.includeChildWindows = false }
         configuration.captureResolution = .best
 
         let filter = SCContentFilter(desktopIndependentWindow: window)
@@ -754,7 +780,23 @@ enum ScreenCapture {
             contentFilter: filter,
             configuration: configuration
         )
-        return CapturedScreenshot(image: image, scale: scale)
+        return CapturedScreenshot(image: image, scale: scale, contour: windowContour(for: image))
+    }
+
+    /// Some ScreenCaptureKit results already have a solid matte at all four corners.
+    static func windowContour(for image: CGImage) -> CapturedScreenshot.Contour {
+        guard let sample = CGContext(data: nil, width: 4, height: 1, bitsPerComponent: 8,
+                                     bytesPerRow: 16, space: CGColorSpaceCreateDeviceRGB(),
+                                     bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+              let bytes = sample.data?.assumingMemoryBound(to: UInt8.self)
+        else { return .nativeWindow }
+        let corners = [(0, 0), (image.width - 1, 0), (0, image.height - 1), (image.width - 1, image.height - 1)]
+        for (index, corner) in corners.enumerated() {
+            guard let pixel = image.cropping(to: CGRect(x: corner.0, y: corner.1, width: 1, height: 1))
+            else { return .nativeWindow }
+            sample.draw(pixel, in: CGRect(x: index, y: 0, width: 1, height: 1))
+        }
+        return corners.indices.allSatisfy { bytes[$0 * 4 + 3] >= 250 } ? .windowFromDisplay : .nativeWindow
     }
 
     // MARK: - Instant window picker
@@ -890,7 +932,7 @@ enum ScreenCapture {
         return probe
     }
 
-    private static func measureWindowContent(
+    nonisolated static func measureWindowContent(
         for candidate: WindowCandidate
     ) -> WindowContentProbe {
         guard CGPreflightScreenCaptureAccess() else { return .unavailable }

@@ -1095,7 +1095,7 @@ struct SettingsView: View {
                 subtitle: "页面静止时检查画面的间隔"
             ) {
                 NeutralSegmentedControl(
-                    items: [0.1, 0.2, 0.35, 0.5, 1.0],
+                    items: AppSettings.scrollCaptureIntervals,
                     selection: binding(\.scrollCaptureInterval),
                     title: { $0 == 1.0 ? "1 秒" : "\(String(format: "%.2g", $0)) 秒" }
                 )
@@ -1670,7 +1670,7 @@ struct SettingsView: View {
                 HotKeyRecorderView(
                     keyCode: binding(\.keyDisplayHotKeyKeyCode),
                     modifiers: binding(\.keyDisplayHotKeyModifiers),
-                    defaultConfiguration: .unbound,
+                    defaultConfiguration: .keyDisplay,
                     conflictLabel: conflictLabel(for: .keyDisplay)
                 ) { model.hotKeySettingsDidChange() }
             }
@@ -1863,12 +1863,16 @@ struct SettingsView: View {
     // MARK: - 通用
 
     private var generalTab: some View {
-        page("启动、菜单栏内容、面板行为、钉图手势和偏好备份。") {
-            if isSelected(PageGroupID.startup) { generalStartupGroup }
-            if isSelected(PageGroupID.menuBar) { menuBarGroup }
-            if isSelected(PageGroupID.generalBehavior) { generalBehaviorGroup }
-            if isSelected(PageGroupID.pin) { generalPinGroup }
-            if isSelected(PageGroupID.backup) { generalBackupGroup }
+        GeometryReader { pane in
+            page("启动、菜单栏内容、面板行为、钉图手势和偏好备份。") {
+                if isSelected(PageGroupID.startup) { generalStartupGroup }
+                if isSelected(PageGroupID.menuBar) {
+                    menuBarGroup(renameWidth: min(128, max(64, pane.size.width - 360)))
+                }
+                if isSelected(PageGroupID.generalBehavior) { generalBehaviorGroup }
+                if isSelected(PageGroupID.pin) { generalPinGroup }
+                if isSelected(PageGroupID.backup) { generalBackupGroup }
+            }
         }
     }
 
@@ -1898,7 +1902,7 @@ struct SettingsView: View {
         }
     }
 
-    private var menuBarGroup: some View {
+    private func menuBarGroup(renameWidth: CGFloat) -> some View {
         group(
             "菜单栏",
             footer: "勾选决定哪些行出现在状态栏菜单；用左侧把手拖动，或点箭头排序。"
@@ -1908,7 +1912,7 @@ struct SettingsView: View {
         ) {
             let entries = settings.menuBarOrderValue
             ForEach(Array(entries.enumerated()), id: \.element) { index, entry in
-                menuBarRow(entry)
+                menuBarRow(entry, renameWidth: renameWidth)
                     .dropDestination(for: String.self) { values, _ in
                         guard let raw = values.first else { return false }
                         moveMenuBarEntry(raw, before: entry)
@@ -1922,7 +1926,7 @@ struct SettingsView: View {
         }
     }
 
-    private func menuBarRow(_ entry: MenuBarEntry) -> some View {
+    private func menuBarRow(_ entry: MenuBarEntry, renameWidth: CGFloat) -> some View {
         let hidden = settings.isMenuBarEntryHidden(entry)
         let movable = settings.menuBarOrderValue.filter { !$0.isPinned }
         let canMoveUp = !entry.isPinned && movable.first != entry
@@ -1932,8 +1936,7 @@ struct SettingsView: View {
             symbol: entry.symbol,
             color: entry.isPinned ? .gray : .teal,
             title: entry.title,
-            subtitle: entry.detail,
-            value: hidden ? "已隐藏" : (entry.isPinned ? "固定" : nil)
+            subtitle: hidden ? "已隐藏 · \(entry.detail)" : entry.detail
         ) {
             HStack(spacing: 6) {
                 NeutralInlineTextField(
@@ -1942,7 +1945,7 @@ struct SettingsView: View {
                         get: { settings.menuBarCustomTitles[entry.rawValue] ?? "" },
                         set: { settings.setMenuBarTitle($0, for: entry) }
                     ),
-                    width: 128,
+                    width: renameWidth,
                     help: "状态栏菜单里显示「\(settings.menuBarTitle(for: entry))」；留空恢复「\(entry.title)」"
                 )
 
@@ -1964,21 +1967,29 @@ struct SettingsView: View {
                 .buttonStyle(.plain)
                 .disabled(!canMoveDown)
 
-                if entry.isPinned {
-                    Image(systemName: "lock.fill")
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(SupportingInk.text)
+                Group {
+                    if entry.isPinned {
+                        HStack(spacing: 4) {
+                            Image(systemName: "lock.fill")
+                                .font(.system(size: 9, weight: .semibold))
+                            Text("固定")
+                                .font(.system(size: 12))
+                        }
+                        .foregroundStyle(.secondary)
                         .help("固定显示，不能隐藏")
-                } else {
-                    Toggle("", isOn: Binding(
-                        get: { !hidden },
-                        set: { settings.setMenuBarEntry(entry, hidden: !$0) }
-                    ))
-                    .labelsHidden()
-                    .toggleStyle(NeutralSwitchStyle())
-                    .help(hidden ? "在状态栏菜单中显示" : "从状态栏菜单隐藏")
+                    } else {
+                        Toggle("", isOn: Binding(
+                            get: { !hidden },
+                            set: { settings.setMenuBarEntry(entry, hidden: !$0) }
+                        ))
+                        .labelsHidden()
+                        .toggleStyle(NeutralSwitchStyle())
+                        .help(hidden ? "在状态栏菜单中显示" : "从状态栏菜单隐藏")
+                    }
                 }
+                .frame(width: 40, alignment: .trailing)
             }
+            .fixedSize()
         }
     }
 
@@ -2085,7 +2096,7 @@ struct SettingsView: View {
     private func hotKeyFooter(_ block: HotKeyGroup) -> String {
         switch block {
         case .annotationTools:
-            "框选前按数字锁定宽高比；框选后按 1–9 切换标注工具。"
+            "框选前可用数字键锁定宽高比。框选后可用上面设置的快捷键切换标注工具。"
         case .capture:
             "全局键位，走系统 Hot Key API，不需要辅助功能权限。"
         case .tools, .application:
@@ -2285,7 +2296,7 @@ struct SettingsView: View {
     // MARK: - 外观
 
     private var appearanceTab: some View {
-        page("主题：外观、风格和两个不透明度 —— 背景一层，板块一层。") {
+        page("调整窗口材质、背景与板块的不透明度，以及图标配色。") {
             if isSelected(PageGroupID.theme) { appearanceTopicGroup }
             if isSelected(PageGroupID.iconColour) { iconColourGroup }
         }
@@ -2311,53 +2322,11 @@ struct SettingsView: View {
         }
     }
 
-    /// The one 主题 card: exactly three sections, in this order.
-    ///
-    /// 外观  → 浅色 / 深色 / 跟随系统  (the old 默认主题 group)
-    /// 风格  → 液态玻璃 / 半透明 / 实色  (the old 背景 group, renamed; 纯色
-    ///          now reads 实色)
-    /// 两个滑条 → 背景不透明度 (the window's glass wash) and 板块不透明度
-    ///          (the three column cards)
-    ///
-    /// 2026-10-25: the old 主题风格 group (玻璃 / 经典) and the split into
-    /// separate 背景 / 默认主题 groups are gone. The owner's report was that two
-    /// groups with similar names made the page impossible to scan; the 经典
-    /// material switch has no row here because 风格's 液态玻璃 choice and the
-    /// automatic pre-26 fallback already cover it.
-    ///
-    /// 2026-10-25 (later): the one slider became **two**. The owner's request was
-    /// "滑条还是改成两个，一个控制背景，一个控制三个板块"; the first attempt at two
-    /// sliders had been withdrawn earlier that day, this one is the accepted
-    /// shape: same 主题 card, same three sections, the 风格 row followed by two
-    /// stacked, separately labelled sliders.
     private var appearanceTopicGroup: some View {
         group(
             "主题",
             footer: Self.appearanceOpacityFooter
         ) {
-            GroupRow(
-                symbol: "circle.lefthalf.filled",
-                color: .indigo,
-                title: "外观",
-                subtitle: Self.appearanceThemeTitle(settings.appearanceTheme)
-            )
-            HStack(spacing: 14) {
-                ForEach(Self.appearanceThemeOptions, id: \.value) { option in
-                    ThemePreview(
-                        title: option.title,
-                        style: option.value,
-                        selected: settings.appearanceTheme == option.value
-                    ) {
-                        settings.appearanceTheme = option.value
-                    }
-                }
-                Spacer(minLength: 0)
-            }
-            .padding(.horizontal, 14)
-            .padding(.bottom, 14)
-
-            GroupDivider()
-
             GroupRow(
                 symbol: "square.on.square",
                 color: .blue,
@@ -2366,9 +2335,8 @@ struct SettingsView: View {
             )
             HStack(spacing: 14) {
                 ForEach(AppBackgroundStyle.displayOrder) { style in
-                    ThemePreview(
-                        title: style.title,
-                        style: style.rawValue,
+                    MaterialPreview(
+                        style: style,
                         selected: settings.backgroundStyleValue == style
                     ) {
                         settings.backgroundStyle = style.rawValue
@@ -2463,25 +2431,11 @@ struct SettingsView: View {
 
     /// The 主题 card's footer: one sentence per slider, plus the 实色 caveat.
     static let appearanceOpacityFooter =
-        "外观只改明暗；风格改窗口材质；两个不透明度各管一层 —— "
-        + "背景不透明度管窗口那一层玻璃底色，板块不透明度管三栏卡片（含卡片里的"
-        + "分组与列表底）。两者互不影响：0% 最透，100% 最实。实色档没有玻璃层，"
-        + "两个滑条都不生效。"
+        "背景不透明度调整窗口底色，板块不透明度调整三栏卡片和列表。0% 最透，100% 最实。实色档的两个滑条都不生效。"
 
     /// The line shown under the sliders while 风格 is 实色.
     static let appearanceSolidOpacityNote =
         "当前是实色档：窗口和卡片都是不透明卡片，两个不透明度滑条已禁用。"
-
-    /// 外观's three choices, in the order the row draws them.
-    private static let appearanceThemeOptions: [(value: String, title: String)] = [
-        ("light", "浅色"),
-        ("dark", "深色"),
-        ("system", "跟随系统")
-    ]
-
-    private static func appearanceThemeTitle(_ value: String) -> String {
-        appearanceThemeOptions.first { $0.value == value }?.title ?? "跟随系统"
-    }
 
     // MARK: - 隐私
 
@@ -2756,19 +2710,9 @@ struct SettingsView: View {
     }
 }
 
-/// The selection ring drawn around the chosen theme mock-up.
-///
-/// It is `SelectionBorderStyle`'s language, scaled down to a 92 × 62 pt tile: a
-/// crisp white keyline over a soft dark halo. The old ring was
-/// `Color.primary.opacity(0.55)` — in 浅色 that is a hard 2 pt *black* frame,
-/// which read as a foreign object on a Liquid Glass window ("套了一层黑框，丑且
-/// 不和谐"). White alone would disappear on the white 浅色 mock and on a light
-/// page, so the halo stays; it is blurred and low-alpha, which is what turns the
-/// frame into a lifted edge instead of a drawn border.
+/// White keyline and soft halo used on the selected material thumbnail.
 enum ThemeSelectionRing {
-    /// 2 pt, and drawn *outside* the tile (`inset`), so it never eats the
-    /// mock-up's own edge — the 浅色 thumbnail is nearly white and an inner
-    /// white ring would vanish into it.
+    /// Draw outside the thumbnail so its contents retain their full size.
     static let width: CGFloat = 2
     static let inset: CGFloat = -3
     static let cornerRadius: CGFloat = 11
@@ -2780,12 +2724,8 @@ enum ThemeSelectionRing {
     static let scale: CGFloat = 1.02
 }
 
-/// Miniature window mock-ups for picking a theme. Selection uses
-/// `ThemeSelectionRing` instead of the system accent border (the accent would
-/// fight the forced 外观, and 跟随系统 would be highlighted in the wrong colour).
-private struct ThemePreview: View {
-    let title: String
-    let style: String
+private struct MaterialPreview: View {
+    let style: AppBackgroundStyle
     let selected: Bool
     let action: () -> Void
 
@@ -2830,7 +2770,7 @@ private struct ThemePreview: View {
                 }
                 .scaleEffect(selected ? ThemeSelectionRing.scale : 1)
 
-                Text(title)
+                Text(style.title)
                     .font(.system(size: 11, weight: selected ? .semibold : .regular))
                     .foregroundStyle(selected ? Color.primary : Color.secondary)
                     .lineLimit(1)
@@ -2841,36 +2781,20 @@ private struct ThemePreview: View {
 
     private var background: LinearGradient {
         switch style {
-        case "light":
-            LinearGradient(colors: [.white, Color(white: 0.88)], startPoint: .top, endPoint: .bottom)
-        case "dark":
-            LinearGradient(colors: [Color(white: 0.28), Color(white: 0.13)], startPoint: .top, endPoint: .bottom)
-        case "classic":
-            LinearGradient(colors: [Color(white: 0.45), Color(white: 0.3)], startPoint: .top, endPoint: .bottom)
-        case "solid":
-            LinearGradient(colors: [Color(white: 0.96), Color(white: 0.84)], startPoint: .top, endPoint: .bottom)
-        case "translucent":
+        case .solid:
+            LinearGradient(colors: [Color(white: 0.28), Color(white: 0.16)], startPoint: .top, endPoint: .bottom)
+        case .translucent:
             LinearGradient(
                 colors: [.blue.opacity(0.45), .purple.opacity(0.30), .white.opacity(0.35)],
                 startPoint: .topLeading,
                 endPoint: .bottomTrailing
             )
-        case "liquidGlass":
+        case .liquidGlass:
             LinearGradient(
                 colors: [.cyan.opacity(0.65), .blue.opacity(0.55), .purple.opacity(0.55)],
                 startPoint: .topLeading,
                 endPoint: .bottomTrailing
             )
-        default:
-            LinearGradient(colors: [.blue.opacity(0.75), .purple.opacity(0.55)], startPoint: .top, endPoint: .bottom)
         }
     }
 }
-
-// The `.compactMenuPicker(width:)` helper that used to live here is gone: every
-// numeric / enum row now draws `NeutralCapsuleMenu`, because a SwiftUI `Picker`
-// in `.menu` style always renders AppKit's own popup — a pure-white bezel in
-// 浅色 (dark metal in 深色) with the system's blue up/down arrows, which is the
-// control the owner flagged as "这种纯白的很扎眼". The capsule keeps the system
-// *menu* (that is the platform's own popup, not an in-window bezel) and replaces
-// only the label with the app's ink, hairline and one custom chevron.

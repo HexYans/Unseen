@@ -102,6 +102,7 @@ final class CaptureCoordinator {
 
     /// One recording session at a time. `nil` while idle.
     private var recorder: ScreenRecorder?
+    private var recordingDisplayID: CGDirectDisplayID?
     private var recordingIndicator: RecordingIndicatorController?
     /// 录制中: the region selector that confirmed the stream. It stays on screen
     /// as the recording UI (mask, border, handles, size chip, crosshair) with
@@ -346,7 +347,8 @@ final class CaptureCoordinator {
                     + "rect=\(NSStringFromRect(target.rect)) trimmed=\(target.trimmed)"
                 )
                 shot = try await ScreenCapture.captureWindow(
-                    CGWindowID(target.candidate.windowNumber)
+                    CGWindowID(target.candidate.windowNumber),
+                    includeCursor: settings.captureCursor
                 )
                 windowNumber = target.candidate.windowNumber
                 windowFrame = target.rect
@@ -560,7 +562,8 @@ final class CaptureCoordinator {
     @discardableResult
     func startCameraOverlay(auto: Bool) -> Bool {
         guard cameraOverlay == nil else { return true }
-        guard let screen = Self.screenUnderMouse() else {
+        let recordingScreen = recordingDisplayID.flatMap { id in NSScreen.screens.first { $0.displayID == id } }
+        guard let screen = recordingScreen ?? Self.screenUnderMouse() else {
             lastMessage = "找不到可用的屏幕。"
             return false
         }
@@ -569,7 +572,7 @@ final class CaptureCoordinator {
         let started = controller.start(
             position: settings.cameraOverlayPositionValue,
             size: settings.cameraOverlaySizeValue,
-            screenFrame: screen.frame
+            visibleFrame: screen.visibleFrame
         )
         guard started else {
             lastMessage = controller.lastFailureReason ?? "无法开启摄像头画中画。"
@@ -594,12 +597,11 @@ final class CaptureCoordinator {
             return
         }
         if let cameraOverlay {
-            let screen = Self.screenUnderMouse() ?? NSScreen.main
-            guard let screen else { return }
+            guard let screen = cameraOverlay.panel?.screen ?? Self.screenUnderMouse() else { return }
             cameraOverlay.updatePlacement(
                 position: settings.cameraOverlayPositionValue,
                 size: settings.cameraOverlaySizeValue,
-                screenFrame: screen.frame
+                visibleFrame: screen.visibleFrame
             )
         } else if recordingState.isActive {
             _ = startCameraOverlay(auto: true)
@@ -1121,6 +1123,7 @@ final class CaptureCoordinator {
         // When the stream came from the region selector, that selector has
         // already frozen itself and parked the HUD on the toolbar's frame. The
         // standalone HUD is only for callers that start without an overlay.
+        recordingDisplayID = screen.displayID
         recordingOverlay = overlay
         if overlay == nil {
             let indicator = RecordingIndicatorController()
@@ -1277,6 +1280,7 @@ final class CaptureCoordinator {
     /// it exist only while a session is live, so every exit path (stop,
     /// failure, cancel) goes through here.
     private func hideRecordingDecorations() {
+        recordingDisplayID = nil
         recordingIndicator?.hide()
         recordingIndicator = nil
         recordingOverlay?.finishRecordingSession()
@@ -1647,7 +1651,7 @@ final class CaptureCoordinator {
                 // window; the window's own pixels do not depend on it, but its
                 // inactive title bar should settle before the shot.
                 try await Task.sleep(nanoseconds: 80_000_000)
-                let shot = try await ScreenCapture.captureWindow(windowID)
+                let shot = try await ScreenCapture.captureWindow(windowID, includeCursor: settings.captureCursor)
                 DebugLog.log(
                     "window-pick: captured window \(windowID) "
                     + "pixels=\(shot.image.width)×\(shot.image.height)"
@@ -1674,8 +1678,9 @@ final class CaptureCoordinator {
                 // Let the overlay panels leave the compositor first.
                 try await Task.sleep(nanoseconds: 140_000_000)
 
+                let includeCursor = settings.captureCursor
                 let result = try await MultiWindowComposer.capture(selection) { windowID in
-                    try await ScreenCapture.captureWindow(windowID)
+                    try await ScreenCapture.captureWindow(windowID, includeCursor: includeCursor)
                 }
                 DebugLog.log(
                     "multi-window: composed \(selection.count) window(s) "
@@ -1701,13 +1706,12 @@ final class CaptureCoordinator {
     }
 
     /// Applies the user's corner/shadow settings to one export copy of `shot`.
-    /// Returns `shot` untouched when both toggles are off, so an untouched
-    /// install keeps the exact pixels it always had.
+    /// When both effects are off, preserve the original pixels and dimensions.
     private func decorated(
         _ shot: CapturedScreenshot,
         opaqueBackground: NSColor? = nil
     ) -> CapturedScreenshot {
-        let decoration = settings.screenshotDecoration
+        let decoration = ScreenshotDecorator.exportStyle(settings.screenshotDecoration, for: shot.contour)
         guard decoration.isActive else { return shot }
         let image = ScreenshotDecorator.render(
             shot.image,

@@ -13,8 +13,9 @@ final class AnnotationCanvasView: NSView {
     /// so changing the rect rescales them automatically.
     var selectionRect: CGRect = .zero {
         didSet {
-            guard selectionRect != oldValue else { return }
-            needsDisplay = true
+            guard selectionRect != oldValue, !annotations.isEmpty || draft != nil else { return }
+            setNeedsDisplay(oldValue)
+            setNeedsDisplay(selectionRect)
         }
     }
 
@@ -28,9 +29,7 @@ final class AnnotationCanvasView: NSView {
         didSet { needsDisplay = true }
     }
 
-    /// Full-screen snapshot taken when the overlay opened. Only `.mosaic`
-    /// samples it; every other annotation is pure vector. `nil` means the
-    /// snapshot failed, and the canvas covers the redaction with an opaque fill.
+    /// Frozen screen pixels used for mosaic samples and highlighter blending.
     var mosaicBaseImage: CGImage? {
         didSet { needsDisplay = true }
     }
@@ -89,6 +88,7 @@ final class AnnotationCanvasView: NSView {
         // flip, which gives the renderer the y-down space it expects.
         context.saveGState()
         context.clip(to: selectionRect)
+        let markerBlend = drawMarkerBackdrop(in: context)
         context.translateBy(x: selectionRect.minX, y: selectionRect.maxY)
         context.scaleBy(x: 1, y: -1)
 
@@ -122,9 +122,47 @@ final class AnnotationCanvasView: NSView {
             in: context,
             renderSize: renderSize,
             scale: 1,
-            highlighterBlendMode: .normal,
+            highlighterBlendMode: markerBlend,
             mosaic: mosaic
         )
         context.restoreGState()
+    }
+
+    /// Multiply needs image pixels inside the canvas's own transparent layer.
+    /// Reuse the cached viewport and only paint beneath visible marker strokes.
+    private func drawMarkerBackdrop(in context: CGContext) -> CGBlendMode {
+        let image: CGImage
+        let frame: CGRect
+        if let selectionImage {
+            (image, frame) = (selectionImage, selectionRect)
+        } else if let recoveredRegion, recoveredRegion.rect == selectionRect {
+            (image, frame) = (recoveredRegion.image, selectionRect)
+        } else if let mosaicBaseImage {
+            (image, frame) = (mosaicBaseImage, bounds)
+        } else {
+            return .normal
+        }
+
+        let offset = scrollDocument.map { CGFloat($0.rows.lowerBound) / CGFloat(max(1, $0.rows.count)) } ?? 0
+        var inkBounds = CGRect.null
+        func include(_ stroke: Annotation, viewportOffset: CGFloat) {
+            guard stroke.tool == .highlighter, stroke.effectiveAlpha > 0 else { return }
+            let box = stroke.boundingRectNormalized
+            let rect = CGRect(x: selectionRect.minX + box.minX * selectionRect.width,
+                              y: selectionRect.maxY - (box.maxY - viewportOffset) * selectionRect.height,
+                              width: box.width * selectionRect.width,
+                              height: box.height * selectionRect.height)
+            let margin = stroke.effectiveLineWidth / 2 + 1
+            inkBounds = inkBounds.union(rect.insetBy(dx: -margin, dy: -margin).intersection(selectionRect))
+        }
+        for stroke in annotations { include(stroke, viewportOffset: offset) }
+        if let draft { include(draft, viewportOffset: 0) }
+        guard !inkBounds.isEmpty else { return .normal }
+
+        context.saveGState()
+        context.clip(to: inkBounds)
+        context.draw(image, in: frame)
+        context.restoreGState()
+        return .multiply
     }
 }

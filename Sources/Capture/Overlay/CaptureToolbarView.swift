@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 
 enum CaptureToolbarAction: String, CaseIterable {
     case copyKeeping
@@ -76,9 +77,7 @@ enum CaptureToolbarShadowLevel: Int, CaseIterable {
 
     var isEnabled: Bool { self != .none }
 
-    /// Classify a stored (enabled, size) pair back into a menu choice. The
-    /// defaults seed 12 pt with the toggle off, so an untouched install reads
-    /// 无阴影; turning the toggle on in 设置 reads 轻微.
+    /// Map custom slider sizes to the nearest toolbar preset.
     static func level(enabled: Bool, size: Double) -> CaptureToolbarShadowLevel {
         guard enabled else { return .none }
         switch size {
@@ -90,28 +89,28 @@ enum CaptureToolbarShadowLevel: Int, CaseIterable {
 }
 
 
-/// Unseen’s dark floating toolbar, with the capture and scrolling command order shared by the editors.
+/// Floating toolbar shared by the capture and scrolling editors.
 /// The drawing slots and their keyboard equivalents are independent of the screen scale.
 @MainActor
 final class CaptureToolbarView: NSView {
-    static let width: CGFloat = 526
     static let rowHeight: CGFloat = 40
-    static let cornerRadius: CGFloat = 10
-    static let buttonSize: CGFloat = 26
+    static let cornerRadius: CGFloat = 12
+    static let buttonSize: CGFloat = 31
     static let pitch: CGFloat = 32
-    static let compactTools: [AnnotationTool] = [.rectangle, .ellipse, .line, .arrow, .pencil, .mosaic, .text, .note, .highlighter]
     private static let legacyKey = "captureToolbarAuxRowVisible"
 
     var onToolSelected: ((AnnotationTool) -> Void)?
     var onUndo: (() -> Void)?
     var onRedo: (() -> Void)?
     var onStyle: (() -> Void)?
+    var onStyleChange: ((AnnotationStyle) -> Void)?
     var onAction: ((CaptureToolbarAction) -> Void)?
     var onStepSize: ((CGFloat) -> Void)?
     var onSizeChipTap: (() -> Void)?
     var onShadowLevelChanged: ((CaptureToolbarShadowLevel) -> Void)?
     var onCrosshairToggled: ((Bool) -> Void)?
     var onUserMoved: (() -> Void)?
+    var onControlClick: (() -> Void)?
 
     var isRecordingMode = false { didSet { needsLayout = true } }
     var isScrollingCapture = false { didSet { needsLayout = true } }
@@ -128,16 +127,31 @@ final class CaptureToolbarView: NSView {
     private var toolButtons: [AnnotationTool: CaptureToolbarToolButton] = [:]
     private var actionButtons: [CaptureToolbarAction: CaptureToolbarButton] = [:]
     private let undo = CaptureToolbarHistoryButton(isRedo: false)
-    private let more = CaptureToolbarIconButton(symbol: "chevron.down", label: "更多")
     private var helpPopover: NSPopover?
-    private let help = CaptureToolbarIconButton(symbol: "questionmark.circle", label: "长截图操作说明")
+    private let help = CaptureToolbarIconButton(symbol: "questionmark", label: "长截图操作说明")
 
-    init(offscreen: Bool) {
+    private let plate: CaptureToolbarPlate
+    private let offscreen: Bool
+    private(set) var styleBar: AnnotationStyleBar?
+    private var presentedStyle: AnnotationStyle?
+    private var styledTool: AnnotationTool?
+
+    init(offscreen: Bool, defaults: UserDefaults = .standard) {
+        plate = CaptureToolbarPlate(offscreen: offscreen)
+        self.offscreen = offscreen
         super.init(frame: .zero)
-        if !offscreen, UserDefaults.standard.object(forKey: Self.legacyKey) != nil {
-            UserDefaults.standard.removeObject(forKey: Self.legacyKey)
+        appearance = AppearanceRuntime.appearance
+        addSubview(plate)
+        if !offscreen {
+            NSWorkspace.shared.notificationCenter.addObserver(
+                self, selector: #selector(displayOptionsChanged),
+                name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil
+            )
         }
-        for tool in AnnotationToolbarLayout.visibleTools {
+        if !offscreen, defaults.object(forKey: Self.legacyKey) != nil {
+            defaults.removeObject(forKey: Self.legacyKey)
+        }
+        for tool in AnnotationTool.allCases {
             let button = CaptureToolbarToolButton(tool: tool)
             button.onTap = { [weak self] in
                 guard let self else { return }
@@ -156,12 +170,19 @@ final class CaptureToolbarView: NSView {
             addSubview(button)
         }
         undo.onTap = { [weak self] in self?.onUndo?() }
-        more.toolTip = "更多标注工具、导出和选区设置"
-        more.onTap = { [weak self] in self?.showMenu() }
+        if let pin = actionButtons[.pin] {
+            pin.setAccessibilityHelp("按下可贴图，也可打开更多截图操作。")
+            pin.setAccessibilityCustomActions([NSAccessibilityCustomAction(name: "更多截图操作") { [weak self, weak pin] in
+                guard let self, let pin, !pin.isHidden, self.window?.isVisible == true else { return false }
+                self.makeContextMenu().popUp(positioning: nil, at: CGPoint(x: pin.bounds.midX, y: pin.bounds.minY), in: pin)
+                return true
+            }])
+        }
         help.onTap = { [weak self] in self?.showHelp() }
         help.toolTip = "查看长截图操作说明"
-        for button in [undo, more, help] { addSubview(button) }
+        for button in [undo, help] { addSubview(button) }
         setToolShortcuts(settings: nil)
+        setCurrentTool(.move)
         setHistoryState(canUndo: false, canRedo: false)
         setAccessibilityRole(.toolbar)
         setAccessibilityLabel("截图工具栏")
@@ -178,6 +199,29 @@ final class CaptureToolbarView: NSView {
     func setCurrentTool(_ tool: AnnotationTool) {
         currentTool = tool
         for (candidate, button) in toolButtons { button.isSelected = candidate == tool }
+        needsLayout = true
+    }
+
+    func setAnnotationStyle(_ style: AnnotationStyle?) {
+        guard presentedStyle != style || (style != nil && styledTool != currentTool) else { return }
+        presentedStyle = style
+        styledTool = style == nil ? nil : currentTool
+        if let style {
+            let bar: AnnotationStyleBar
+            if let styleBar {
+                bar = styleBar
+            } else {
+                bar = AnnotationStyleBar(offscreen: offscreen)
+                bar.onChange = { [weak self] value in self?.onStyleChange?(value) }
+                addSubview(bar)
+                styleBar = bar
+            }
+            bar.configure(tool: currentTool, style: style)
+            bar.isHidden = false
+        } else {
+            styleBar?.dismissColorEditor()
+            styleBar?.isHidden = true
+        }
         needsLayout = true
     }
 
@@ -201,23 +245,12 @@ final class CaptureToolbarView: NSView {
     func resetUserOffset() { userOffset = .zero }
     func clearPointerHover() { for case let button as CaptureToolbarIconButton in subviews { button.isHovering = false } }
 
-    private var toolsOnStrip: [AnnotationTool] {
-        let tools = AnnotationToolbarLayout.visibleTools
-        let order = AnnotationToolbarLayout.order
-        let defaultOrder = order == AnnotationTool.allCases || order.map(\.rawValue) == AppSettings.defaultAnnotationToolOrder
-        let ranked = defaultOrder ? Self.compactTools.filter(tools.contains) + tools.filter { !Self.compactTools.contains($0) } : tools
-        var visible = Array(ranked.prefix(9))
-        if currentTool != .move, tools.contains(currentTool), !visible.contains(currentTool), !visible.isEmpty {
-            visible[visible.count - 1] = currentTool
-        }
-        return visible
-    }
-
     private var strip: [CaptureToolbarIconButton] {
         if isRecordingMode { return [.record, .cancel].compactMap { actionButtons[$0] } }
         if isScrollingCapture { return [.cancel, .ocr, .save, .copyClosing].compactMap { actionButtons[$0] } }
         let actions: [CaptureToolbarAction] = [.ocr, .cancel] + (canStartScroll ? [.scroll] : []) + [.save, .copyClosing]
-        return toolsOnStrip.compactMap { toolButtons[$0] } + [actionButtons[.pin], undo].compactMap { $0 } + actions.compactMap { actionButtons[$0] }
+        return AnnotationToolbarLayout.visibleTools.compactMap { toolButtons[$0] }
+            + [actionButtons[.pin], undo].compactMap { $0 } + actions.compactMap { actionButtons[$0] }
     }
 
     private var edgePadding: CGFloat { isScrollingCapture ? 5 : 7 }
@@ -233,21 +266,36 @@ final class CaptureToolbarView: NSView {
     }
 
     private var helpLane: CGFloat { isScrollingCapture ? 46 : 0 }
-    private var plateFrame: CGRect { CGRect(x: 0, y: 0, width: max(0, bounds.width - helpLane), height: bounds.height) }
-    var preferredSize: CGSize {
-        let plate = arrangement(width: Self.width).size
-        return CGSize(width: plate.width + helpLane, height: plate.height)
+    private struct ToolbarLayout {
+        let plate: CGRect
+        let accessory: CGRect
+        let size: CGSize
     }
-    var styleButtonFrame: CGRect? { toolButtons[currentTool].flatMap { $0.isHidden ? nil : $0.frame } ?? more.frame }
+
+    private func toolbarLayout(forWidth width: CGFloat) -> ToolbarLayout {
+        let availableWidth = max(Self.pitch + edgePadding * 2, width - helpLane)
+        let main = arrangement(width: availableWidth).size
+        // The secondary controls wrap inside the existing strip. The separate
+        // scrolling-help button occupies its own lane outside both plates.
+        let accessory = presentedStyle == nil ? CGSize.zero : (styleBar?.fittingSize(forWidth: main.width) ?? .zero)
+        let mainY = accessory.height > 0 ? accessory.height + 5 : 0
+        return ToolbarLayout(
+            plate: CGRect(x: 0, y: mainY, width: main.width, height: main.height),
+            accessory: CGRect(origin: .zero, size: accessory),
+            size: CGSize(width: main.width + helpLane, height: mainY + main.height)
+        )
+    }
+
+    var preferredSize: CGSize { toolbarLayout(forWidth: .infinity).size }
 
     func placement(for selection: CGRect, screenBounds: CGRect) -> CGRect {
         let margin: CGFloat = 4
-        let plate = arrangement(width: max(Self.pitch + 14, screenBounds.width - 2 * margin - helpLane)).size
-        let size = CGSize(width: plate.width + helpLane, height: plate.height)
+        let layout = toolbarLayout(forWidth: screenBounds.width - 2 * margin)
+        let size = layout.size
         let below = selection.minY - 10 - size.height
         let above = selection.maxY + 10
         let anchorY = below >= screenBounds.minY + margin || above + size.height > screenBounds.maxY - margin ? below : above
-        let x = min(max(selection.midX - plate.width / 2 + userOffset.width, screenBounds.minX + margin),
+        let x = min(max(selection.midX - layout.plate.midX + userOffset.width, screenBounds.minX + margin),
                     screenBounds.maxX - margin - size.width)
         let y = min(max(anchorY + userOffset.height, screenBounds.minY + margin), screenBounds.maxY - margin - size.height)
         return CGRect(origin: CGPoint(x: x, y: y), size: size)
@@ -255,7 +303,11 @@ final class CaptureToolbarView: NSView {
 
     override func layout() {
         super.layout()
-        for view in subviews { view.isHidden = true }
+        let geometry = toolbarLayout(forWidth: bounds.width)
+        let plateFrame = geometry.plate
+        plate.frame = plateFrame
+        styleBar?.frame = geometry.accessory
+        for case let button as CaptureToolbarIconButton in subviews { button.isHidden = true }
         let items = strip
         let layout = arrangement(width: plateFrame.width)
         for (index, button) in items.enumerated() {
@@ -263,38 +315,63 @@ final class CaptureToolbarView: NSView {
             let col = index % layout.columns
             let inRow = min(layout.columns, items.count - row * layout.columns)
             let centerX = plateFrame.midX + (CGFloat(col) - CGFloat(inRow - 1) / 2) * Self.pitch
-            let centerY = bounds.maxY - Self.rowHeight / 2 - CGFloat(row) * Self.pitch
-            button.frame = CGRect(x: centerX - 13, y: centerY - 13, width: 26, height: 26)
+            let centerY = plateFrame.maxY - Self.rowHeight / 2 - CGFloat(row) * Self.pitch
+            let side = Self.buttonSize
+            button.frame = CGRect(x: centerX - side / 2, y: centerY - side / 2, width: side, height: side)
             button.isHidden = false
-            if button === actionButtons[.pin] {
-                // The small menu arrow shares the pin's slot. Its hit region is separate.
-                button.frame.size.width = 21
-                button.frame.origin.x -= 2
-                more.frame = CGRect(x: button.frame.maxX, y: button.frame.minY, width: 11, height: 26)
-                more.isHidden = false
-            }
         }
         if isScrollingCapture {
             // Help is a separate round control to the right of the four commands.
-            help.frame = CGRect(x: plateFrame.maxX + 22, y: bounds.midY - 11, width: 22, height: 22)
+            help.frame = CGRect(x: plateFrame.maxX + 22, y: plateFrame.midY - 11, width: 22, height: 22)
             help.isHidden = false
             toolTip = "右键查看长截图操作说明"
-        } else { toolTip = nil }
-        needsDisplay = true
+        } else { toolTip = isRecordingMode ? nil : "右键打开更多截图操作" }
+        // A wrapped row starts cleanly, without an orphaned group divider.
+        plate.rim.dividers = items.indices.dropFirst().compactMap { index in
+            let button = items[index]
+            guard !isScrollingCapture, items[index - 1].frame.midY == button.frame.midY,
+                  button === actionButtons[.pin] || button === actionButtons[.ocr] else { return nil }
+            let x = (items[index - 1].frame.maxX + button.frame.minX) / 2
+            return plate.convert(CGRect(x: x - 0.5, y: button.frame.midY - 7, width: 1, height: 14), from: self)
+        }
     }
 
-    override func draw(_ dirtyRect: NSRect) {
-        let plate = NSBezierPath(roundedRect: plateFrame.insetBy(dx: 0.5, dy: 0.5), xRadius: Self.cornerRadius, yRadius: Self.cornerRadius)
-        NSColor(srgbRed: 0.105, green: 0.11, blue: 0.12, alpha: 0.96).setFill()
-        plate.fill()
-        NSColor(white: 1, alpha: 0.21).setStroke()
-        plate.lineWidth = 0.8
-        plate.stroke()
+    /// Leave the canvas below the separate help button clickable. The narrow gap
+    /// between plates belongs to the toolbar so the pointer can cross it continuously.
+    func containsControl(at point: CGPoint, padding: CGFloat = 0) -> Bool {
+        guard let styleBar, !styleBar.isHidden else {
+            return bounds.insetBy(dx: -padding, dy: -padding).contains(point)
+        }
+        if [plate, styleBar, help].contains(where: {
+            !$0.isHidden && $0.frame.insetBy(dx: -padding, dy: -padding).contains(point)
+        }) { return true }
+        let minX = max(plate.frame.minX, styleBar.frame.minX)
+        let maxX = min(plate.frame.maxX, styleBar.frame.maxX)
+        return point.x >= minX && point.x <= maxX
+            && point.y >= styleBar.frame.maxY && point.y <= plate.frame.minY
+    }
+
+    var chromeFrames: [CGRect] {
+        guard let styleBar, !styleBar.isHidden else { return [bounds] }
+        return [plate, styleBar, help].filter { !$0.isHidden }.map(\.frame)
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let local = convert(point, from: superview)
+        return containsControl(at: local) ? super.hitTest(point) : nil
+    }
+
+    @objc private func displayOptionsChanged() {
+        for case let button as CaptureToolbarIconButton in subviews { button.needsDisplay = true }
     }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override func mouseDown(with event: NSEvent) {
+        if event.modifierFlags.contains(.control) {
+            rightMouseDown(with: event)
+            return
+        }
         dragStart = event.locationInWindow
         initialOffset = userOffset
     }
@@ -328,7 +405,7 @@ final class CaptureToolbarView: NSView {
     }
 
     private var entries: [Entry] {
-        let tools = AnnotationToolbarLayout.visibleTools.filter { !toolsOnStrip.contains($0) }.map(Entry.tool)
+        let tools = AnnotationToolbarLayout.visibleTools.map(Entry.tool)
         return tools + (currentTool.supportsStyle ? [.style] : []) + [.redo, .action(.copyKeeping), .action(.pin), .action(.saveAs)]
             + (canStartScroll ? [.action(.scroll)] : []) + [.editSize, .step(true), .step(false), .crosshair, .reset]
     }
@@ -352,6 +429,7 @@ final class CaptureToolbarView: NSView {
         item.target = self
         item.representedObject = entry
         switch entry {
+        case .tool(let tool): item.state = currentTool == tool ? .on : .off
         case .crosshair: item.state = crosshairOn ? .on : .off
         case .shadow(let level): item.state = level == shadowLevel ? .on : .off
         case .redo: item.isEnabled = canRedo
@@ -361,16 +439,34 @@ final class CaptureToolbarView: NSView {
         return item
     }
 
-    private func showMenu() {
+    private func makeContextMenu() -> NSMenu {
         let menu = NSMenu()
+        menu.appearance = AppearanceRuntime.appearance
         menu.autoenablesItems = false
-        for entry in entries { menu.addItem(menuItem(entry)) }
+        let tools = NSMenu(title: "标注工具")
+        tools.appearance = AppearanceRuntime.appearance
+        for entry in entries {
+            if case .tool = entry { tools.addItem(menuItem(entry)) }
+            else { menu.addItem(menuItem(entry)) }
+        }
+        if tools.numberOfItems > 0 {
+            let group = NSMenuItem(title: tools.title, action: nil, keyEquivalent: "")
+            group.submenu = tools
+            menu.insertItem(group, at: 0)
+            menu.insertItem(.separator(), at: 1)
+        }
         let shadows = NSMenu(title: "导出阴影")
+        shadows.appearance = AppearanceRuntime.appearance
         for level in CaptureToolbarShadowLevel.allCases { shadows.addItem(menuItem(.shadow(level))) }
         let item = NSMenuItem(title: "导出阴影", action: nil, keyEquivalent: "")
         item.submenu = shadows
         menu.addItem(item)
-        menu.popUp(positioning: nil, at: CGPoint(x: more.frame.minX, y: more.frame.minY), in: self)
+        return menu
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        if event.modifierFlags.contains(.control) { onControlClick?() }
+        return isScrollingCapture || isRecordingMode ? nil : makeContextMenu()
     }
 
     @objc private func runMenuItem(_ sender: NSMenuItem) {
@@ -400,6 +496,7 @@ final class CaptureToolbarView: NSView {
         controller.view = content
         controller.preferredContentSize = content.fittingSize
         let popup = NSPopover()
+        popup.appearance = AppearanceRuntime.appearance
         popup.behavior = .transient
         popup.contentViewController = controller
         popup.show(relativeTo: help.bounds, of: help, preferredEdge: .maxY)
@@ -407,8 +504,9 @@ final class CaptureToolbarView: NSView {
     }
 
     override func rightMouseDown(with event: NSEvent) {
-        if isScrollingCapture { showHelp() }
-        else if !isRecordingMode { showMenu() }
+        if let menu = menu(for: event) {
+            NSMenu.popUpContextMenu(menu, with: event, for: self)
+        } else if isScrollingCapture { showHelp() }
     }
 
     // Stable inspection points for event routing and the pixel regression suite.
@@ -423,7 +521,6 @@ final class CaptureToolbarView: NSView {
     var visibleHistoryCountForTesting: Int { historyButtonFramesForTesting().count }
     var canUndoForTesting: Bool { canUndo }
     var canRedoForTesting: Bool { canRedo }
-    var moreButtonFrame: CGRect { more.frame }
     var userOffsetForTesting: CGSize { userOffset }
     var shadowLevelForTesting: CaptureToolbarShadowLevel { shadowLevel }
     var isCrosshairOnForTesting: Bool { crosshairOn }
@@ -440,8 +537,75 @@ final class CaptureToolbarView: NSView {
     func setToolHoverForTesting(_ tool: AnnotationTool, hovering: Bool) { toolButtons[tool]?.isHovering = hovering }
 }
 
+/// The decorative views never take a click away from a button or a drag on the plate.
+@MainActor
+final class CaptureToolbarPlate: NSView {
+    let rim: CaptureToolbarRim
+    private let material: GlassSurfaceContainer?
+
+    init(offscreen: Bool) {
+        rim = CaptureToolbarRim(frame: .zero)
+        material = offscreen ? nil : GlassSurfaceContainer(frame: .zero)
+        super.init(frame: .zero)
+        if let material { addSubview(material) }
+        addSubview(rim)
+        for view in subviews { view.autoresizingMask = [.width, .height] }
+        setAccessibilityElement(false)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        configureMaterial()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        configureMaterial()
+    }
+
+    private func configureMaterial() {
+        guard let material else { return }
+        material.isHidden = window == nil
+        rim.drawsFallback = material.isHidden
+        guard !material.isHidden else { return }
+        material.configure(
+            cornerRadius: CaptureToolbarView.cornerRadius, style: .regular,
+            interactive: false, tint: nil,
+            backgroundStyle: .liquidGlass, blending: .withinWindow
+        )
+    }
+}
+
+@MainActor
+final class CaptureToolbarRim: NSView {
+    var dividers: [CGRect] = [] { didSet { if oldValue != dividers { needsDisplay = true } } }
+    var drawsFallback = true { didSet { if oldValue != drawsFallback { needsDisplay = true } } }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let path = NSBezierPath(cgPath: RoundedRectangle(cornerRadius: CaptureToolbarView.cornerRadius, style: .continuous)
+            .path(in: bounds.insetBy(dx: 0.5, dy: 0.5)).cgPath)
+        if drawsFallback {
+            NSColor.windowBackgroundColor.withAlphaComponent(0.90).setFill()
+            path.fill()
+        }
+        let edge = NSColor.labelColor.withAlphaComponent(0.18)
+        edge.setStroke()
+        path.lineWidth = 1
+        path.stroke()
+        edge.setFill()
+        for divider in dividers { divider.fill() }
+    }
+}
+
 @MainActor
 class CaptureToolbarIconButton: NSControl {
+    private static let highlightRadius: CGFloat = 10
+    private var highlightRect: CGRect { bounds.insetBy(dx: 0.5, dy: 0.5) }
     let symbol: String
     let label: String
     var onTap: (() -> Void)?
@@ -449,6 +613,7 @@ class CaptureToolbarIconButton: NSControl {
     var isSelected = false {
         didSet { setAccessibilityValue(isSelected ? 1 : 0); needsDisplay = true }
     }
+    var showsToolSelection: Bool { false }
     var isHovering = false { didSet { needsDisplay = true } }
     private var pressed = false { didSet { needsDisplay = true } }
     override var isEnabled: Bool {
@@ -480,109 +645,145 @@ class CaptureToolbarIconButton: NSControl {
     }
     override func mouseEntered(with event: NSEvent) { isHovering = true }
     override func mouseExited(with event: NSEvent) { isHovering = false }
-    override func mouseDown(with event: NSEvent) { pressed = true }
+    override func mouseDown(with event: NSEvent) {
+        if event.modifierFlags.contains(.control) { rightMouseDown(with: event) }
+        else { pressed = true }
+    }
     override func mouseUp(with event: NSEvent) {
         guard pressed else { return }
         pressed = false
         if bounds.contains(convert(event.locationInWindow, from: nil)) { _ = accessibilityPerformPress() }
     }
+    override func menu(for event: NSEvent) -> NSMenu? {
+        onRightClick == nil ? superview?.menu(for: event) : nil
+    }
     override func rightMouseDown(with event: NSEvent) {
-        if let onRightClick { onRightClick() }
-        else { superview?.rightMouseDown(with: event) }
+        if let onRightClick {
+            if event.modifierFlags.contains(.control) { (superview as? CaptureToolbarView)?.onControlClick?() }
+            onRightClick()
+        } else { superview?.rightMouseDown(with: event) }
     }
     override func draw(_ dirtyRect: NSRect) {
-        guard let cg = NSGraphicsContext.current?.cgContext else { return }
-        if symbol == "questionmark.circle" {
-            NSColor(white: 0.12, alpha: 0.96).setFill()
-            NSBezierPath(ovalIn: bounds.insetBy(dx: 1, dy: 1)).fill()
-        } else if symbol == "checkmark" || isSelected || isHovering || pressed {
-            let blue = NSColor(srgbRed: 0.12, green: 0.48, blue: 0.98, alpha: 1)
-            let fill: NSColor = symbol == "checkmark" ? blue
-                : (isSelected ? blue.withAlphaComponent(0.26) : .white.withAlphaComponent(pressed ? 0.23 : 0.12))
-            fill.setFill()
-            let shape = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 5.5, yRadius: 5.5)
+        let highlighted = isEnabled && (isHovering || pressed)
+        let isHelp = symbol == "questionmark"
+        let drawsHighlight = highlighted || showsToolSelection
+        let shape = isHelp
+            ? NSBezierPath(ovalIn: bounds.insetBy(dx: 1, dy: 1))
+            : NSBezierPath(cgPath: RoundedRectangle(cornerRadius: Self.highlightRadius, style: .continuous)
+                .path(in: highlightRect).cgPath)
+        let labelColor = NSColor.labelColor
+        if isHelp {
+            NSColor.windowBackgroundColor.withAlphaComponent(0.90).setFill()
             shape.fill()
-            if isSelected {
-                blue.withAlphaComponent(0.85).setStroke()
-                shape.lineWidth = 0.9
-                shape.stroke()
+        }
+        if drawsHighlight || isHelp {
+            let workspace = NSWorkspace.shared
+            if drawsHighlight {
+                let opacity = pressed ? ToolbarInk.hoverFill * 1.25
+                    : highlighted ? ToolbarInk.hoverFill : ToolbarInk.capsuleRestingFill
+                let fill = workspace.accessibilityDisplayShouldReduceTransparency
+                    ? NSColor.windowBackgroundColor.blended(withFraction: opacity, of: labelColor) ?? .windowBackgroundColor
+                    : labelColor.withAlphaComponent(opacity)
+                fill.setFill()
+                shape.fill()
             }
+            let stroke = highlighted ? ToolbarInk.hoverStroke
+                : isHelp ? ToolbarInk.capsuleActiveStroke : ToolbarInk.capsuleRestingStroke
+            let contrast = workspace.accessibilityDisplayShouldIncreaseContrast
+            labelColor.withAlphaComponent(contrast ? max(0.4, stroke) : stroke).setStroke()
+            shape.lineWidth = contrast ? 1.5 : 1
+            shape.stroke()
         }
-        let ink = NSColor(white: 1, alpha: isEnabled ? 0.95 : 0.32)
-        ink.setFill()
-        ink.setStroke()
-        cg.saveGState()
-        cg.translateBy(x: bounds.midX - 10, y: bounds.midY - 10)
-        let path = NSBezierPath()
-        path.lineWidth = 1.15
-        path.lineCapStyle = .round
-        path.lineJoinStyle = .round
-        func line(_ from: CGPoint, _ to: CGPoint) { path.move(to: from); path.line(to: to) }
-        func polygon(_ points: [CGPoint]) {
-            guard let first = points.first else { return }
-            path.move(to: first)
-            for point in points.dropFirst() { path.line(to: point) }
-            path.close()
-        }
-        func square(_ x: CGFloat, _ y: CGFloat, _ width: CGFloat, _ height: CGFloat) -> CGRect {
-            CGRect(x: x, y: y, width: width, height: height)
-        }
-        switch symbol {
-        case "rectangle": path.appendRect(square(4, 4, 12, 12)); path.stroke()
-        case "circle": path.appendOval(in: square(3.5, 3.5, 13, 13)); path.stroke()
-        case "line.diagonal": line(.init(x: 4,y: 4), .init(x: 16,y: 16)); path.stroke()
-        case "arrow.up.right":
-            polygon([.init(x: 2.5,y: 2.5), .init(x: 12,y: 14), .init(x: 8,y: 14),
-                     .init(x: 17,y: 17), .init(x: 15,y: 9), .init(x: 13,y: 12)])
-            path.fill()
-        case "scribble":
-            polygon([.init(x: 3.5,y: 3.5), .init(x: 7,y: 3.5), .init(x: 17,y: 13.5),
-                     .init(x: 13.5,y: 17), .init(x: 3.5,y: 7)]); path.stroke()
-        case "squareshape.split.2x2":
-            path.appendRect(square(4, 4, 12, 12)); path.stroke()
-            square(4, 4, 6, 6).fill(); square(10, 10, 6, 6).fill()
-        case "text.cursor":
-            path.move(to: .init(x: 4,y: 3.5)); path.line(to: .init(x: 10,y: 17)); path.line(to: .init(x: 16,y: 3.5))
-            line(.init(x: 6.3,y: 8), .init(x: 13.7,y: 8)); path.stroke()
-        case "note.text", "number.circle":
-            path.appendOval(in: square(2.5, 2.5, 15, 15)); path.stroke()
-            drawText("1", ink: ink, size: 12, weight: .bold)
-        case "highlighter":
-            path.appendRect(square(4,4,12,12)); path.appendRect(square(7,7,6,6)); path.stroke()
-        case "OCR":
-            NSBezierPath(roundedRect: square(0.5,3.5,19,13), xRadius: 2.4, yRadius: 2.4).fill()
-            drawText("OCR", ink: NSColor(white: 0.12, alpha: 1), size: 7.2, weight: .heavy)
-        case "xmark":
-            line(.init(x: 4,y: 4), .init(x: 16,y: 16)); line(.init(x: 4,y: 16), .init(x: 16,y: 4)); path.stroke()
-        case "checkmark":
-            path.move(to: .init(x: 2.5,y: 10)); path.line(to: .init(x: 8.5,y: 3.5)); path.line(to: .init(x: 17.5,y: 17)); path.stroke()
-        case "square.and.arrow.down":
-            path.move(to: .init(x: 3,y: 7)); path.line(to: .init(x: 3,y: 4)); path.line(to: .init(x: 17,y: 4)); path.line(to: .init(x: 17,y: 7))
-            line(.init(x: 10,y: 17), .init(x: 10,y: 7)); path.move(to: .init(x: 7.5,y: 9.5)); path.line(to: .init(x: 10,y: 7)); path.line(to: .init(x: 12.5,y: 9.5)); path.stroke()
-        case "arrow.up.and.down.square":
-            path.appendRoundedRect(square(6.5,5.5,7,9), xRadius: 1, yRadius: 1)
-            path.move(to: .init(x: 7,y: 16)); path.line(to: .init(x: 10,y: 18)); path.line(to: .init(x: 13,y: 16))
-            path.move(to: .init(x: 7,y: 4)); path.line(to: .init(x: 10,y: 2)); path.line(to: .init(x: 13,y: 4)); path.stroke()
-        case "chevron.down":
-            path.move(to: .init(x: 7,y: 11.5)); path.line(to: .init(x: 10,y: 8.5)); path.line(to: .init(x: 13,y: 11.5)); path.stroke()
-        case "questionmark.circle": drawText("?", ink: ink, size: 14, weight: .semibold)
-        default:
-            let template = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
-            let config = NSImage.SymbolConfiguration(pointSize: 14, weight: .regular).applying(.init(paletteColors: [ink]))
-            if let image = template?.withSymbolConfiguration(config) {
-                let size = image.size
-                let ratio = min(17 / max(1, size.width), 17 / max(1, size.height))
-                let rect = square(10 - size.width*ratio/2, 10 - size.height*ratio/2, size.width*ratio, size.height*ratio)
-                image.draw(in: rect)
-            }
-        }
-        cg.restoreGState()
+
+        let alpha: CGFloat = isEnabled ? (highlighted ? 1 : 0.85) : 0.32
+        CaptureToolbarGlyph(symbol: symbol, emphasized: showsToolSelection)
+            .draw(at: CGPoint(x: bounds.midX, y: bounds.midY), color: labelColor, opacity: alpha)
     }
-    private func drawText(_ value: String, ink: NSColor, size: CGFloat, weight: NSFont.Weight) {
-        let attributes: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: size, weight: weight), .foregroundColor: ink]
-        let label = value as NSString
-        let extent = label.size(withAttributes: attributes)
-        label.draw(at: CGPoint(x: 10 - extent.width / 2, y: 10 - extent.height / 2), withAttributes: attributes)
+}
+
+@MainActor
+private struct CaptureToolbarGlyph: Hashable {
+    let symbol: String
+    let emphasized: Bool
+    private struct Artwork {
+        let mask: CGImage
+        let frame: CGRect
+    }
+
+    private static var cache: [Self: Artwork] = [:]
+
+    func draw(at center: CGPoint, color: NSColor, opacity: CGFloat) {
+        guard let context = NSGraphicsContext.current?.cgContext else { return }
+        let artwork: Artwork
+        if let cached = Self.cache[self] {
+            artwork = cached
+        } else {
+            let configuration = NSImage.SymbolConfiguration(pointSize: 13, weight: emphasized ? .semibold : .medium)
+                .applying(.init(paletteColors: [.white]))
+            guard let image = CaptureToolbarSymbols.image(for: symbol)
+                    ?? NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?.withSymbolConfiguration(configuration),
+                  let measured = makeArtwork(from: image) else { return }
+            artwork = measured
+            Self.cache[self] = measured
+        }
+
+        let frame = artwork.frame.offsetBy(dx: center.x, dy: center.y)
+        context.saveGState()
+        context.interpolationQuality = .high
+        context.clip(to: frame, mask: artwork.mask)
+        color.withAlphaComponent(opacity).setFill()
+        frame.fill()
+        context.restoreGState()
+    }
+
+    /// A symbol's font box includes transparent bearings. Measure its actual ink once,
+    /// then use that same high-resolution mask to draw at both standard and Retina scales.
+    private func makeArtwork(from icon: NSImage) -> Artwork? {
+        let sampleScale: CGFloat = 6
+        let width = Int(ceil(icon.size.width * sampleScale))
+        let height = Int(ceil(icon.size.height * sampleScale))
+        guard width > 0, height > 0,
+              let bitmap = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                                     bytesPerRow: 4 * width, space: CGColorSpaceCreateDeviceRGB(),
+                                     bitmapInfo: CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue),
+              let pixels = bitmap.data?.assumingMemoryBound(to: UInt8.self),
+              let matte = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                                    bytesPerRow: width, space: CGColorSpaceCreateDeviceGray(),
+                                    bitmapInfo: CGImageAlphaInfo.none.rawValue),
+              let alpha = matte.data?.assumingMemoryBound(to: UInt8.self) else { return nil }
+        bitmap.clear(CGRect(x: 0, y: 0, width: width, height: height))
+        bitmap.scaleBy(x: sampleScale, y: sampleScale)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: bitmap, flipped: false)
+        icon.draw(in: CGRect(origin: .zero, size: icon.size), from: .zero, operation: .sourceOver, fraction: 1)
+        NSGraphicsContext.restoreGraphicsState()
+
+        var left = width, right = 0, top = height, bottom = 0
+        var coverage = 0, weightedRow = 0
+        for row in 0..<height {
+            for x in 0..<width {
+                let index = row * width + x
+                alpha[index] = pixels[index * 4 + 3]
+                let value = Int(alpha[index])
+                guard value >= 16 else { continue }
+                left = min(left, x)
+                right = max(right, x + 1)
+                top = min(top, row)
+                bottom = max(bottom, row + 1)
+                coverage += value
+                weightedRow += row * value
+            }
+        }
+        guard coverage > 0, let mask = matte.makeImage() else { return nil }
+        let ink = CGRect(x: left, y: height - bottom, width: right - left, height: bottom - top)
+        let pointsPerPixel = min(14 / ink.height, 24 / ink.width)
+        let massY = CGFloat(height) - CGFloat(weightedRow) / CGFloat(coverage) - 0.5
+        // A tray carries most of its ink at the bottom. Temper the correction so
+        // even markedly asymmetric symbols still share the row's top and bottom edges.
+        let opticalOffset = max(-0.85, min(0.85, (massY - ink.midY) * pointsPerPixel * 0.7))
+        let frame = CGRect(x: -ink.midX * pointsPerPixel, y: -ink.midY * pointsPerPixel - opticalOffset,
+                           width: CGFloat(width) * pointsPerPixel, height: CGFloat(height) * pointsPerPixel)
+        return Artwork(mask: mask, frame: frame)
     }
 }
 
@@ -590,10 +791,10 @@ final class CaptureToolbarButton: CaptureToolbarIconButton {
     let toolbarAction: CaptureToolbarAction
     init(action: CaptureToolbarAction) {
         toolbarAction = action
-        super.init(symbol: action == .ocr ? "OCR" : (action == .pin ? "pin.fill" : action.symbol), label: action.label)
+        super.init(symbol: action.symbol, label: action.label)
         if action == .copyClosing { toolTip = "完成并拷贝  空格" }
         if action == .save { toolTip = "保存  ↩" }
-        if action == .pin { toolTip = "贴图  T" }
+        if action == .pin { toolTip = "贴图  T · 右键打开更多截图操作" }
         if action == .scroll { toolTip = "长截图  S" }
     }
     @available(*, unavailable)
@@ -602,6 +803,9 @@ final class CaptureToolbarButton: CaptureToolbarIconButton {
 
 final class CaptureToolbarToolButton: CaptureToolbarIconButton {
     let tool: AnnotationTool
+    // Move is the neutral editing mode. Only an active drawing tool latches its highlight.
+    override var showsToolSelection: Bool { isSelected && tool != .move }
+
     init(tool: AnnotationTool) {
         self.tool = tool
         super.init(symbol: tool.symbol, label: tool.title)

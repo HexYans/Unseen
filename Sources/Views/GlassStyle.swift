@@ -12,7 +12,7 @@ import SwiftUI
 @MainActor
 enum AppearanceRuntime {
     static var useGlass = true
-    static var colorScheme: ColorScheme?
+    static let appearance = NSAppearance(named: .darkAqua)!
     /// When true every glyph is grey and the selection is the only colour.
     static var monochromeIcons = true
     /// Mirrors 外观 → 背景. Glass surfaces read it while they are built, so the
@@ -46,28 +46,15 @@ extension View {
 /// The two user-tunable numbers behind the glass washes.
 ///
 /// 外观 → 主题 → **背景不透明度** writes `AppSettings.glassOpacity` and drives
-/// *the window's own layer only* (`LiquidGlassWash` / `windowWash(for:)`).
+/// *the window's own layer only* (`LiquidGlassWash` / `windowWashDark`).
 /// **板块不透明度** writes `AppSettings.panelOpacity` and drives the three
 /// vertical column cards — their coat, their depth plate and the grouped slabs
 /// and list insets nested inside them (`GlassWash.fill`).
-///
-/// 2026-10-25: this used to be **one** number for both layers. The owner asked
-/// for two sliders ("一个控制背景，一个控制三个板块"), so the value split and the
-/// panel layer moved onto `panelWash`. The split is a *pure* re-parameterisation
-/// at the default: `panelWash` uses the same reference wash and the same tier
-/// numbers as before, so the shipped 8 % reproduces the pre-split card stack to
-/// the pixel (coat 0.06 × 0.08/0.15 = 0.032, plate 4.5 % / 8 %) — an untouched
-/// install looks exactly like it did.
 ///
 /// **The numbers are opacities, not transparencies**: larger = more coat =
 /// more opaque. Both sliders span 0.00–1.00; the middle of the old 0.05–0.40
 /// range is still exactly what it looked like before, which is why existing
 /// preferences need no migration.
-///
-/// The window value is the **dark-appearance window wash**; the light appearance
-/// keeps the original 0.04 : 0.15 ratio, so 浅色 is always fainter than 深色. The
-/// wash tiers keep their original relative order too (0.06 card / 0.20 slab /
-/// 0.10 inset) because they scale by the same factor on the panel slider.
 ///
 /// The two layers never read each other's number. Moving 背景不透明度 cannot
 /// change the panel alphas, and moving 板块不透明度 cannot change the window
@@ -90,46 +77,13 @@ final class GlassOpacityRuntime {
     /// dark-appearance window wash — which is why an existing preference keeps
     /// its look and never needs migrating.
     static let range: ClosedRange<Double> = 0.0...1.0
-    /// The shipped recipe's dark-mode window wash (f00e22f). Everything else is
-    /// expressed relative to it, so the *stored number* always means "dark
-    /// window wash" and the tiers keep their ratio.
-    ///
-    /// 2026-10-24: 0.15 → 0.08. The slider now spans 0–1, so the default had to
-    /// move with it: the owner asked for a visibly thinner glass, and 0.08 is
-    /// just under half the old wash. Measured over a vivid photo backdrop
-    /// (2026-10-24, "behind the window" probe): the empty card ground moves
-    /// 99.8 → 110.9 in 深色 and 210.9 → 207.1 in 浅色, and white body ink on the
-    /// new ground still measures 5.0:1 深色 / 9.3:1 浅色 (`darkScrim` holds the
-    /// floor; it is not scaled).
-    ///
-    /// 2026-10-25: this number is now **only** the window wash. The `GlassWash`
-    /// tiers used to scale with it (card 0.28 → 0.149, slab 0.107, inset 0.053
-    /// at 8 %); they scale with `panelDefaultValue` instead, at the identical
-    /// factor, so the shipped look did not move.
-    static let defaultValue: Double = 0.08
-    /// 板块不透明度's default. **Deliberately equal to `defaultValue`**, because
-    /// the panel tiers were authored on the same `referenceWash` scale as the
-    /// window's: at 8 % the card coat is 0.06 × (0.08 / 0.15) = 0.032 and the
-    /// plate is its authored 4.5 % / 8 %, which is exactly the pre-split card
-    /// stack. Splitting the one slider into two therefore changes nothing until
-    /// the user moves something — the owner's requirement was "拆分后默认状态
-    /// 下三栏看起来和现在一样".
-    static let panelDefaultValue: Double = 0.08
-    /// The wash the `GlassWash` tiers were authored against (f00e22f), and the
-    /// fixed anchor for `washScale` — deliberately **not** `defaultValue`.
-    ///
-    /// Normalising by the default was the first version of this and it was
-    /// wrong: `0.08 / 0.08` is 1.0, so moving the default down thinned only the
-    /// window and left every column at full tint. The tier numbers below *are*
-    /// the 0.15 recipe, so 0.15 has to stay the divisor for a lower default to
-    /// mean "the whole recipe got thinner" (0.08 → scale 0.533 → card 0.149,
-    /// slab 0.107, inset 0.053). It also keeps the slider honest: 0.15 still
-    /// reproduces the old approved look exactly.
+    static let defaultValue: Double = 0
+    static let panelDefaultValue: Double = 0.05
+
+    /// The reference opacities calibrate the renderer independently of the
+    /// factory slider positions, so a saved slider value retains its look.
     static let referenceWash: Double = 0.15
-    /// The light wash at the default: the recipe's 0.04 : 0.15 ratio, kept so
-    /// 浅色 stays fainter than 深色 and both move with the same slider. That
-    /// ratio (×0.2667) is what `windowWash(for:)` applies.
-    static let defaultLightWash: Double = 0.0213
+    private static let referencePanelPlate: Double = 0.08
 
     private(set) var windowWashDark: Double = defaultValue
     /// 板块不透明度, i.e. the panel layer's wash. Same units and same
@@ -138,22 +92,13 @@ final class GlassOpacityRuntime {
     /// the other's number.
     private(set) var panelWash: Double = panelDefaultValue
 
-    /// Multiplier applied to the window wash: 0.533 at the default,
-    /// 1.0 at the 0.15 recipe.
+    /// Multiplier applied to the window wash, reaching 1 at the 0.15 reference.
     var washScale: Double { windowWashDark / Self.referenceWash }
 
     /// Multiplier applied to every `GlassWash` tier — the column coat, the
-    /// grouped slabs and the list insets: 0 at 0 %, 0.533 at the shipped 8 %
-    /// default (the pre-split number), and **capped at 1** above 15 %.
+    /// grouped slabs and list insets, capped at 1 above 15 %.
     ///
-    /// The cap is what keeps 板块不透明度 honest at the top of its range. These
-    /// tiers are `windowBackgroundColor` — *white* in 浅色 — so scaling them
-    /// without a ceiling turned the columns into white sheets at 100 % (measured
-    /// on the 0.5 grey backdrop: the list area read 199 where the card border
-    /// read 148, i.e. the panel got *lighter* than its own ground). The coat is
-    /// the nap, not the depth: it stops growing at the 0.15 recipe and the plate
-    /// below carries the rest of the range, so every step of the slider deepens
-    /// the card instead of bleaching it.
+    /// Above the reference value, the depth plate carries the rest of the range.
     var panelScale: Double { min(1, panelWash / Self.referenceWash) }
 
     /// Multiplier for the column depth plate — the black floor under a column.
@@ -163,23 +108,10 @@ final class GlassOpacityRuntime {
     /// slider as well ("把这个固定 plate 也交给 `panelOpacity` 控制，否则 0% 仍然
     /// 清不掉"), so 0 % → no plate at all.
     ///
-    /// It is normalised by `panelDefaultValue`, **not** by `referenceWash`:
-    /// 1.0 at the shipped 8 % means the authored 4.5 % / 8 % plate is untouched
-    /// by the split, and the top of the slider deepens it — 12.5× at 100 % turns
-    /// the authored plate into 56 % black in 浅色 and a fully opaque plate in
-    /// 深色 (the alpha itself is clamped at 1 in `columnPlateColor`, because a
-    /// plate cannot be more than opaque). Because `panelScale` stops at the 0.15
-    /// recipe, this plate is the only tier still moving above 15 %: every
-    /// remaining step of the slider deepens the columns.
+    /// At 8 % the plate has its authored alpha. Values above the coat's
+    /// 15 % ceiling continue deepening the plate.
     var panelPlateScale: Double {
-        max(0, panelWash / Self.panelDefaultValue)
-    }
-
-    /// Window-background wash for the current appearance.
-    func windowWash(for scheme: ColorScheme) -> Double {
-        scheme == .dark
-            ? windowWashDark
-            : windowWashDark * (Self.defaultLightWash / Self.defaultValue)
+        max(0, panelWash / Self.referencePanelPlate)
     }
 
     func apply(_ value: Double) {
@@ -197,62 +129,12 @@ final class GlassOpacityRuntime {
     }
 }
 
-/// The neutral base coat drawn inside a glass surface.
-///
-/// The glass is a sampling layer, so on its own the wallpaper runs straight
-/// through the list text. Each tier lays a translucent copy of the window
-/// background colour over it — off-white in Aqua, near-black in Dark Aqua — so
-/// contrast rises in both appearances without turning the card opaque. A
-/// label-colour tint (the old 2–3 % `Color.primary`) would do the opposite:
-/// it tracks the text colour, so it closes the contrast gap it should open.
+/// Coats and legibility floors for dark glass surfaces.
 enum GlassWash {
-    /// The five window columns (`floatingCard`), closest to the wallpaper.
-    ///
-    /// 2026-10-25 history, in order, because each step fixed the previous one:
-    ///
-    /// 1. 0.28 → 0.10. The card's flat plate was resolving
-    ///    `windowBackgroundColor` in the *process* appearance (dark, because the
-    ///    system is dark) while the window was forced 浅色, so a near-black 20 %
-    ///    plate was painted inside a light window and the columns measured
-    ///    −15.6 RGB. Fixing the appearance and thinning the coat to 0.10 plus a
-    ///    6 % plate brought them to +6.4 at 8 % and +4.4 at 0 % — the "three
-    ///    blocks vanished" report.
-    /// 2. This revision: **middle ground**. The plate is no longer a copy of the
-    ///    window background (which is white in 浅色, so it *lifted* the card);
-    ///    it is a fixed black depth wash, and the scalable coat is 0.06 instead
-    ///    of 0.10 so the slider's white coat cannot cancel the depth it sits
-    ///    on. Measured card − window ΔRGB, over a controlled 0.5 grey backdrop:
-    ///    **−6.8 / −7.8** (浅色 8 % / 0 %) and **−6.5 / −5.5** (深色 8 % / 0 %).
-    /// 3. 2026-10-25 (two sliders): the tiers below are **板块不透明度**'s, not
-    ///    背景不透明度's — `GlassWash.fill` scales them by
-    ///    `GlassOpacityRuntime.panelScale`. The numbers themselves did not move,
-    ///    so at the panel default (8 %, the same normalisation) the card stack is
-    ///    bit-for-bit what step 2 measured. The plate is no longer exempt from
-    ///    the slider (see `columnPlate`), which is what lets 0 % actually erase
-    ///    the card.
     static let card: Double = 0.06
-    /// The depth plate under a column: the card's material floor, and — since
-    /// 2026-10-25 — part of the **板块不透明度** layer.
-    ///
-    /// It used to be a fixed number, independent of any slider ("0 % 仍然清不掉"
-    /// was the consequence). The owner asked for it to follow 板块不透明度 too,
-    /// so the runtime multiplies it by `panelPlateScale`: 0 at 0 %, 1× at the
-    /// shipped 8 % default (these authored values), and up to 4.5 % → 56 % /
-    /// 8 % → opaque toward 100 %, where the columns read as solid cards.
-    ///
-    /// A black wash rather than `windowBackgroundColor` on purpose: in 浅色 the
-    /// window background is pure white, so a "window-coloured" plate made the
-    /// column *lighter* than the window and the three blocks disappeared. Black
-    /// is the only tint that reads as depth in both appearances. It also has to
-    /// carry the top of the panel range: the coat is `windowBackgroundColor`
-    /// (*white* in 浅色), so a coat-only recipe would bleach the columns out
-    /// instead of deepening them at 100 %.
-    static let columnPlateDark: Double = 0.08
-    static let columnPlateLight: Double = 0.045
+    /// Multiplied by the panel slider's scale before being applied to a column.
+    static let columnPlate: Double = 0.08
 
-    static func columnPlate(dark: Bool) -> Double {
-        dark ? columnPlateDark : columnPlateLight
-    }
     /// Grouped slabs nested inside a page.
     static let slab: Double = 0.20
     /// A content area inside a card (history list, preview pane).
@@ -277,7 +159,7 @@ enum GlassWash {
     /// `#8b` raw glass) white ink reads 4.95:1, down from 5.25:1 but still
     /// above 4.5:1.
     ///
-    /// The 4.5 guarantee is *for the shipped 8 % default and brighter pages*,
+    /// The 4.5 guarantee is *for the measured 8 % setting and brighter pages*,
     /// not for every reachable state: at 0 % the glass is fully clear, so
     /// contrast is whatever the wallpaper gives (4.2–4.9:1 on that vivid
     /// photo). A floor high enough to fix that would make the slider's
@@ -288,47 +170,13 @@ enum GlassWash {
     /// so the floor survives the most transparent setting.
     static let darkScrim: Double = 0.48
 
-    /// The legibility floor for a plate that floats over **arbitrary in-window
-    /// content** — the pinned-image toolbar, whose backdrop is whatever picture
-    /// the user pinned rather than the window's own glass.
-    ///
-    /// The window recipe can get away without a light floor because the window
-    /// background is opaque; a plate over a photograph cannot. Measured on the
-    /// pinned toolbar at 2×, median of the plate's interior, on a **pure black**
-    /// and a **pure white** picture (the worst case for each ink colour; the
-    /// original 6.0 / 5.0 were taken on a near-black and a "white page" picture,
-    /// which are gentler than these):
-    ///
-    /// * 浅色, black picture: 0.35 of white leaves the plate at #808080, where
-    ///   black `.primary` ink is **5.3:1**; 0.42 lifts it to #8b8b8b and
-    ///   **6.2:1**. On a white picture the plate is already #f2f2f2 and stays
-    ///   there (#f1f1f1 measured) — white-plus-white cannot get brighter.
-    /// * 深色, white picture: 0.62 of near-black leaves the plate at #6f6f6f,
-    ///   where white `.primary` ink is **5.0:1**; 0.59 lifts it to #747474 and
-    ///   **4.7:1**. The plate moves about five levels per 0.03 of alpha here, so
-    ///   the next hundredth down (0.58) sits on the 4.5 line; 0.59 keeps a small
-    ///   margin and is the last step that still promises 4.5:1.
-    ///
-    /// 深色 needs the larger number because its ink is white: white-on-bright
-    /// loses contrast faster than black-on-dark, and the two ends are tuned
-    /// independently for that reason, not for symmetry.
-    ///
-    /// 2026-10-25 (owner: the toolbar plate is "有点暗"): the two ends move in
-    /// **opposite directions**, because the floor is the appearance's window
-    /// background — near-black in 深色, white in 浅色. Lowering the 深色 alpha
-    /// makes its plate brighter (0.62 → 0.59). Lowering the 浅色 alpha would do
-    /// the opposite: it *removes* white and darkens the plate, so that end went
-    /// **up** (0.35 → 0.42) to answer the same request. "Brighter" and "more
-    /// transparent" are not both available in 浅色 over a dark picture; the owner
-    /// asked for brighter, so the plate trades a little transmission for it.
-    static func plateFloor(dark: Bool) -> Double {
-        dark ? 0.59 : 0.42
-    }
+    /// Keeps white toolbar controls legible above bright image content.
+    static let plateFloor: Double = 0.59
 
     /// Every in-window tier is scaled by **板块不透明度**, so the column coat,
     /// the grouped slabs and the list insets move together instead of drifting
     /// out of balance. The window's own wash is *not* this function — that one
-    /// reads `windowWash(for:)` and the 背景不透明度 slider.
+    /// reads `windowWashDark` and the 背景不透明度 slider.
     ///
     /// The product is clamped at 1. `panelScale` itself already stops at the
     /// 0.15 recipe (see above), so the clamp only guards a tier that would
@@ -371,18 +219,8 @@ enum GlassStyleKind: String, CaseIterable, Sendable {
     static let surface: GlassStyleKind = .clear
 }
 
-/// What colour the flat plate under a glass surface is.
-///
-/// Two recipes exist, and they are not interchangeable:
-///
-/// * `.windowBackground` — a translucent copy of the window background. Every
-///   small surface (toolbar plate, viewfinder card) uses it, because those sit
-///   on content and should read as "frosted window", not "darker panel".
-/// * `.columnDepth` — the three window columns. They need to read as *slightly
-///   deeper* than the window in both appearances, and they own that depth
-///   through 板块不透明度 (0 % erases it, 100 % makes it solid). A
-///   window-background tint cannot do that: in 浅色 the window background is
-///   white, so it lifts the card instead of settling it.
+/// Small controls use the window tint; the three columns have an independent
+/// depth plate driven by the panel opacity preference.
 enum GlassPlateStyle: String, Sendable {
     case windowBackground
     case columnDepth
@@ -435,10 +273,6 @@ struct GlassSurface: View {
     /// The outline a surface draws. The three columns use a slightly stronger
     /// hairline than the shipped 6 % so the structure survives the thinner card.
     var borderColor: Color = SelectionStyle.stroke
-    /// Experiment: the surface's own colour scheme, so AppKit colours resolve
-    /// in the forced appearance instead of the process default.
-    @Environment(\.colorScheme) private var colorScheme
-
     var body: some View {
         ZStack {
             GlassSurfaceRepresentable(
@@ -446,7 +280,6 @@ struct GlassSurface: View {
                 style: style,
                 interactive: interactive,
                 tint: tint,
-                colorScheme: colorScheme,
                 plateAlpha: plateAlpha,
                 plateStyle: plateStyle,
                 backgroundStyle: backgroundStyle,
@@ -477,7 +310,6 @@ struct GlassSurfaceRepresentable: NSViewRepresentable {
     var style: GlassStyleKind
     var interactive: Bool
     var tint: Color?
-    var colorScheme: ColorScheme
     var plateAlpha: Double
     var plateStyle: GlassPlateStyle
     var backgroundStyle: AppBackgroundStyle?
@@ -491,7 +323,6 @@ struct GlassSurfaceRepresentable: NSViewRepresentable {
             style: style,
             interactive: interactive,
             tint: tint,
-            colorScheme: colorScheme,
             plateAlpha: plateAlpha,
             plateStyle: plateStyle,
             backgroundStyle: backgroundStyle,
@@ -507,7 +338,6 @@ struct GlassSurfaceRepresentable: NSViewRepresentable {
             style: style,
             interactive: interactive,
             tint: tint,
-            colorScheme: colorScheme,
             plateAlpha: plateAlpha,
             plateStyle: plateStyle,
             backgroundStyle: backgroundStyle,
@@ -528,7 +358,6 @@ final class GlassSurfaceContainer: NSView {
     private var style: GlassStyleKind = .regular
     private var interactive = false
     private var tint: NSColor?
-    private var colorScheme: ColorScheme = .light
     private var plateAlpha: Double = 0.20
     private var plateStyle: GlassPlateStyle = .windowBackground
     /// How the backdrop samples (see `GlassSurfaceFactory.makeBackdrop`), and
@@ -567,7 +396,6 @@ final class GlassSurfaceContainer: NSView {
         style: GlassStyleKind,
         interactive: Bool,
         tint: Color?,
-        colorScheme: ColorScheme = .light,
         plateAlpha: Double = 0.20,
         plateStyle: GlassPlateStyle = .windowBackground,
         backgroundStyle: AppBackgroundStyle? = nil,
@@ -587,7 +415,6 @@ final class GlassSurfaceContainer: NSView {
         let changed = cornerRadius != self.cornerRadius
             || style != self.style
             || interactive != self.interactive
-            || colorScheme != self.colorScheme
             || plateAlpha != self.plateAlpha
             || plateStyle != self.plateStyle
             || backgroundStyle != self.backgroundStyleOverride
@@ -598,7 +425,6 @@ final class GlassSurfaceContainer: NSView {
         self.style = style
         self.interactive = interactive
         self.tint = tintColor
-        self.colorScheme = colorScheme
         self.plateAlpha = plateAlpha
         self.plateStyle = plateStyle
         self.blending = blending
@@ -634,10 +460,9 @@ final class GlassSurfaceContainer: NSView {
             tint: tint,
             plateAlpha: plateAlpha,
             plateColor: plateStyle == .columnDepth
-                ? GlassSurfaceFactory.columnPlateColor(dark: colorScheme == .dark)
+                ? GlassSurfaceFactory.columnPlateColor()
                 : nil,
             offscreen: !live,
-            appearance: resolvedAppearance,
             backgroundStyle: backgroundStyleOverride ?? AppearanceRuntime.backgroundStyle,
             blending: blending,
             material: material
@@ -651,17 +476,6 @@ final class GlassSurfaceContainer: NSView {
             backdrop = new
             needsLayout = true
         }
-    }
-
-    /// The appearance this surface renders in. SwiftUI's
-    /// `.preferredColorScheme` is not the process appearance (设置 → 外观 overrides
-    /// the system), so resolving `windowBackgroundColor` without this context
-    /// produced a near-black plate inside a light window: exactly the "三栏比
-    /// 窗口背景深一截" report.
-    private var resolvedAppearance: NSAppearance {
-        NSAppearance(named: colorScheme == .dark ? .darkAqua : .aqua)
-            ?? NSApp?.effectiveAppearance
-            ?? NSAppearance(named: .aqua)!
     }
 
     private static func sameColor(_ lhs: NSColor?, _ rhs: NSColor?) -> Bool {
@@ -680,12 +494,9 @@ enum GlassSurfaceFactory {
     /// Opaque card colour for 纯色 and offscreen renders. This is the old
     /// `floatingCard` tint (window background + 5 % label) baked into a single
     /// opaque colour, so the card keeps its shape without any transparency.
-    static func opaqueCardColor(
-        for appearance: NSAppearance = NSApp?.effectiveAppearance
-            ?? NSAppearance(named: .aqua)!
-    ) -> NSColor {
+    static func opaqueCardColor() -> NSColor {
         var resolved = NSColor.windowBackgroundColor
-        appearance.performAsCurrentDrawingAppearance {
+        AppearanceRuntime.appearance.performAsCurrentDrawingAppearance {
             let base = NSColor.windowBackgroundColor.usingColorSpace(.sRGB)
                 ?? NSColor(srgbRed: 0.5, green: 0.5, blue: 0.5, alpha: 1)
             let label = NSColor.labelColor.usingColorSpace(.sRGB)
@@ -709,7 +520,6 @@ enum GlassSurfaceFactory {
         /// columns pass the fixed depth tint instead (see `GlassPlateStyle`).
         plateColor: NSColor? = nil,
         offscreen: Bool,
-        appearance: NSAppearance? = nil,
         backgroundStyle: AppBackgroundStyle = AppearanceRuntime.backgroundStyle,
         glassAllowed: Bool = AppearanceRuntime.useGlass,
         /// How the material samples. `.behindWindow` — the historical default
@@ -725,16 +535,11 @@ enum GlassSurfaceFactory {
         /// the rest of the app's blur surfaces already install.
         material: NSVisualEffectView.Material = .underWindowBackground
     ) -> NSView {
-        // The surface's own appearance; falls back to the process appearance for
-        // callers that cannot supply one (the capture overlay's viewfinder).
-        let surfaceAppearance = appearance
-            ?? NSApp?.effectiveAppearance
-            ?? NSAppearance(named: .aqua)!
         // 纯色 and offscreen: opaque card, never glass, never transparent.
         guard !offscreen, backgroundStyle != .solid else {
             let card = GlassCardBackdropView()
             card.wantsLayer = true
-            card.layer?.backgroundColor = opaqueCardColor(for: surfaceAppearance).cgColor
+            card.layer?.backgroundColor = opaqueCardColor().cgColor
             card.layer?.cornerRadius = cornerRadius
             card.layer?.cornerCurve = .continuous
             card.layer?.masksToBounds = true
@@ -750,10 +555,7 @@ enum GlassSurfaceFactory {
             container.layer?.cornerRadius = cornerRadius
             container.layer?.cornerCurve = .continuous
             container.layer?.masksToBounds = true
-            let plate = plateColor ?? liquidGlassTint(
-                CGFloat(plateAlpha),
-                appearance: surfaceAppearance
-            )
+            let plate = plateColor ?? liquidGlassTint(CGFloat(plateAlpha))
             // Only sample when the caller asked for in-window content. On a
             // window-level surface there is nothing of ours behind the plate
             // but the window's own glass, and every blur tried there reads as
@@ -807,11 +609,7 @@ enum GlassSurfaceFactory {
             if samplesWithGlass {
                 let floorView = NSView()
                 floorView.wantsLayer = true
-                let dark = surfaceAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-                floorView.layer?.backgroundColor = liquidGlassTint(
-                    CGFloat(GlassWash.plateFloor(dark: dark)),
-                    appearance: surfaceAppearance
-                ).cgColor
+                floorView.layer?.backgroundColor = liquidGlassTint(CGFloat(GlassWash.plateFloor)).cgColor
                 floorView.frame = container.bounds
                 floorView.autoresizingMask = [.width, .height]
                 container.addSubview(floorView)
@@ -833,24 +631,11 @@ enum GlassSurfaceFactory {
 }
 
 extension GlassSurfaceFactory {
-    /// The depth plate for the three window columns.
-    ///
-    /// A black wash, not the window background: in 浅色 `windowBackgroundColor`
-    /// is white, so a window-coloured plate lifted the card away from the window
-    /// and the columns read as a brighter rectangle. Black settles the card
-    /// *into* the window in both appearances.
-    ///
-    /// 2026-10-25: the authored alpha (`GlassWash.columnPlate`) is multiplied by
-    /// `panelPlateScale`, i.e. the plate now belongs to the **板块不透明度**
-    /// slider. At the shipped default the multiplier is exactly 1 and the plate
-    /// is the 4.5 % / 8 % it always was; at 0 % it is zero, which is what makes
-    /// 0 % mean "the card ground is gone, only the hairline and the content
-    /// remain"; toward 100 % it deepens to the point where the column is a solid
-    /// card.
-    static func columnPlateColor(dark: Bool) -> NSColor {
+    /// Columns deepen as the panel opacity increases, independently of the window wash.
+    static func columnPlateColor() -> NSColor {
         let alpha = min(
             1,
-            GlassWash.columnPlate(dark: dark)
+            GlassWash.columnPlate
                 * GlassOpacityRuntime.shared.panelPlateScale
         )
         return NSColor.black.withAlphaComponent(alpha)
@@ -860,16 +645,11 @@ extension GlassSurfaceFactory {
     /// recipe's 20 % window-background wash. The toolbar's plate and the
     /// scrolling viewfinder's card read this one number, which is what keeps two
     /// surfaces in two different windows looking like the same material.
-    static func liquidGlassTint(_ alpha: CGFloat = 0.20, appearance: NSAppearance? = nil) -> NSColor {
+    static func liquidGlassTint(_ alpha: CGFloat = 0.20) -> NSColor {
         var base = NSColor.windowBackgroundColor
-        let resolve = {
+        AppearanceRuntime.appearance.performAsCurrentDrawingAppearance {
             base = NSColor.windowBackgroundColor.usingColorSpace(.sRGB)
                 ?? NSColor(srgbRed: 0.5, green: 0.5, blue: 0.5, alpha: 1)
-        }
-        if let appearance {
-            appearance.performAsCurrentDrawingAppearance(resolve)
-        } else {
-            resolve()
         }
         return base.withAlphaComponent(alpha)
     }
@@ -908,43 +688,26 @@ struct AppBackground: View {
     }
 }
 
-/// The wash drawn on top of `GlassBackdropView`.
-///
-/// Shared by the main window and the floating clipboard panel so both surfaces
-/// read as the same material: a translucent window-background coat, a diagonal
-/// gradient for depth and a soft radial highlight from above. The light
-/// appearance needs far less wash — `windowBackgroundColor` is almost white
-/// there, so the dark-mode percentages would turn the surface into a grey sheet.
+/// Shared wash for the main window and floating clipboard panel.
 struct LiquidGlassWash: View {
-    @Environment(\.colorScheme) private var scheme
-
     var body: some View {
         ZStack {
-            // The one tier the 背景不透明度 slider names directly: dark takes
-            // the user's value, light keeps the recipe's 0.04 : 0.15 ratio.
-            // 板块不透明度 never reaches this view — the window layer and the
-            // panel layer are independent.
             Color(nsColor: .windowBackgroundColor)
-                .opacity(GlassOpacityRuntime.shared.windowWash(for: scheme))
-            // Dark only: a fixed floor that keeps a bright window from turning
-            // the glass into a light-grey sheet under white text. Light is
-            // untouched — it already sits above 4.5:1 over bright content.
-            if scheme == .dark {
-                Color(nsColor: .windowBackgroundColor)
-                    .opacity(GlassWash.darkScrim)
-            }
+                .opacity(GlassOpacityRuntime.shared.windowWashDark)
+            Color(nsColor: .windowBackgroundColor)
+                .opacity(GlassWash.darkScrim)
             LinearGradient(
                 colors: [
-                    Color.white.opacity(scheme == .dark ? 0.07 : 0.10),
+                    Color.white.opacity(0.07),
                     Color.clear,
-                    Color.black.opacity(scheme == .dark ? 0.07 : 0.04)
+                    Color.black.opacity(0.07)
                 ],
                 startPoint: .topLeading,
                 endPoint: .bottomTrailing
             )
             RadialGradient(
                 colors: [
-                    Color.white.opacity(scheme == .dark ? 0.10 : 0.06),
+                    Color.white.opacity(0.10),
                     Color.white.opacity(0.0)
                 ],
                 center: .init(x: 0.5, y: -0.15),
@@ -989,15 +752,9 @@ enum SelectionStyle {
     static let stroke = Color.primary.opacity(0.06)
     static let hoverAnimation: Animation = .easeOut(duration: hoverDuration)
 
-    static func resolvedFill(for appearance: NSAppearance) -> NSColor {
-        let dark = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-        return (dark ? NSColor.white : NSColor.black).withAlphaComponent(fillOpacity)
-    }
+    static var resolvedFill: NSColor { .white.withAlphaComponent(fillOpacity) }
+    static var resolvedHoverFill: NSColor { .white.withAlphaComponent(hoverOpacity) }
 
-    static func resolvedHoverFill(for appearance: NSAppearance) -> NSColor {
-        let dark = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-        return (dark ? NSColor.white : NSColor.black).withAlphaComponent(hoverOpacity)
-    }
 }
 
 /// Ink for text that has to be read but must not compete with a row title.

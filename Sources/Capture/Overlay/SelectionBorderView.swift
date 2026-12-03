@@ -129,9 +129,15 @@ final class SelectionBorderView: NSView {
     // MARK: - State
 
     func setSelection(_ rect: CGRect) {
-        guard selectionRect != rect else { return }
-        selectionRect = rect.standardized
-        needsDisplay = true
+        let next = rect.standardized
+        guard selectionRect != next else { return }
+        for outline in [selectionRect, next] where !outline.isEmpty {
+            // The grips extend 3.5 points outwards. Rounded corners can
+            // also put stroke pixels further inside a square corner.
+            let inset = max(5, cornerRadius + SelectionBorderStyle.borderWidth)
+            invalidate(outline.insetBy(dx: -5, dy: -5), excluding: outline.insetBy(dx: inset, dy: inset))
+        }
+        selectionRect = next
     }
 
     func clearSelection() {
