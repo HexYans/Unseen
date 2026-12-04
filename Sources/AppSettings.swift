@@ -4,22 +4,28 @@ import SwiftUI
 import Observation
 import ServiceManagement
 
+enum AppAppearanceTheme: String, CaseIterable, Sendable {
+    case system
+    case light
+    case dark
+
+    var title: String {
+        switch self {
+        case .system: "跟随系统"
+        case .light: "浅色"
+        case .dark: "深色"
+        }
+    }
+}
+
 /// How the main window shows the desktop behind it.
 ///
-/// `.solid` keeps the classic opaque window; `.translucent` and `.liquidGlass`
-/// make the window non-opaque so an `NSVisualEffectView` / `NSGlassEffectView`
-/// backdrop can show through.
+/// The window can use a frosted backdrop or a solid fill.
 enum AppBackgroundStyle: String, CaseIterable, Identifiable, Sendable {
-    case solid
     case translucent
-    case liquidGlass
+    case solid
 
-    static let defaultValue: AppBackgroundStyle = .liquidGlass
-
-    /// The order 外观 → 主题 → 风格 draws the three previews in: glass first,
-    /// then the blur, then the opaque plate (实色). Kept separate from
-    /// `allCases` so the storage / preference order stays put.
-    static let displayOrder: [AppBackgroundStyle] = [.liquidGlass, .translucent, .solid]
+    static let defaultValue: AppBackgroundStyle = .translucent
 
     var id: String { rawValue }
 
@@ -27,15 +33,13 @@ enum AppBackgroundStyle: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .solid: "实色"
         case .translucent: "半透明"
-        case .liquidGlass: "液态玻璃"
         }
     }
 
     var detail: String {
         switch self {
         case .solid: "不透明实色背景，最省电"
-        case .translucent: "透出桌面并做轻微模糊"
-        case .liquidGlass: "macOS 26 的 Liquid Glass；旧系统退回毛玻璃"
+        case .translucent: "磨砂背景，可调不透明度"
         }
     }
 }
@@ -158,9 +162,11 @@ final class AppSettings {
         static let pinCommandScrollOpacity = "pinCommandScrollOpacity"
         static let pinScrollInverted = "pinScrollInverted"
         static let appearanceStyle = "appearanceStyle"
+        static let appearanceTheme = "appearanceTheme"
         static let backgroundStyle = "backgroundStyle"
         static let monochromeIcons = "monochromeIcons"
         static let glassOpacity = "glassOpacity"
+        static let fullBackgroundOpacity = "fullBackgroundOpacity"
         /// 外观 → 主题 → 板块不透明度: the three column cards' layer. Same units
         /// and range as `glassOpacity`, but a separate key with its own slider.
         static let panelOpacity = "panelOpacity"
@@ -1343,6 +1349,15 @@ final class AppSettings {
 
     // MARK: - 外观
 
+    var appearanceTheme: AppAppearanceTheme {
+        didSet {
+            defaults.set(appearanceTheme.rawValue, forKey: Key.appearanceTheme)
+            if appearanceTheme != oldValue {
+                NotificationCenter.default.post(name: .appearanceThemeDidChange, object: self)
+            }
+        }
+    }
+
     /// `glass` or `classic`
     var appearanceStyle: String {
         didSet {
@@ -1357,39 +1372,42 @@ final class AppSettings {
             AppearanceRuntime.monochromeIcons = monochromeIcons
         }
     }
-    /// 外观 → 主题 → 背景不透明度. The dark-appearance **window wash** opacity
-    /// (larger = more coat = more opaque); it drives *only* the window's own
-    /// glass layer (`LiquidGlassWash` / `GlassOpacityRuntime.windowWash`).
-    ///
-    /// 2026-10-25: this used to be shared with the three column cards. The owner
-    /// asked for two sliders, so the cards moved to `panelOpacity`; this key kept
-    /// its name, meaning and default, so no preference needs migrating.
+    /// 外观 → 主题 → 背景不透明度. The opacity of the entire window backdrop.
     var glassOpacity: Double {
         didSet {
+            defaults.set(true, forKey: Key.fullBackgroundOpacity)
             defaults.set(glassOpacity, forKey: Key.glassOpacity)
-            // `apply` clamps for the runtime; the stored value stays as typed
-            // so a future range change does not silently rewrite preferences.
             GlassOpacityRuntime.shared.apply(glassOpacity)
         }
     }
-    /// 外观 → 主题 → 板块不透明度. The three vertical column cards — their coat,
-    /// their depth plate and the grouped slabs / list insets nested inside them.
+    /// 外观 → 主题 → 板块不透明度. The column cards and their nested backgrounds.
     var panelOpacity: Double {
         didSet {
             defaults.set(panelOpacity, forKey: Key.panelOpacity)
             GlassOpacityRuntime.shared.applyPanel(panelOpacity)
         }
     }
-    /// A stored value is squeezed into the slider's range before it reaches the
-    /// renderer. Today's 0–1 range is a superset of the old 0.05–0.40 one, so
-    /// nobody's saved look moves; the clamp is for a hand-edited defaults file
-    /// (or a future range change), where an out-of-range wash would otherwise
-    /// render something the slider cannot express. It does not write back — see
-    /// `glassOpacity.didSet`.
+
     static func clampedGlassOpacity(_ value: Double) -> Double {
-        min(max(value, GlassOpacityRuntime.range.lowerBound),
-            GlassOpacityRuntime.range.upperBound)
+        guard value.isFinite else { return GlassOpacityRuntime.defaultValue }
+        return min(max(value, GlassOpacityRuntime.range.lowerBound),
+                   GlassOpacityRuntime.range.upperBound)
     }
+
+    private static func storedGlassOpacity(in defaults: UserDefaults) -> Double {
+        let value = defaults.object(forKey: Key.glassOpacity) as? Double
+            ?? GlassOpacityRuntime.defaultValue
+        return clampedGlassOpacity(value)
+    }
+
+    /// Previously 0 still showed the frosted window. Place the old tint range
+    /// near the frosted default when reading preferences from that renderer.
+    private static func opacityFromLegacyWash(_ value: Double) -> Double {
+        let baseline = GlassOpacityRuntime.defaultValue
+        let wash = value.isFinite ? clampedGlassOpacity(value) : 0
+        return ((baseline + (1 - baseline) * wash) * 100).rounded() / 100
+    }
+
     /// The same clamp for 板块不透明度. `NaN` cannot come out of a slider, but a
     /// hand-edited defaults file can hold one, and every min/max would propagate
     /// it into the renderer.
@@ -1398,7 +1416,7 @@ final class AppSettings {
         return min(max(value, GlassOpacityRuntime.range.lowerBound),
             GlassOpacityRuntime.range.upperBound)
     }
-    /// `solid` / `translucent` / `liquidGlass` for the main window backdrop.
+    /// `solid` or `translucent` for the main window backdrop.
     var backgroundStyle: String {
         didSet {
             defaults.set(backgroundStyle, forKey: Key.backgroundStyle)
@@ -1414,8 +1432,13 @@ final class AppSettings {
         AppBackgroundStyle(rawValue: backgroundStyle) ?? .defaultValue
     }
 
+    private static func storedBackgroundStyle(in defaults: UserDefaults) -> AppBackgroundStyle {
+        defaults.string(forKey: Key.backgroundStyle).flatMap(AppBackgroundStyle.init(rawValue:)) ?? .defaultValue
+    }
+
     /// Push the current appearance into the runtime after launch.
     func applyAppearance() {
+        AppearanceRuntime.applyTheme(appearanceTheme)
         AppearanceRuntime.useGlass = appearanceStyle == "glass"
         AppearanceRuntime.monochromeIcons = monochromeIcons
         applyRuntimeDefaults()
@@ -1423,9 +1446,11 @@ final class AppSettings {
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
-        // Older installations offered a theme selector. Backups now skip this key.
-        defaults.removeObject(forKey: "appearanceTheme")
-
+        if !defaults.bool(forKey: Key.fullBackgroundOpacity),
+           let legacyWash = defaults.object(forKey: Key.glassOpacity) as? Double {
+            defaults.set(Self.opacityFromLegacyWash(legacyWash), forKey: Key.glassOpacity)
+            defaults.set(true, forKey: Key.fullBackgroundOpacity)
+        }
         // Shipping preferences. Only keys that were never written fall back to
         // these, so a stored value — anything an existing user has ever
         // touched — always wins, and a default can move without a migration.
@@ -1541,9 +1566,9 @@ final class AppSettings {
             Key.pinCommandScrollOpacity: true,
             Key.pinScrollInverted: false,
             Key.appearanceStyle: "glass",
+            Key.appearanceTheme: AppAppearanceTheme.system.rawValue,
             Key.backgroundStyle: AppBackgroundStyle.defaultValue.rawValue,
             Key.monochromeIcons: true,
-            Key.glassOpacity: GlassOpacityRuntime.defaultValue,
             Key.panelOpacity: GlassOpacityRuntime.panelDefaultValue,
             Key.defaultCaptureMode: "region",
             Key.annotationColorHex: "",
@@ -1674,9 +1699,14 @@ final class AppSettings {
         pinCommandScrollOpacity = defaults.bool(forKey: Key.pinCommandScrollOpacity)
         pinScrollInverted = defaults.bool(forKey: Key.pinScrollInverted)
         appearanceStyle = defaults.string(forKey: Key.appearanceStyle) ?? "glass"
-        backgroundStyle = defaults.string(forKey: Key.backgroundStyle) ?? AppBackgroundStyle.defaultValue.rawValue
+        appearanceTheme = defaults.string(forKey: Key.appearanceTheme).flatMap(AppAppearanceTheme.init(rawValue:)) ?? .system
+        let storedBackground = Self.storedBackgroundStyle(in: defaults).rawValue
+        backgroundStyle = storedBackground
+        if defaults.string(forKey: Key.backgroundStyle) != storedBackground {
+            defaults.set(storedBackground, forKey: Key.backgroundStyle)
+        }
         monochromeIcons = defaults.bool(forKey: Key.monochromeIcons)
-        glassOpacity = Self.clampedGlassOpacity(defaults.double(forKey: Key.glassOpacity))
+        glassOpacity = Self.storedGlassOpacity(in: defaults)
         panelOpacity = Self.clampedPanelOpacity(defaults.double(forKey: Key.panelOpacity))
         defaultCaptureMode = defaults.string(forKey: Key.defaultCaptureMode) ?? "region"
         annotationColorHex = defaults.string(forKey: Key.annotationColorHex) ?? ""
@@ -1726,7 +1756,7 @@ final class AppSettings {
 
     /// Every persisted preference, as a plist-friendly dictionary.
     func exportPreferences() -> [String: Any] {
-        var payload: [String: Any] = [:]
+        var payload: [String: Any] = [Key.fullBackgroundOpacity: true, Key.glassOpacity: glassOpacity]
         for key in Self.exportedKeys {
             if let value = defaults.object(forKey: key) { payload[key] = value }
         }
@@ -1752,7 +1782,12 @@ final class AppSettings {
             throw CocoaError(.propertyListReadCorrupt)
         }
         for (key, value) in payload where Self.exportedKeys.contains(key) {
-            defaults.set(value, forKey: key)
+            if key == Key.glassOpacity, payload[Key.fullBackgroundOpacity] as? Bool != true,
+               let legacyWash = value as? Double {
+                defaults.set(Self.opacityFromLegacyWash(legacyWash), forKey: key)
+            } else {
+                defaults.set(value, forKey: key)
+            }
         }
         reloadFromDefaults()
     }
@@ -1809,7 +1844,7 @@ final class AppSettings {
         Key.showInDock, Key.menuBarIconVisible,
         Key.menuBarItemOrder, Key.menuBarHiddenItems, Key.menuBarCustomTitles,
         Key.pinScrollZoom, Key.pinCommandScrollOpacity, Key.pinScrollInverted,
-        Key.appearanceStyle, Key.backgroundStyle, Key.monochromeIcons,
+        Key.appearanceStyle, Key.appearanceTheme, Key.backgroundStyle, Key.monochromeIcons,
         Key.glassOpacity, Key.panelOpacity, Key.defaultCaptureMode,
         Key.annotationColorHex, Key.annotationLineWidth, Key.annotationFontSize,
         Key.annotationHiddenTools, Key.annotationToolOrder,
@@ -1936,9 +1971,10 @@ final class AppSettings {
         pinCommandScrollOpacity = defaults.bool(forKey: Key.pinCommandScrollOpacity)
         pinScrollInverted = defaults.bool(forKey: Key.pinScrollInverted)
         appearanceStyle = defaults.string(forKey: Key.appearanceStyle) ?? "glass"
-        backgroundStyle = defaults.string(forKey: Key.backgroundStyle) ?? AppBackgroundStyle.defaultValue.rawValue
+        appearanceTheme = defaults.string(forKey: Key.appearanceTheme).flatMap(AppAppearanceTheme.init(rawValue:)) ?? .system
+        backgroundStyle = Self.storedBackgroundStyle(in: defaults).rawValue
         monochromeIcons = defaults.bool(forKey: Key.monochromeIcons)
-        glassOpacity = Self.clampedGlassOpacity(defaults.double(forKey: Key.glassOpacity))
+        glassOpacity = Self.storedGlassOpacity(in: defaults)
         panelOpacity = Self.clampedPanelOpacity(defaults.double(forKey: Key.panelOpacity))
         defaultCaptureMode = defaults.string(forKey: Key.defaultCaptureMode) ?? "region"
         annotationColorHex = defaults.string(forKey: Key.annotationColorHex) ?? ""
@@ -2005,6 +2041,7 @@ extension Notification.Name {
     /// Posted when 外观 → 背景 changes, so the main window can update its
     /// opacity and background colour (`isOpaque` must be true only for 纯色).
     static let backgroundStyleDidChange = Notification.Name("Unseen.backgroundStyleDidChange")
+    static let appearanceThemeDidChange = Notification.Name("Unseen.appearanceThemeDidChange")
 
     /// Posted when 通用 → 菜单栏 changes the status-menu contents, so the
     /// status item can rebuild its menu immediately.

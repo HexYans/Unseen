@@ -50,9 +50,6 @@ final class AppModel {
     /// Start one of the four capture modes. Wired by `AppDelegate` to the
     /// `CaptureCoordinator`, so SwiftUI pages never own a screenshot session.
     @ObservationIgnored var onRequestCapture: ((CaptureMode) -> Void)?
-    /// 固定大小截图's start: the preset region, which has no
-    /// `CaptureMode` of its own. Also wired by `AppDelegate`.
-    @ObservationIgnored var onRequestPresetCapture: (() -> Void)?
     /// Re-apply the camera picture-in-picture switch / position / size.
     @ObservationIgnored var onCameraSettingsChanged: (() -> Void)?
     /// Show the floating clipboard panel (相册's optional "import 后打开面板").

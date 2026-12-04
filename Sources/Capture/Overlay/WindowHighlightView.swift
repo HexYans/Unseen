@@ -114,14 +114,14 @@ final class WindowHighlightView: NSView {
             )
             SelectionBorderStyle.plateColor.setFill()
             badge.fill()
-            NSColor.white.withAlphaComponent(0.16).setStroke()
+            SelectionBorderStyle.plateInk.withAlphaComponent(0.16).setStroke()
             badge.lineWidth = 1
             badge.stroke()
 
             let number = "\(entry.selectionOrder ?? index)" as NSString
             let attributes: [NSAttributedString.Key: Any] = [
                 .font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .bold),
-                .foregroundColor: NSColor.white
+                .foregroundColor: SelectionBorderStyle.plateInk
             ]
             let size = number.size(withAttributes: attributes)
             number.draw(
@@ -135,7 +135,7 @@ final class WindowHighlightView: NSView {
 
     private static let hintAttributes: [NSAttributedString.Key: Any] = [
         .font: NSFont.systemFont(ofSize: 12, weight: .medium),
-        .foregroundColor: NSColor.white
+        .foregroundColor: SelectionBorderStyle.plateInk
     ]
     private var hintTextSize: CGSize = .zero
 
@@ -177,7 +177,7 @@ final class WindowHighlightView: NSView {
         )
         SelectionBorderStyle.plateColor.setFill()
         capsule.fill()
-        NSColor.white.withAlphaComponent(0.16).setStroke()
+        SelectionBorderStyle.plateInk.withAlphaComponent(0.16).setStroke()
         capsule.lineWidth = 1
         capsule.stroke()
         (hint as NSString).draw(

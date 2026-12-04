@@ -28,10 +28,6 @@ struct GroupHeader: View {
 }
 
 /// Rounded container that visually groups its rows.
-///
-/// The container itself is a `GlassSurface`: on macOS 26 a real Liquid Glass
-/// slab, on 14/15 a blur, and an opaque card for 纯色/offscreen renders. Only
-/// one glass view per slab — never one per row.
 struct GroupSlab<Content: View>: View {
     var footer: String?
     @ViewBuilder var content: Content
@@ -42,10 +38,10 @@ struct GroupSlab<Content: View>: View {
                 content
             }
             .background {
-                GlassSurface(
-                    cornerRadius: 11,
-                    style: .thin,
-                    fillOpacity: GlassWash.slab
+                PanelBackground(
+                    shape: RoundedRectangle(cornerRadius: 11, style: .continuous),
+                    style: AppearanceRuntime.backgroundStyle,
+                    wash: GlassWash.slab
                 )
             }
             // Rows highlight edge-to-edge, so the slab clips them: a hover wash

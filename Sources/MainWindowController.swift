@@ -13,7 +13,7 @@ enum NavItem: String, CaseIterable, Identifiable, Hashable {
     case regionCapture, windowCapture, fixedSizeCapture, fullScreenCapture
     case scrollCapture, recording, ocr, colorPicker, keyDisplay, camera
     case annotation
-    // 系统 section.
+    // 应用设置 section.
     case general, hotkeys, appearance, usage, privacy, storage
 
     var id: String { rawValue }
@@ -91,19 +91,12 @@ enum NavItem: String, CaseIterable, Identifiable, Hashable {
         }
     }
 
-    /// The left column, grouped the way 设置 is organised now.
-    ///
-    /// 2026-10: the four capture modes are no longer separate left-column
-    /// entries. They live under 截图 → 截图 (one entry, whose middle column
-    /// lists the four modes), so the same settings page can never be reached
-    /// from two places. 截图 is the first row in the column, followed by 长截图
-    /// and 录屏; the remaining tools sit in their own 工具 group below it, 标注
-    /// last.
+    /// The capture-specific tools sit with the workflows they support.
     static let groups: [(String, [NavItem])] = [
-        ("截图", [.capture, .scrollCapture, .recording]),
-        ("工具", [.ocr, .colorPicker, .keyDisplay, .camera, .annotation]),
-        ("系统", [.general, .hotkeys, .appearance, .usage, .privacy, .storage]),
-        ("资料库", [.history, .pins, .album])
+        ("截图与录屏", [.capture, .scrollCapture, .annotation, .recording, .camera]),
+        ("辅助工具", [.ocr, .colorPicker, .keyDisplay]),
+        ("资料库", [.history, .pins, .album]),
+        ("应用设置", [.general, .appearance, .hotkeys, .privacy, .storage, .usage])
     ]
 }
 
@@ -129,17 +122,6 @@ enum CaptureToolMode: String, CaseIterable, Identifiable, Hashable {
 
     var title: String { settingsSection.title }
     var symbol: String { settingsSection.symbol }
-
-    /// The mode the coordinator starts. 固定大小 has no `CaptureMode`; it goes
-    /// through the preset entry (⌃⌥⌘E) instead.
-    var captureMode: CaptureMode? {
-        switch self {
-        case .region: .region
-        case .window: .window
-        case .fixedSize: nil
-        case .fullScreen: .fullScreen
-        }
-    }
 
     init?(settingsSection: SettingsSection) {
         guard let match = Self.allCases.first(where: { $0.settingsSection == settingsSection })
@@ -494,7 +476,7 @@ enum MainWindowChrome {
     }
 
     static func windowBackgroundColor(for style: AppBackgroundStyle) -> NSColor {
-        style == .solid ? .windowBackgroundColor : .clear
+        style == .solid ? WindowMaterialTint.solidColor : .clear
     }
 
     /// - Parameter fullScreen: full-screen windows have no rounded corners, so

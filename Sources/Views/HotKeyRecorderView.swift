@@ -26,6 +26,7 @@ import SwiftUI
 /// Recording uses a *local* event monitor, so it only sees keystrokes while
 /// this control is armed and never observes other apps.
 struct HotKeyRecorderView: View {
+    @Environment(\.colorScheme) private var scheme
     @Binding var keyCode: Int
     @Binding var modifiers: Int
     /// What the “默认” button restores for this action.
@@ -164,14 +165,14 @@ struct HotKeyRecorderView: View {
 
     private var foreground: Color {
         if isRecording { return .white }
-        if isConflicting { return .red }
+        if isConflicting { return scheme == .light ? Color(red: 0.67, green: 0.12, blue: 0.14) : .red }
         guard isBound else { return .secondary }
         // The sRGB accent at 12 pt over its own 12 % fill measures ~2.8:1 on
         // the dark ground (it is ~3.1:1 in light). Lifting the ink 25 % towards
         // white keeps the accent state while restoring the contrast; the fill
         // and hairline stay the user's accent.
         guard let lifted = NSColor.controlAccentColor
-                  .blended(withFraction: 0.25, of: .white)
+                  .blended(withFraction: scheme == .light ? 0.32 : 0.25, of: scheme == .light ? .black : .white)
         else { return .accentColor }
         return Color(nsColor: lifted)
     }

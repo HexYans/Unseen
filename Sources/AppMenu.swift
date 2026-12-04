@@ -140,7 +140,7 @@ extension MenuBarEntry {
 enum AppMenuBuilder {
     static func install(appName: String, delegate: AppDelegate) {
         let mainMenu = NSMenu()
-        mainMenu.appearance = AppearanceRuntime.appearance
+        mainMenu.appearance = AppearanceRuntime.overrideAppearance
 
         mainMenu.addItem(appMenu(appName: appName, delegate: delegate))
         mainMenu.addItem(editMenu())
@@ -178,7 +178,7 @@ enum AppMenuBuilder {
     /// 设置 / 退出 stay visible and stay last.
     static func statusMenu(settings: AppSettings, target: AnyObject) -> NSMenu {
         let menu = NSMenu(title: "Unseen")
-        menu.appearance = AppearanceRuntime.appearance
+        menu.appearance = AppearanceRuntime.overrideAppearance
 
         var addedTailSeparator = false
         for entry in settings.menuBarOrderValue where !settings.isMenuBarEntryHidden(entry) {

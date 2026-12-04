@@ -12,13 +12,67 @@ import SwiftUI
 @MainActor
 enum AppearanceRuntime {
     static var useGlass = true
-    static let appearance = NSAppearance(named: .darkAqua)!
+    private static let dark = NSAppearance(named: .darkAqua)!
+    private static let light = NSAppearance(named: .aqua)!
+    private static let state = AppearanceState()
+    private static var appearanceObservation: NSKeyValueObservation?
+    private(set) static var theme: AppAppearanceTheme = .system
+    static var overrideAppearance: NSAppearance? {
+        switch theme {
+        case .system: nil
+        case .light: light
+        case .dark: dark
+        }
+    }
+    static var appearance: NSAppearance { overrideAppearance ?? NSApp.effectiveAppearance }
+    static var colorScheme: ColorScheme { state.colorScheme }
+
+    static func applyTheme(_ theme: AppAppearanceTheme) {
+        if appearanceObservation == nil {
+            appearanceObservation = NSApp.observe(\.effectiveAppearance, options: [.new]) { _, _ in
+                Task { @MainActor in refreshColorScheme() }
+            }
+        }
+        self.theme = theme
+        if NSApp.appearance?.name != overrideAppearance?.name {
+            NSApp.appearance = overrideAppearance
+        }
+        NSApp.mainMenu?.appearance = overrideAppearance
+        refreshColorScheme()
+    }
+
+    private static func refreshColorScheme() {
+        let scheme: ColorScheme = LightAppearance.usesLight(appearance) ? .light : .dark
+        if state.colorScheme != scheme { state.colorScheme = scheme }
+    }
     /// When true every glyph is grey and the selection is the only colour.
     static var monochromeIcons = true
     /// Mirrors 外观 → 背景. Glass surfaces read it while they are built, so the
     /// three background tiers do not have to be threaded through every call.
     /// 纯色 turns every glass surface into an opaque card.
-    static var backgroundStyle: AppBackgroundStyle = .defaultValue
+    static var backgroundStyle: AppBackgroundStyle {
+        get { state.backgroundStyle }
+        set { state.backgroundStyle = newValue }
+    }
+}
+
+@MainActor
+@Observable
+private final class AppearanceState {
+    var colorScheme: ColorScheme = .light
+    var backgroundStyle: AppBackgroundStyle = .defaultValue
+}
+
+enum LightAppearance {
+    static let glass = NSColor(srgbRed: 0.955, green: 0.956, blue: 0.962, alpha: 1)
+    static let card = NSColor(srgbRed: 0.943, green: 0.948, blue: 0.957, alpha: 1)
+    static let solid = NSColor(srgbRed: 0.918, green: 0.923, blue: 0.933, alpha: 1)
+    static let blurWash = NSColor(srgbRed: 0.922, green: 0.922, blue: 0.924, alpha: 1)
+    static let imageToolbarFloor: CGFloat = 0.81
+
+    static func usesLight(_ appearance: NSAppearance) -> Bool {
+        appearance.bestMatch(from: [.aqua, .darkAqua]) == .aqua
+    }
 }
 
 extension View {
@@ -43,149 +97,56 @@ extension View {
     }
 }
 
-/// The two user-tunable numbers behind the glass washes.
-///
-/// 外观 → 主题 → **背景不透明度** writes `AppSettings.glassOpacity` and drives
-/// *the window's own layer only* (`LiquidGlassWash` / `windowWashDark`).
-/// **板块不透明度** writes `AppSettings.panelOpacity` and drives the three
-/// vertical column cards — their coat, their depth plate and the grouped slabs
-/// and list insets nested inside them (`GlassWash.fill`).
-///
-/// **The numbers are opacities, not transparencies**: larger = more coat =
-/// more opaque. Both sliders span 0.00–1.00; the middle of the old 0.05–0.40
-/// range is still exactly what it looked like before, which is why existing
-/// preferences need no migration.
-///
-/// The two layers never read each other's number. Moving 背景不透明度 cannot
-/// change the panel alphas, and moving 板块不透明度 cannot change the window
-/// wash — that is what "两个维度独立" means operationally, and the self test
-/// pins it (`runAppearanceTopicTests`).
-///
-/// `@Observable` matters: the sliders should repaint the main window and the
-/// clipboard panel while the user is still dragging, without posting a global
-/// notification for something that changes on every tick.
+/// Independent background opacities observed by the window and the panels.
 @MainActor
 @Observable
 final class GlassOpacityRuntime {
     static let shared = GlassOpacityRuntime()
+    static let range: ClosedRange<Double> = 0...1
+    static let defaultValue: Double = 0.85
+    static let panelDefaultValue: Double = 0.30
 
-    /// The slider's full span: 0.00 = glass only, 1.00 = a solid coat.
-    ///
-    /// It used to stop at 0.40, which hid most of the range: the owner asked
-    /// for 0–1, so the two ends are now the real extremes instead of two taste
-    /// positions. The number keeps meaning exactly what it always did — the
-    /// dark-appearance window wash — which is why an existing preference keeps
-    /// its look and never needs migrating.
-    static let range: ClosedRange<Double> = 0.0...1.0
-    static let defaultValue: Double = 0
-    static let panelDefaultValue: Double = 0.05
-
-    /// The reference opacities calibrate the renderer independently of the
-    /// factory slider positions, so a saved slider value retains its look.
-    static let referenceWash: Double = 0.15
-    private static let referencePanelPlate: Double = 0.08
-
-    private(set) var windowWashDark: Double = defaultValue
-    /// 板块不透明度, i.e. the panel layer's wash. Same units and same
-    /// `referenceWash` anchor as `windowWashDark`, so the two sliders read the
-    /// same way on screen (0 % clear, 100 % solid) without either one borrowing
-    /// the other's number.
-    private(set) var panelWash: Double = panelDefaultValue
-
-    /// Multiplier applied to the window wash, reaching 1 at the 0.15 reference.
-    var washScale: Double { windowWashDark / Self.referenceWash }
-
-    /// Multiplier applied to every `GlassWash` tier — the column coat, the
-    /// grouped slabs and list insets, capped at 1 above 15 %.
-    ///
-    /// Above the reference value, the depth plate carries the rest of the range.
-    var panelScale: Double { min(1, panelWash / Self.referenceWash) }
-
-    /// Multiplier for the column depth plate — the black floor under a column.
-    ///
-    /// The plate used to be a constant, which is why 0 % could not erase the
-    /// cards. The owner explicitly asked for it to be handed over to the panel
-    /// slider as well ("把这个固定 plate 也交给 `panelOpacity` 控制，否则 0% 仍然
-    /// 清不掉"), so 0 % → no plate at all.
-    ///
-    /// At 8 % the plate has its authored alpha. Values above the coat's
-    /// 15 % ceiling continue deepening the plate.
-    var panelPlateScale: Double {
-        max(0, panelWash / Self.referencePanelPlate)
-    }
+    private(set) var windowOpacity = defaultValue
+    private(set) var panelOpacity = panelDefaultValue
 
     func apply(_ value: Double) {
-        let clamped = min(max(value, Self.range.lowerBound), Self.range.upperBound)
-        guard clamped != windowWashDark else { return }
-        windowWashDark = clamped
+        let opacity = AppSettings.clampedGlassOpacity(value)
+        if opacity != windowOpacity { windowOpacity = opacity }
     }
 
-    /// 板块不透明度. Clamped by the same 0–1 `range`; never touches
-    /// `windowWashDark`.
     func applyPanel(_ value: Double) {
-        let clamped = min(max(value, Self.range.lowerBound), Self.range.upperBound)
-        guard clamped != panelWash else { return }
-        panelWash = clamped
+        let opacity = AppSettings.clampedPanelOpacity(value)
+        if opacity != panelOpacity { panelOpacity = opacity }
     }
 }
 
-/// Coats and legibility floors for dark glass surfaces.
 enum GlassWash {
-    static let card: Double = 0.06
-    /// Multiplied by the panel slider's scale before being applied to a column.
-    static let columnPlate: Double = 0.08
-
-    /// Grouped slabs nested inside a page.
     static let slab: Double = 0.20
-    /// A content area inside a card (history list, preview pane).
     static let inset: Double = 0.10
-
-    /// A dark-appearance floor under the window glass, **not** scaled by
-    /// 背景不透明度.
-    ///
-    /// The wash above is tuned for a dark wallpaper, where the glass lands near
-    /// #2a. Over a bright window it is not enough: a white page behind the
-    /// clipboard panel lifted its ground to #8a and every white label fell
-    /// below 4.5:1 (the count capsule measured 2.2:1, a selected row title
-    /// 2.9:1). This coat is the same near-black `windowBackgroundColor` the
-    /// wash already uses: it leaves the dark wallpaper almost untouched (≈8
-    /// RGB) while capping a white backdrop near #4b, where primary ink is
-    /// ≈9:1.
-    ///
-    /// 2026-10-24: 0.50 → 0.48 together with the 0.15 → 0.08 wash, so 深色 got
-    /// thinner too instead of the floor hiding the change. Measured on a vivid
-    /// photo backdrop: the empty card ground moves #63 → #6f and white body ink
-    /// on it measures 5.0:1; over the worst case (a white page, the self-test's
-    /// `#8b` raw glass) white ink reads 4.95:1, down from 5.25:1 but still
-    /// above 4.5:1.
-    ///
-    /// The 4.5 guarantee is *for the measured 8 % setting and brighter pages*,
-    /// not for every reachable state: at 0 % the glass is fully clear, so
-    /// contrast is whatever the wallpaper gives (4.2–4.9:1 on that vivid
-    /// photo). A floor high enough to fix that would make the slider's
-    /// transparent end a lie, which is the worse trade.
-    ///
-    /// It is deliberately **not** multiplied by the 背景不透明度 slider: the
-    /// slider is a taste control, but white-on-glass legibility is not optional,
-    /// so the floor survives the most transparent setting.
-    static let darkScrim: Double = 0.48
-
-    /// Keeps white toolbar controls legible above bright image content.
     static let plateFloor: Double = 0.59
 
-    /// Every in-window tier is scaled by **板块不透明度**, so the column coat,
-    /// the grouped slabs and the list insets move together instead of drifting
-    /// out of balance. The window's own wash is *not* this function — that one
-    /// reads `windowWashDark` and the 背景不透明度 slider.
-    ///
-    /// The product is clamped at 1. `panelScale` itself already stops at the
-    /// 0.15 recipe (see above), so the clamp only guards a tier that would
-    /// exceed 1 through a hand-edited value; keeping it here means a tier can
-    /// never ask for an alpha SwiftUI would silently squash.
     @MainActor
     static func fill(_ amount: Double) -> Color {
         Color(nsColor: .windowBackgroundColor)
-            .opacity(min(1, amount * GlassOpacityRuntime.shared.panelScale))
+            .opacity(amount * GlassOpacityRuntime.shared.panelOpacity)
+    }
+}
+
+struct PanelBackground: View {
+    let shape: RoundedRectangle
+    let style: AppBackgroundStyle
+    var wash: Double = 1
+    var stroke: Color = SelectionStyle.stroke
+
+    var body: some View {
+        let opacity = style == .solid ? 1 : wash * GlassOpacityRuntime.shared.panelOpacity
+        shape.fill(Color(nsColor: GlassSurfaceFactory.adaptiveCardColor).opacity(opacity))
+            .overlay {
+                if style == .solid {
+                    shape.strokeBorder(stroke, lineWidth: 1)
+                }
+            }
+            .allowsHitTesting(false)
     }
 }
 
@@ -219,13 +180,6 @@ enum GlassStyleKind: String, CaseIterable, Sendable {
     static let surface: GlassStyleKind = .clear
 }
 
-/// Small controls use the window tint; the three columns have an independent
-/// depth plate driven by the panel opacity preference.
-enum GlassPlateStyle: String, Sendable {
-    case windowBackground
-    case columnDepth
-}
-
 /// A reusable Liquid Glass surface.
 ///
 /// macOS 26+ uses the official `NSGlassEffectView`; macOS 14/15 (and 经典 theme
@@ -249,15 +203,8 @@ struct GlassSurface: View {
     /// nested slab from the card behind it without a second opaque layer.
     var fillOpacity: Double = 0
     var plateAlpha: Double = 0.20
-    /// Which plate recipe this surface paints. `.columnDepth` ignores
-    /// `plateAlpha` and uses the appearance-tuned depth plate instead, scaled by
-    /// 板块不透明度 (`GlassOpacityRuntime.panelPlateScale`).
-    var plateStyle: GlassPlateStyle = .windowBackground
-    /// Pin this surface to one background tier instead of following
-    /// 外观 → 背景. The pinned-image toolbar uses it: that plate is always the
-    /// 液态玻璃 recipe, exactly like the capture toolbar's, because it floats
-    /// over the pinned picture rather than over the app's window — and the
-    /// picture is what it has to sample in every setting.
+    /// Toolbars over images have their own material, independent of window appearance.
+    var usesImageMaterial: Bool = false
     var backgroundStyle: AppBackgroundStyle?
     /// How the material samples its backdrop. See
     /// `GlassSurfaceFactory.makeBackdrop(blending:)`: `.behindWindow` (the
@@ -281,7 +228,7 @@ struct GlassSurface: View {
                 interactive: interactive,
                 tint: tint,
                 plateAlpha: plateAlpha,
-                plateStyle: plateStyle,
+                usesImageMaterial: usesImageMaterial,
                 backgroundStyle: backgroundStyle,
                 blending: blending,
                 material: material
@@ -311,7 +258,7 @@ struct GlassSurfaceRepresentable: NSViewRepresentable {
     var interactive: Bool
     var tint: Color?
     var plateAlpha: Double
-    var plateStyle: GlassPlateStyle
+    var usesImageMaterial: Bool
     var backgroundStyle: AppBackgroundStyle?
     var blending: NSVisualEffectView.BlendingMode = .behindWindow
     var material: NSVisualEffectView.Material = .underWindowBackground
@@ -324,7 +271,7 @@ struct GlassSurfaceRepresentable: NSViewRepresentable {
             interactive: interactive,
             tint: tint,
             plateAlpha: plateAlpha,
-            plateStyle: plateStyle,
+            usesImageMaterial: usesImageMaterial,
             backgroundStyle: backgroundStyle,
             blending: blending,
             material: material
@@ -339,7 +286,7 @@ struct GlassSurfaceRepresentable: NSViewRepresentable {
             interactive: interactive,
             tint: tint,
             plateAlpha: plateAlpha,
-            plateStyle: plateStyle,
+            usesImageMaterial: usesImageMaterial,
             backgroundStyle: backgroundStyle,
             blending: blending,
             material: material
@@ -359,7 +306,7 @@ final class GlassSurfaceContainer: NSView {
     private var interactive = false
     private var tint: NSColor?
     private var plateAlpha: Double = 0.20
-    private var plateStyle: GlassPlateStyle = .windowBackground
+    private var usesImageMaterial = false
     /// How the backdrop samples (see `GlassSurfaceFactory.makeBackdrop`), and
     /// with which material. `.behindWindow` is the desktop-sampling default
     /// every window-level surface uses; the pinned-image toolbar passes
@@ -374,10 +321,6 @@ final class GlassSurfaceContainer: NSView {
     /// instead of leaving a stale NSGlassEffectView under an opaque window.
     private var builtForTier: AppBackgroundStyle = .solid
     private var builtWithGlass = true
-    /// The 板块不透明度 the current plate was built with. The plate is an AppKit
-    /// layer colour, not a SwiftUI modifier, so a drag on the panel slider only
-    /// reaches it through `configure` → `rebuild`.
-    private var builtForPanel: Double = GlassOpacityRuntime.panelDefaultValue
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -397,7 +340,7 @@ final class GlassSurfaceContainer: NSView {
         interactive: Bool,
         tint: Color?,
         plateAlpha: Double = 0.20,
-        plateStyle: GlassPlateStyle = .windowBackground,
+        usesImageMaterial: Bool = false,
         backgroundStyle: AppBackgroundStyle? = nil,
         blending: NSVisualEffectView.BlendingMode = .behindWindow,
         material: NSVisualEffectView.Material = .underWindowBackground
@@ -405,18 +348,14 @@ final class GlassSurfaceContainer: NSView {
         let tintColor = tint.map { NSColor($0) }
         // A pinned tier ignores the global 外观 → 背景 while it is pinned, so
         // moving that setting must not rebuild this backdrop.
-        let tier = backgroundStyle ?? AppearanceRuntime.backgroundStyle
+        let tier = usesImageMaterial ? .translucent : (backgroundStyle ?? AppearanceRuntime.backgroundStyle)
         let runtimeChanged = tier != builtForTier
             || AppearanceRuntime.useGlass != builtWithGlass
-        // Only the depth plate reads 板块不透明度; every other surface's plate is
-        // a constant tint, so this comparison is skipped for them.
-        let panelPlateChanged = plateStyle == .columnDepth
-            && GlassOpacityRuntime.shared.panelWash != builtForPanel
         let changed = cornerRadius != self.cornerRadius
             || style != self.style
             || interactive != self.interactive
             || plateAlpha != self.plateAlpha
-            || plateStyle != self.plateStyle
+            || usesImageMaterial != self.usesImageMaterial
             || backgroundStyle != self.backgroundStyleOverride
             || blending != self.blending
             || material != self.material
@@ -426,20 +365,24 @@ final class GlassSurfaceContainer: NSView {
         self.interactive = interactive
         self.tint = tintColor
         self.plateAlpha = plateAlpha
-        self.plateStyle = plateStyle
+        self.usesImageMaterial = usesImageMaterial
         self.blending = blending
         self.material = material
         self.backgroundStyleOverride = backgroundStyle
-        if changed || runtimeChanged || panelPlateChanged || backdrop == nil {
+        if changed || runtimeChanged || backdrop == nil {
             builtForTier = tier
             builtWithGlass = AppearanceRuntime.useGlass
-            builtForPanel = GlassOpacityRuntime.shared.panelWash
             rebuild()
         }
     }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        rebuild()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
         rebuild()
     }
 
@@ -459,10 +402,9 @@ final class GlassSurfaceContainer: NSView {
             interactive: interactive,
             tint: tint,
             plateAlpha: plateAlpha,
-            plateColor: plateStyle == .columnDepth
-                ? GlassSurfaceFactory.columnPlateColor()
-                : nil,
             offscreen: !live,
+            appearance: effectiveAppearance,
+            usesImageMaterial: usesImageMaterial,
             backgroundStyle: backgroundStyleOverride ?? AppearanceRuntime.backgroundStyle,
             blending: blending,
             material: material
@@ -491,12 +433,17 @@ final class GlassSurfaceContainer: NSView {
 /// can assert the class produced for each combination without a window server.
 @MainActor
 enum GlassSurfaceFactory {
+    static let adaptiveCardColor = NSColor(name: nil) { appearance in
+        opaqueCardColor(for: appearance)
+    }
+
     /// Opaque card colour for 纯色 and offscreen renders. This is the old
     /// `floatingCard` tint (window background + 5 % label) baked into a single
     /// opaque colour, so the card keeps its shape without any transparency.
-    static func opaqueCardColor() -> NSColor {
+    nonisolated static func opaqueCardColor(for appearance: NSAppearance) -> NSColor {
+        if LightAppearance.usesLight(appearance) { return LightAppearance.card }
         var resolved = NSColor.windowBackgroundColor
-        AppearanceRuntime.appearance.performAsCurrentDrawingAppearance {
+        appearance.performAsCurrentDrawingAppearance {
             let base = NSColor.windowBackgroundColor.usingColorSpace(.sRGB)
                 ?? NSColor(srgbRed: 0.5, green: 0.5, blue: 0.5, alpha: 1)
             let label = NSColor.labelColor.usingColorSpace(.sRGB)
@@ -515,11 +462,9 @@ enum GlassSurfaceFactory {
         interactive: Bool = false,
         tint: NSColor? = nil,
         plateAlpha: Double = 0.20,
-        /// Explicit plate colour; `nil` means "a copy of the window background
-        /// at `plateAlpha`", which is what every small surface wants. The three
-        /// columns pass the fixed depth tint instead (see `GlassPlateStyle`).
-        plateColor: NSColor? = nil,
         offscreen: Bool,
+        appearance: NSAppearance = AppearanceRuntime.appearance,
+        usesImageMaterial: Bool = false,
         backgroundStyle: AppBackgroundStyle = AppearanceRuntime.backgroundStyle,
         glassAllowed: Bool = AppearanceRuntime.useGlass,
         /// How the material samples. `.behindWindow` — the historical default
@@ -536,17 +481,17 @@ enum GlassSurfaceFactory {
         material: NSVisualEffectView.Material = .underWindowBackground
     ) -> NSView {
         // 纯色 and offscreen: opaque card, never glass, never transparent.
-        guard !offscreen, backgroundStyle != .solid else {
+        guard !offscreen, usesImageMaterial || backgroundStyle != .solid else {
             let card = GlassCardBackdropView()
             card.wantsLayer = true
-            card.layer?.backgroundColor = opaqueCardColor().cgColor
+            card.layer?.backgroundColor = opaqueCardColor(for: appearance).cgColor
             card.layer?.cornerRadius = cornerRadius
             card.layer?.cornerCurve = .continuous
             card.layer?.masksToBounds = true
             return card
         }
 
-        if backgroundStyle == .liquidGlass {
+        if usesImageMaterial {
             // A blurred, lightly tinted panel. The blur is clipped to the same
             // continuous corner as the card, otherwise its square edges show up
             // as stray lines and bites at the corners.
@@ -555,7 +500,7 @@ enum GlassSurfaceFactory {
             container.layer?.cornerRadius = cornerRadius
             container.layer?.cornerCurve = .continuous
             container.layer?.masksToBounds = true
-            let plate = plateColor ?? liquidGlassTint(CGFloat(plateAlpha))
+            let plate = liquidGlassTint(CGFloat(plateAlpha), for: appearance)
             // Only sample when the caller asked for in-window content. On a
             // window-level surface there is nothing of ours behind the plate
             // but the window's own glass, and every blur tried there reads as
@@ -604,12 +549,12 @@ enum GlassSurfaceFactory {
             // the app trusts it). The Liquid Glass style is far more
             // transmissive — measured on the pin toolbar at 2×, over a
             // near-black picture it left the plate at #56575a where black ink
-            // is 2.9:1 — so a plate over arbitrary user content needs the same
-            // kind of floor the window recipe has in `GlassWash.darkScrim`.
+            // is 2.9:1, so the plate uses a separate tint to support legibility.
             if samplesWithGlass {
                 let floorView = NSView()
                 floorView.wantsLayer = true
-                floorView.layer?.backgroundColor = liquidGlassTint(CGFloat(GlassWash.plateFloor)).cgColor
+                let opacity = LightAppearance.usesLight(appearance) ? LightAppearance.imageToolbarFloor : GlassWash.plateFloor
+                floorView.layer?.backgroundColor = liquidGlassTint(opacity, for: appearance).cgColor
                 floorView.frame = container.bounds
                 floorView.autoresizingMask = [.width, .height]
                 container.addSubview(floorView)
@@ -631,23 +576,14 @@ enum GlassSurfaceFactory {
 }
 
 extension GlassSurfaceFactory {
-    /// Columns deepen as the panel opacity increases, independently of the window wash.
-    static func columnPlateColor() -> NSColor {
-        let alpha = min(
-            1,
-            GlassWash.columnPlate
-                * GlassOpacityRuntime.shared.panelPlateScale
-        )
-        return NSColor.black.withAlphaComponent(alpha)
-    }
-
     /// The plate tint every **small** glass surface shares: the 液态玻璃
     /// recipe's 20 % window-background wash. The toolbar's plate and the
     /// scrolling viewfinder's card read this one number, which is what keeps two
     /// surfaces in two different windows looking like the same material.
-    static func liquidGlassTint(_ alpha: CGFloat = 0.20) -> NSColor {
+    static func liquidGlassTint(_ alpha: CGFloat = 0.20, for appearance: NSAppearance = AppearanceRuntime.appearance) -> NSColor {
+        if LightAppearance.usesLight(appearance) { return LightAppearance.glass.withAlphaComponent(alpha) }
         var base = NSColor.windowBackgroundColor
-        AppearanceRuntime.appearance.performAsCurrentDrawingAppearance {
+        appearance.performAsCurrentDrawingAppearance {
             base = NSColor.windowBackgroundColor.usingColorSpace(.sRGB)
                 ?? NSColor(srgbRed: 0.5, green: 0.5, blue: 0.5, alpha: 1)
         }
@@ -655,86 +591,99 @@ extension GlassSurfaceFactory {
     }
 }
 
-/// The main window's background. `solid` is the classic opaque surface;
-/// `translucent` blurs the desktop; `liquidGlass` is the official system glass
-/// (or the same blur on older systems) with nothing painted on top.
+/// The frosted desktop and the window paint are separate layers. The paint sits
+/// above the AppKit material so desktop sampling cannot weaken its opacity.
 struct AppBackground: View {
     let style: AppBackgroundStyle
 
     var body: some View {
-        switch style {
-        case .solid:
-            Color(nsColor: .windowBackgroundColor)
-        case .translucent:
-            // The blur is the window's body; this coat is the only thing
-            // dimming it. 0.60 read as a grey sheet over a bright desktop, so
-            // 2026-10-24 took it to 0.48 — the same "one step thinner" as the
-            // 液态玻璃 wash, which is what keeps 半透明 and 液态玻璃 feeling like
-            // the same family rather than two unrelated materials.
-            ZStack {
-                VisualEffectBackdrop()
-                Color(nsColor: .windowBackgroundColor).opacity(0.48)
-            }
-        case .liquidGlass:
-            // The original recipe, restored: official full-window glass, a 20%
-            // system-background wash for legibility, a diagonal gradient for
-            // depth and a soft radial highlight from above the window. Stripping
-            // these left the material reading as a flat bright sheet.
-            ZStack {
-                GlassBackdropView()
-                LiquidGlassWash()
-            }
-        }
-    }
-}
-
-/// Shared wash for the main window and floating clipboard panel.
-struct LiquidGlassWash: View {
-    var body: some View {
+        let opacity = style == .solid ? 1 : GlassOpacityRuntime.shared.windowOpacity
         ZStack {
-            Color(nsColor: .windowBackgroundColor)
-                .opacity(GlassOpacityRuntime.shared.windowWashDark)
-            Color(nsColor: .windowBackgroundColor)
-                .opacity(GlassWash.darkScrim)
-            LinearGradient(
-                colors: [
-                    Color.white.opacity(0.07),
-                    Color.clear,
-                    Color.black.opacity(0.07)
-                ],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
-            RadialGradient(
-                colors: [
-                    Color.white.opacity(0.10),
-                    Color.white.opacity(0.0)
-                ],
-                center: .init(x: 0.5, y: -0.15),
-                startRadius: 10,
-                endRadius: 640
-            )
+            if opacity > 0 && opacity < 1 {
+                // A restrained frost softens the desktop without washing out
+                // the useful middle of the slider's range.
+                VisualEffectBackdrop(strength: 0.32 * (1 - pow(1 - opacity, 4)))
+            }
+            WindowMaterialTint(style: style).opacity(opacity)
         }
-        // A background must never swallow clicks meant for the content above it.
+        .background {
+            BackdropShadow(isEnabled: style == .solid)
+        }
         .allowsHitTesting(false)
     }
 }
 
-// MARK: - Restored shared styling (rebuilt after a destructive edit)
+/// Applies the shadow preference to the window containing this backdrop.
+private struct BackdropShadow: NSViewRepresentable {
+    let isEnabled: Bool
 
-/// Which backdrop an `AppBackgroundStyle` installs behind the window.
-enum WindowBackdropKind: Equatable {
-    case none
-    case visualEffect
-    case glass
+    func makeNSView(context: Context) -> ShadowView {
+        let view = ShadowView()
+        view.showsShadow = isEnabled
+        return view
+    }
+
+    func updateNSView(_ view: ShadowView, context: Context) {
+        view.showsShadow = isEnabled
+    }
+
+    final class ShadowView: NSView {
+        var showsShadow = true {
+            didSet { updateShadow() }
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            updateShadow()
+        }
+
+        private func updateShadow() {
+            guard let window, window.hasShadow != showsShadow else { return }
+            window.hasShadow = showsShadow
+        }
+    }
 }
 
-extension AppBackgroundStyle {
-    var backdropKind: WindowBackdropKind {
-        switch self {
-        case .solid: .none
-        case .translucent: .visualEffect
-        case .liquidGlass: .glass
+struct WindowMaterialTint: View {
+    static let solidColor = NSColor(name: nil) { appearance in
+        LightAppearance.usesLight(appearance) ? LightAppearance.solid : .windowBackgroundColor
+    }
+    private static let translucentColor = NSColor(name: nil) { appearance in
+        LightAppearance.usesLight(appearance) ? LightAppearance.blurWash : .windowBackgroundColor
+    }
+
+    let style: AppBackgroundStyle
+
+    var body: some View {
+        Color(nsColor: style == .solid ? Self.solidColor : Self.translucentColor)
+    }
+}
+
+/// Shows a simulated backdrop in settings without reading the user's desktop.
+struct WindowMaterialSample: View {
+    let style: AppBackgroundStyle
+
+    var body: some View {
+        GeometryReader { geometry in
+            let size = geometry.size
+            ZStack {
+                if style == .translucent {
+                    ZStack {
+                        LinearGradient(colors: [Color(red: 0.51, green: 0.71, blue: 0.81),
+                                                Color(red: 0.73, green: 0.67, blue: 0.78)],
+                                       startPoint: .topLeading, endPoint: .bottomTrailing)
+                        Ellipse()
+                            .fill(Color(red: 0.90, green: 0.78, blue: 0.68))
+                            .frame(width: size.width * 0.94, height: size.height * 0.93)
+                            .offset(x: size.width * 0.32, y: size.height * 0.34)
+                    }
+                    .padding(-size.height * 0.20)
+                    .blur(radius: size.height * 0.24)
+                }
+                WindowMaterialTint(style: style)
+                    .opacity(style == .solid ? 1 : 0.64)
+            }
+            .clipped()
         }
     }
 }
@@ -766,7 +715,10 @@ enum SelectionStyle {
 /// light and the dark ground while remaining clearly below `Color.secondary`
 /// (which is the row-subtitle tier).
 enum SupportingInk {
-    static let text = Color.primary.opacity(0.45)
+    static let text = Color(nsColor: NSColor(name: nil) { appearance in
+        if LightAppearance.usesLight(appearance) { return NSColor.black.withAlphaComponent(0.64) }
+        return NSColor.white.withAlphaComponent(0.45)
+    })
 }
 
 /// The chip drawn behind a selected (or hovered) row.
@@ -880,14 +832,18 @@ extension View {
 struct VisualEffectBackdrop: NSViewRepresentable {
     var material: NSVisualEffectView.Material = .underWindowBackground
     var blending: NSVisualEffectView.BlendingMode = .behindWindow
+    var strength: Double = 1
 
     func makeNSView(context: Context) -> NSVisualEffectView {
-        Self.makeBackdrop(material: material, blending: blending)
+        let view = Self.makeBackdrop(material: material, blending: blending)
+        view.alphaValue = strength
+        return view
     }
 
     func updateNSView(_ view: NSVisualEffectView, context: Context) {
         view.material = material
         view.blendingMode = blending
+        view.alphaValue = strength
     }
 
     static func makeBackdrop(
@@ -906,22 +862,3 @@ struct VisualEffectBackdrop: NSViewRepresentable {
 /// A plain layer-backed card: used for the opaque fallback and for panels that
 /// must be a flat tint rather than a second material.
 final class GlassCardBackdropView: NSView {}
-
-/// The window's back layer: the official material on macOS 26+, the blur below.
-struct GlassBackdropView: NSViewRepresentable {
-    func makeNSView(context: Context) -> NSView {
-        Self.makeBackdrop()
-    }
-
-    func updateNSView(_ view: NSView, context: Context) {}
-
-    static func makeBackdrop() -> NSView {
-        if #available(macOS 26.0, *), AppearanceRuntime.useGlass {
-            let glass = NSGlassEffectView()
-            glass.style = .regular
-            glass.wantsLayer = true
-            return glass
-        }
-        return VisualEffectBackdrop.makeBackdrop()
-    }
-}

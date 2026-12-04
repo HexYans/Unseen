@@ -41,7 +41,6 @@ struct MainView: View {
     @FocusState private var searchFocused: Bool
 
     var body: some View {
-        // Pass the material explicitly so all three AppKit-backed columns update together.
         let backgroundStyle = model.settings.backgroundStyleValue
 
         HStack(spacing: MainColumnMetrics.gutter) {
@@ -67,7 +66,7 @@ struct MainView: View {
             AppBackground(style: backgroundStyle)
                 .ignoresSafeArea()
         }
-        .preferredColorScheme(.dark)
+        .environment(\.colorScheme, AppearanceRuntime.colorScheme)
     }
 
     /// The middle column's contents. History and pins list their items;
@@ -464,10 +463,12 @@ struct MainView: View {
                     RoundedRectangle(cornerRadius: 11, style: .continuous)
                         .fill(GlassWash.fill(GlassWash.inset))
                 )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 11, style: .continuous)
-                        .strokeBorder(Color.primary.opacity(0.07), lineWidth: 1)
-                )
+                .overlay {
+                    if model.settings.backgroundStyleValue == .solid {
+                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            .strokeBorder(Color.primary.opacity(0.07), lineWidth: 1)
+                    }
+                }
                 .padding(.horizontal, 8)
                 .padding(.bottom, 8)
             }
@@ -520,15 +521,10 @@ struct MainView: View {
         case .album:
             AlbumPage(model: model, groupID: $navigation.groupID)
         case .capture:
-            // The middle column picked one of the four modes; the right pane is
-            // that mode's *own* settings page, drawn in full (no group filter),
-            // with the page's 开始截图 action kept in the header so the tool page
-            // still starts a capture.
+            // Show every settings group for the capture mode selected in the middle column.
             SettingsView(
                 model: model,
-                section: navigation.captureTool.settingsSection,
-                groupID: PageGroupID.none,
-                action: captureToolAction
+                section: navigation.captureTool.settingsSection
             )
         case .settings:
             // The middle column lists this page's groups (on 快捷键, its four
@@ -538,23 +534,6 @@ struct MainView: View {
                 section: navigation.settingsSection,
                 groupID: navigation.groupID
             )
-        }
-    }
-
-    /// The 截图工具 page's header action: start the selected mode. 固定大小 has no
-    /// `CaptureMode`; it opens the preset entry instead (the same one the menu's
-    /// 预设区域尺寸截图 uses).
-    private var captureToolAction: SettingsPageAction {
-        let tool = navigation.captureTool
-        return SettingsPageAction(
-            title: "开始截图",
-            symbol: "camera.viewfinder"
-        ) {
-            if let mode = tool.captureMode {
-                model.onRequestCapture?(mode)
-            } else {
-                model.onRequestPresetCapture?()
-            }
         }
     }
 
@@ -619,44 +598,16 @@ private struct SidebarPinRow: View {
 }
 
 extension View {
-    /// A rounded panel lifted off the window background — the shape Telegram's
-    /// left column uses.
-    ///
-    /// Three large surfaces use this (left navigation, middle list, right
-    /// detail). On macOS 26 they become Liquid Glass; on 14/15 a blur; under
-    /// 实色 they turn into opaque cards so the layout never goes see-through.
-    ///
-    /// - Parameter backgroundStyle: the 外观 → 风格 tier, handed in by
-    ///   `MainView` from the observable settings. Every column must receive it
-    ///   as a *value*: the AppKit backdrop can only rebuild when SwiftUI pushes
-    ///   a new `updateNSView`, and a tier read from a global inside the
-    ///   backdrop leaves whichever column did not re-render on the old
-    ///   material. One input, three cards, one update path.
+    /// Apply the panel opacity to the column background, keeping the contents fully visible.
     func floatingCard(
         backgroundStyle: AppBackgroundStyle,
         cornerRadius: CGFloat = 12
     ) -> some View {
-        self
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        return self
             .background {
-                GlassSurface(
-                    cornerRadius: cornerRadius,
-                    // `.surface` (the official `.clear` glass), not `.regular`:
-                    // these cards already sit on the window's own glass, and a
-                    // second `.regular` material stacks into an opaque-looking
-                    // dark slab instead of transmitting the backdrop.
-                    style: .surface,
-                    // The card coat scales with 板块不透明度 inside
-                    // `GlassWash.fill`; its plate is the black depth wash, also
-                    // scaled by that slider (0 % erases both — the owner's
-                    // requirement was that 0 % really clears the card).
-                    // The stronger hairline carries the structure now that the
-                    // fill is close to the window.
-                    fillOpacity: GlassWash.card,
-                    plateStyle: .columnDepth,
-                    backgroundStyle: backgroundStyle,
-                    borderColor: Color.primary.opacity(0.10)
-                )
+                PanelBackground(shape: shape, style: backgroundStyle, stroke: Color.primary.opacity(0.10))
             }
-            .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            .clipShape(shape)
     }
 }

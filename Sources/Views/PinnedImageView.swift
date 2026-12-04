@@ -12,6 +12,8 @@ struct PinnedImageView: View {
     let onSave: () -> Void
     let onOpacity: (Double) -> Void
     let onFitToActualSize: () -> Void
+    let forceToolbarVisible: Bool?
+    private let toolbarBounds: CGRect
 
     @State private var isHovering = false
     @State private var isOpacityMenuOpen = false
@@ -21,29 +23,48 @@ struct PinnedImageView: View {
     /// range the menu offers.
     private static var opacityChoices: [Double] { PinOpacity.choices }
 
+    init(image: NSImage, state: PinPanelState, onClose: @escaping () -> Void, onCopy: @escaping () -> Void,
+         onSave: @escaping () -> Void, onOpacity: @escaping (Double) -> Void,
+         onFitToActualSize: @escaping () -> Void, forceToolbarVisible: Bool? = nil) {
+        self.image = image
+        self.state = state
+        self.onClose = onClose
+        self.onCopy = onCopy
+        self.onSave = onSave
+        self.onOpacity = onOpacity
+        self.onFitToActualSize = onFitToActualSize
+        self.forceToolbarVisible = forceToolbarVisible
+        toolbarBounds = Self.contentBounds(for: image)
+    }
+
     var body: some View {
-        ZStack(alignment: .topTrailing) {
+        GeometryReader { geometry in
+            let size = Self.fittedSize(for: image.size, within: geometry.size)
             Image(nsImage: image)
                 .resizable()
-                .aspectRatio(contentMode: .fit)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .frame(width: size.width, height: size.height)
                 .contentShape(Rectangle())
                 // Double-click closes the pin, exactly like the context menu's
                 // 关闭. `PinnedImagePanel.sendEvent` only starts a window drag
                 // after 3 pt, so this click can never be interpreted as one.
                 .onTapGesture(count: 2) { onClose() }
-
-            // Kept alive while the popover is open: moving the pointer into the
-            // popover leaves the image, and tearing the toolbar down would take
-            // the popover's anchor with it — which closed the menu mid-selection.
-            if isHovering || isOpacityMenuOpen {
-                toolbar
-                    .padding(6)
-                    .transition(
-                        .scale(scale: 0.86, anchor: .topTrailing)
-                        .combined(with: .opacity)
-                    )
-            }
+                .overlay(alignment: .topLeading) {
+                    // Keep the popover's anchor alive even if the pointer leaves the pin.
+                    if (forceToolbarVisible ?? isHovering) || isOpacityMenuOpen {
+                        let content = toolbarBounds.applying(CGAffineTransform(scaleX: size.width, y: size.height))
+                        ViewThatFits(in: [.horizontal, .vertical]) {
+                            toolbar.fixedSize().padding(6)
+                            compactToolbar.fixedSize().padding(6)
+                            Color.clear.frame(width: 0, height: 0)
+                        }
+                        .transition(.scale(scale: 0.86, anchor: .topTrailing).combined(with: .opacity))
+                        .frame(width: content.width, height: content.height, alignment: .topTrailing)
+                        .clipped()
+                        .offset(x: content.minX, y: content.minY)
+                    }
+                }
+                .clipped()
+                .frame(width: geometry.size.width, height: geometry.size.height)
         }
         // No border: the pinned image is the artwork, and a stroke around it
         // reads as a stray rectangle sitting outside the picture.
@@ -56,8 +77,42 @@ struct PinnedImageView: View {
         .contextMenu { menu }
     }
 
+    static func fittedSize(for image: CGSize, within bounds: CGSize) -> CGSize {
+        guard image.width > 0, image.height > 0 else { return bounds }
+        let scale = min(bounds.width / image.width, bounds.height / image.height)
+        return CGSize(width: image.width * scale, height: image.height * scale)
+    }
+
+    /// Find the picture inside any transparent padding or screenshot shadow.
+    /// Measure once at pin creation, then scale the normalized rectangle during zoom.
+    private static func contentBounds(for image: NSImage) -> CGRect {
+        let full = CGRect(x: 0, y: 0, width: 1, height: 1)
+        guard let raster = image.cgImage(forProposedRect: nil, context: nil, hints: nil),
+              ![.none, .noneSkipFirst, .noneSkipLast].contains(raster.alphaInfo) else { return full }
+        let scale = min(1, 256.0 / CGFloat(max(raster.width, raster.height)))
+        let width = max(1, Int(CGFloat(raster.width) * scale))
+        let height = max(1, Int(CGFloat(raster.height) * scale))
+        guard let alpha = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+                                    space: CGColorSpaceCreateDeviceRGB(),
+                                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+              let bytes = alpha.data?.assumingMemoryBound(to: UInt8.self) else { return full }
+        alpha.draw(raster, in: CGRect(x: 0, y: 0, width: width, height: height))
+        var left = width, top = height, right = 0, bottom = 0
+        for y in 0..<height {
+            for x in 0..<width where bytes[y * alpha.bytesPerRow + x * 4 + 3] >= 192 {
+                left = min(left, x)
+                top = min(top, y)
+                right = max(right, x + 1)
+                bottom = max(bottom, y + 1)
+            }
+        }
+        guard left < right, top < bottom else { return full }
+        return CGRect(x: CGFloat(left) / CGFloat(width), y: CGFloat(top) / CGFloat(height),
+                      width: CGFloat(right - left) / CGFloat(width), height: CGFloat(bottom - top) / CGFloat(height))
+    }
+
     private var toolbar: some View {
-        HStack(spacing: 3) {
+        toolbarPlate(HStack(spacing: 3) {
             PinToolButton(symbol: "doc.on.doc", help: "复制图片", action: onCopy)
             PinToolButton(symbol: "square.and.arrow.down", help: "存储为…", action: onSave)
             PinToolButton(
@@ -70,7 +125,27 @@ struct PinnedImageView: View {
             zoomChip
 
             PinToolButton(symbol: "xmark", help: "关闭", tint: .red, action: onClose)
-        }
+        })
+    }
+
+    private var compactToolbar: some View {
+        toolbarPlate(
+            Menu {
+                menu
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 11, weight: .semibold))
+                    .frame(width: 22, height: 22)
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .accessibilityLabel("钉图选项")
+            .help("钉图选项")
+        )
+    }
+
+    private func toolbarPlate<Content: View>(_ content: Content) -> some View {
+        content
         .padding(4)
         // The one plate: the app's shared 液态玻璃 surface (`GlassStyle.swift`),
         // sampling **inside this window** so the pinned picture itself is the
@@ -83,7 +158,7 @@ struct PinnedImageView: View {
                 cornerRadius: PinToolbarSurface.plateCornerRadius,
                 style: .surface,
                 plateAlpha: PinToolbarSurface.plateAlpha,
-                backgroundStyle: .liquidGlass,
+                usesImageMaterial: true,
                 blending: PinToolbarSurface.plateBlending,
                 material: PinToolbarSurface.plateMaterial,
                 showsBorder: false

@@ -254,8 +254,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     /// captured.
     private var hoveredPick: WindowPick?
     private var hoverPoint: CGPoint?
-    /// Edges the moving corner can magnet to: windows plus the screen.
-    private var snapTargets: [CGRect] = []
+    private var selectionSnapping: SelectionSnapping?
     /// iShot's "tap Control to hide the toolbar" state.
     private var toolbarSuppressed = false
     private var controlWasDown = false
@@ -1257,6 +1256,11 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     private func pointerMode(at point: CGPoint?) -> PointerCursorMode {
         if isRecordingLive || mode == .multiWindow { return .arrow }
         if !rendersOffscreen, window != nil, !NSApp.isActive { return .arrow }
+        let canTrack = !crosshair.isHidden && !crosshair.isFrozen && crosshair.hasTrackingCursorImage
+        // While a drag owns the pointer, floating controls must not switch the cursor out from under it.
+        if canTrack, point != nil, selectionBorder.isCreatingSelection || selectionBorder.activeHandle != nil {
+            return .overlay
+        }
         if let point {
             if let field = textInputField, field.frame.contains(point) { return .iBeam }
             if !indicator.isHidden, indicator.frame.contains(point) { return sizeEditActive ? .iBeam : .arrow }
@@ -1265,8 +1269,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
                 || !scrollWheelButton.isHidden && scrollWheelButton.frame.contains(point) { return .arrow }
         }
         if isScrollActive || armedWindowPick != nil || !windowSelection.windows.isEmpty { return .arrow }
-        if !crosshair.isHidden, !crosshair.isFrozen, crosshair.hasTrackingCursorImage,
-           let point, bounds.contains(point) { return .overlay }
+        if canTrack, let point, bounds.contains(point) { return .overlay }
         if currentTool.isTextTool { return .iBeam }
         if currentTool == .move && selectionBorder.hasSelection { return .arrow }
         return .crosshair
@@ -1281,7 +1284,9 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         }
         crosshair.trackingAxes = axes
         crosshair.showsTrackingCursor = mode == .overlay
-        if !crosshair.isFrozen { crosshair.point = mode == .overlay ? lastPointerPoint : nil }
+        if !crosshair.isFrozen {
+            crosshair.point = mode == .overlay ? lastPointerPoint.map(selectionBorder.guidePoint(at:)) : nil
+        }
         if pointerCursorMode != mode {
             pointerCursorMode = mode
             window?.invalidateCursorRects(for: self)
@@ -1323,13 +1328,6 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
 
     // MARK: - Crosshair freeze
 
-    /// Pin the cross to the corner the drag was released on.
-    ///
-    /// The release point *is* a corner of the finished rectangle (snapping and
-    /// the ratio lock can move the edge away from the raw pointer, which is why
-    /// the corner is taken from the rect and only *chosen* by the pointer). The
-    /// two arms then run along the right/left and bottom/top edges out to the
-    /// screen edges, so they coincide with the selection's own two edges.
     /// Whether the cross should be on screen at all.
     ///
     /// The crosshair is a *framing* aid: it helps while the user is choosing the
@@ -1341,6 +1339,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
             || selectionBorder.isCreatingSelection || selectionBorder.activeHandle != nil)
     }
 
+    /// Choose the nearest corner of the finished crop so both guides lie along its edges.
     private func freezeCrosshair(for rect: CGRect, releasedAt point: CGPoint) {
         guard showCrosshair, !windowConfirmationOnly,
               !rect.isEmpty else {
@@ -1390,7 +1389,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
               !crosshair.isFrozen,
               armedWindowPick == nil,
               windowSelection.windows.isEmpty,
-              let point,
+              let point = point.map(selectionBorder.guidePoint(at:)),
               bounds.contains(point),
               loupe.magnifiedImage != nil,
               !isPointOnToolbar(point, padding: 6),
@@ -1600,6 +1599,15 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         // (it freezes again on release).
         unfreezeCrosshair()
         selectionBorder.beginInteraction(at: point, screenBounds: bounds)
+        if selectionBorder.isCreatingSelection {
+            if windowPickEnabled, !usesInjectedWindowCandidates, lastWindowRefresh == 0 {
+                refreshCandidateWindows()
+            }
+            let targets = candidateWindows.map { $0.bounds.intersection(bounds) }
+            selectionSnapping = SelectionSnapping(targets: targets + [bounds])
+        } else {
+            selectionSnapping = nil
+        }
         layoutSelection()
     }
 
@@ -1610,7 +1618,6 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         // Window confirmation has no rectangle gesture.
         if windowConfirmationOnly { return }
         let point = localPoint(for: event)
-        lastPointerPoint = point
 
         // A paint stroke must not disturb the box that defines it. In the
         // armed-window state that box *is* `armedWindowPick`, so the drop below
@@ -1619,6 +1626,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         // `continueStroke`, and the whole stroke was discarded on mouse-up.
         // Painting therefore wins over the drop.
         if isPainting {
+            lastPointerPoint = point
             updateLoupe(at: point)
             continueStroke(to: point)
             return
@@ -1639,26 +1647,23 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
             if max(abs(point.x - origin.x), abs(point.y - origin.y)) >= selectionBorder.pixelSide {
                 draggedSelection = true
             }
-            if !draggedSelection { return }
+            if !draggedSelection {
+                lastPointerPoint = point
+                updateLoupe(at: point)
+                return
+            }
             selectionPoint = creationEndpoint(from: origin, to: point)
         }
-        updateLoupe(at: point)
 
         selectionBorder.continueInteraction(to: selectionPoint)
+        lastPointerPoint = point
         layoutSelection()
     }
 
-    /// Leave short axes where the user put them: a nearby edge must not
-    /// swallow a narrow strip or turn it into a larger crop.
     private func creationEndpoint(from origin: CGPoint, to point: CGPoint) -> CGPoint {
-        var end = point
-        if !snapTargets.isEmpty {
-            let snapped = SelectionSnapping.snap(point, targets: snapTargets)
-            if abs(point.x - origin.x) > SelectionSnapping.threshold { end.x = snapped.x }
-            if abs(point.y - origin.y) > SelectionSnapping.threshold { end.y = snapped.y }
-        }
-        if let lockedAspect { end = AspectLock.adjust(anchor: origin, point: end, ratio: lockedAspect) }
-        return end
+        let corner = selectionSnapping?.snap(point, from: origin) ?? point
+        guard let lockedAspect else { return corner }
+        return AspectLock.adjust(anchor: origin, point: corner, ratio: lockedAspect)
     }
 
     override func mouseUp(with event: NSEvent) {
@@ -1711,6 +1716,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         if wasCreating, let origin {
             interactionPoint = tapped ? origin : creationEndpoint(from: origin, to: point)
         }
+        selectionSnapping = nil
         selectionBorder.endInteraction(at: interactionPoint)
         layoutSelection()
 
@@ -3068,7 +3074,6 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         windowPickCandidates = stack.candidates
         windowPickMenubarHeights = stack.menubarHeights
         windowPickScreenHeight = screenFrame.height
-        snapTargets = candidateWindows.map { $0.bounds.intersection(bounds) } + [bounds]
         if mode == .multiWindow || !windowSelection.windows.isEmpty {
             // Windows close while the overlay is up; a stale id would be
             // impossible to capture later.
@@ -3789,7 +3794,6 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     func setWindowPickCandidatesForTesting(_ candidates: [WindowCandidate]) {
         windowPickCandidates = candidates
         candidateWindows = multiWindowCandidates(in: candidates)
-        snapTargets = candidates.map(\.bounds) + [bounds]
         usesInjectedWindowCandidates = true
     }
 

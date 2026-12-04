@@ -1,16 +1,6 @@
 import AppKit
 import SwiftUI
 
-/// An optional primary action in a settings page's header.
-///
-/// 截图 → 截图 uses it to keep the old capture page's 开始截图 button: the
-/// right pane is that mode's settings page, but the page still starts a capture.
-struct SettingsPageAction {
-    let title: String
-    let symbol: String
-    let handler: () -> Void
-}
-
 /// Vertical rhythm of a settings page header.
 ///
 /// Every settings page draws the same big title / subtitle block, so the
@@ -53,9 +43,6 @@ struct SettingsView: View {
     /// Which group of this page the middle column has selected. Only that group
     /// is drawn on the right; the middle column already lists the rest.
     var groupID: String = PageGroupID.none
-    /// Shown at the trailing edge of the page header, when the page has a
-    /// primary verb (only 截图 today).
-    var action: SettingsPageAction? = nil
     @State private var newBundleID = ""
     @State private var toast: String?
     @State private var screenRecordingGranted = ScreenCapture.hasScreenRecordingPermission
@@ -183,7 +170,7 @@ struct SettingsView: View {
     /// The 不透明度 read-out: a percentage, because the slider is 0–1 and
     /// "10%" says more at a glance than "0.10". Rounded to whole percent —
     /// the slider's 0.01 step *is* one percent, so no precision is lost.
-    private static func percentLabel(_ value: Double) -> String {
+    static func percentLabel(_ value: Double) -> String {
         "\(Int((value * 100).rounded()))%"
     }
 
@@ -272,35 +259,15 @@ struct SettingsView: View {
 
     /// Big title + one-line description, the same header every other page uses.
     private func pageHeader(_ subtitle: String) -> some View {
-        // `.center` keeps the trailing primary action (`开始截图`) centred on
-        // the title block instead of pinning it to the title's cap line.
-        HStack(alignment: .center, spacing: 12) {
-            VStack(alignment: .leading, spacing: SettingsPageMetrics.headerTitleSpacing) {
-                Text(section.title)
-                    .font(.system(size: 26, weight: .bold))
-                Text(subtitle)
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            Spacer(minLength: 8)
-            if let action {
-                // `.borderedProminent` with a `Color.primary` tint resolves to
-                // AppKit's own white pill (the tint does not survive the
-                // control's own bezel drawing), which is the same pure-white
-                // slab the owner rejected on 去授权 / 检查. The header verb now
-                // wears the row buttons' primary capsule one step taller.
-                NeutralCapsuleButton(
-                    title: action.title,
-                    symbol: action.symbol,
-                    emphasis: .primary,
-                    height: 28,
-                    fontSize: 12,
-                    help: action.title,
-                    action: action.handler
-                )
-            }
+        VStack(alignment: .leading, spacing: SettingsPageMetrics.headerTitleSpacing) {
+            Text(section.title)
+                .font(.system(size: 26, weight: .bold))
+            Text(subtitle)
+                .font(.system(size: 12))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     /// A titled slab: grey section header plus the rounded row container.
@@ -2296,7 +2263,7 @@ struct SettingsView: View {
     // MARK: - 外观
 
     private var appearanceTab: some View {
-        page("调整窗口材质、背景与板块的不透明度，以及图标配色。") {
+        page("选择外观，调整窗口材质、不透明度和图标配色。") {
             if isSelected(PageGroupID.theme) { appearanceTopicGroup }
             if isSelected(PageGroupID.iconColour) { iconColourGroup }
         }
@@ -2327,6 +2294,14 @@ struct SettingsView: View {
             "主题",
             footer: Self.appearanceOpacityFooter
         ) {
+            GroupRow(symbol: "circle.lefthalf.filled", color: .gray, title: "外观") {
+                NeutralSegmentedControl(
+                    items: AppAppearanceTheme.allCases,
+                    selection: binding(\.appearanceTheme),
+                    title: { $0.title }
+                )
+            }
+            GroupDivider()
             GroupRow(
                 symbol: "square.on.square",
                 color: .blue,
@@ -2334,7 +2309,7 @@ struct SettingsView: View {
                 subtitle: settings.backgroundStyleValue.detail
             )
             HStack(spacing: 14) {
-                ForEach(AppBackgroundStyle.displayOrder) { style in
+                ForEach(AppBackgroundStyle.allCases) { style in
                     MaterialPreview(
                         style: style,
                         selected: settings.backgroundStyleValue == style
@@ -2352,24 +2327,16 @@ struct SettingsView: View {
             // TWO opacities, one per layer. Each label names its own layer, so
             // the two rows can never be confused for each other:
             //
-            // * 背景不透明度 — `glassOpacity`, the window's glass wash.
-            // * 板块不透明度 — `panelOpacity`, the three column cards.
-            //
-            // The labels say 不透明度, not 透明度, because the numbers are
-            // *opacities*: 0 % = fully clear, 100 % = the solid coat. Under 实色
-            // neither layer exists (the window is an opaque card and every
-            // surface falls back to one), so both sliders are disabled there and
-            // a note says why.
             VStack(alignment: .leading, spacing: 12) {
                 opacitySlider(
                     label: Self.appearanceOpacityLabels[0],
-                    detail: "只改窗口那一层玻璃底色",
+                    detail: "窗口底色与磨砂背景",
                     value: binding(\.glassOpacity),
                     isEnabled: !isSolidBackground
                 )
                 opacitySlider(
                     label: Self.appearanceOpacityLabels[1],
-                    detail: "只改三栏卡片（含卡片里的分组与列表底）",
+                    detail: "三栏卡片及分组、列表的底色",
                     value: binding(\.panelOpacity),
                     isEnabled: !isSolidBackground
                 )
@@ -2411,14 +2378,8 @@ struct SettingsView: View {
                     .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(SupportingInk.text)
             }
-            Slider(
-                value: value,
-                in: GlassOpacityRuntime.range,
-                // 0.01 lands on a round percentage every time.
-                step: 0.01
-            )
-            .controlSize(.small)
-            .disabled(!isEnabled)
+            AppearanceOpacitySlider(value: value, label: label, isEnabled: isEnabled)
+                .frame(height: 16)
         }
         .opacity(isEnabled ? 1 : 0.45)
         .help("\(label)：0% 最透，100% 最实")
@@ -2431,11 +2392,11 @@ struct SettingsView: View {
 
     /// The 主题 card's footer: one sentence per slider, plus the 实色 caveat.
     static let appearanceOpacityFooter =
-        "背景不透明度调整窗口底色，板块不透明度调整三栏卡片和列表。0% 最透，100% 最实。实色档的两个滑条都不生效。"
+        "背景不透明度控制窗口，板块不透明度控制卡片。0% 全透明，100% 完全不透明。实色固定不透明。"
 
     /// The line shown under the sliders while 风格 is 实色.
     static let appearanceSolidOpacityNote =
-        "当前是实色档：窗口和卡片都是不透明卡片，两个不透明度滑条已禁用。"
+        "实色下窗口和卡片始终不透明，两个滑条已禁用。"
 
     // MARK: - 隐私
 
@@ -2710,21 +2671,8 @@ struct SettingsView: View {
     }
 }
 
-/// White keyline and soft halo used on the selected material thumbnail.
-enum ThemeSelectionRing {
-    /// Draw outside the thumbnail so its contents retain their full size.
-    static let width: CGFloat = 2
-    static let inset: CGFloat = -3
-    static let cornerRadius: CGFloat = 11
-    static let color = Color.white.opacity(0.92)
-    /// The halo under the white line. Low alpha + a blur, never a hard stroke.
-    static let halo = Color.black.opacity(0.30)
-    static let haloRadius: CGFloat = 2.5
-    /// The selected tile lifts a hair; the label already goes semibold.
-    static let scale: CGFloat = 1.02
-}
-
 private struct MaterialPreview: View {
+    @State private var hovering = false
     let style: AppBackgroundStyle
     let selected: Bool
     let action: () -> Void
@@ -2733,8 +2681,7 @@ private struct MaterialPreview: View {
         Button(action: action) {
             VStack(spacing: 6) {
                 ZStack {
-                    RoundedRectangle(cornerRadius: 9, style: .continuous)
-                        .fill(background)
+                    WindowMaterialSample(style: style)
                     VStack(spacing: 0) {
                         HStack(spacing: 3) {
                             Circle().fill(.red).frame(width: 5, height: 5)
@@ -2748,53 +2695,27 @@ private struct MaterialPreview: View {
                     }
                 }
                 .frame(width: 92, height: 62)
-                // The tile's own edge stays quiet; it is what the *unselected*
-                // mocks look like, so selected/unselected share one silhouette.
+                .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: 9, style: .continuous)
                         .strokeBorder(Color.primary.opacity(0.15), lineWidth: 1)
                 )
-                .overlay(alignment: .center) {
-                    if selected {
-                        RoundedRectangle(
-                            cornerRadius: ThemeSelectionRing.cornerRadius,
-                            style: .continuous
-                        )
-                        .stroke(ThemeSelectionRing.color, lineWidth: ThemeSelectionRing.width)
-                        .padding(ThemeSelectionRing.inset)
-                        .shadow(
-                            color: ThemeSelectionRing.halo,
-                            radius: ThemeSelectionRing.haloRadius
-                        )
-                    }
-                }
-                .scaleEffect(selected ? ThemeSelectionRing.scale : 1)
-
                 Text(style.title)
                     .font(.system(size: 11, weight: selected ? .semibold : .regular))
                     .foregroundStyle(selected ? Color.primary : Color.secondary)
                     .lineLimit(1)
+                    .padding(.horizontal, 8)
+                    .frame(height: 20)
+                    .background {
+                        SelectionBackground(selected: selected, hovered: hovering, cornerRadius: 6)
+                    }
             }
+            .padding(5)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-    }
-
-    private var background: LinearGradient {
-        switch style {
-        case .solid:
-            LinearGradient(colors: [Color(white: 0.28), Color(white: 0.16)], startPoint: .top, endPoint: .bottom)
-        case .translucent:
-            LinearGradient(
-                colors: [.blue.opacity(0.45), .purple.opacity(0.30), .white.opacity(0.35)],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
-        case .liquidGlass:
-            LinearGradient(
-                colors: [.cyan.opacity(0.65), .blue.opacity(0.55), .purple.opacity(0.55)],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
-        }
+        .onHover { hovering = $0 }
+        .animation(SelectionStyle.hoverAnimation, value: hovering)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }

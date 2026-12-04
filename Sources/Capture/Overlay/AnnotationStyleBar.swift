@@ -24,7 +24,7 @@ final class AnnotationStyleBar: NSView {
         setAccessibilityRole(.toolbar)
         setAccessibilityLabel("标注样式")
         let options = NSMenu()
-        options.appearance = AppearanceRuntime.appearance
+        options.appearance = AppearanceRuntime.overrideAppearance
         let reset = options.addItem(withTitle: "恢复当前工具的默认样式", action: #selector(resetStyle), keyEquivalent: "")
         reset.target = self
         menu = options
@@ -155,7 +155,7 @@ final class AnnotationStyleBar: NSView {
         guard !offscreen, window?.isVisible == true else { return }
         if colorPopover?.isShown == true { dismissColorEditor(); return }
         let popover = NSPopover()
-        popover.appearance = AppearanceRuntime.appearance
+        popover.appearance = AppearanceRuntime.overrideAppearance
         popover.behavior = .transient
         let editor = StyleColorEditor(color: style.nsColor) { [weak self] color in self?.applyCustomColor(color) }
         popover.contentViewController = NSHostingController(rootView: editor)
@@ -442,7 +442,8 @@ private final class StyleFillButton: NSButton {
         StyleTile.draw(in: tile, fill: checked ? .labelColor : .labelColor.withAlphaComponent(0.08),
                        border: checked ? .labelColor : .secondaryLabelColor)
         if checked {
-            StyleTile.drawSymbol("checkmark", in: tile, size: 10, weight: .bold, color: .black)
+            let ink: NSColor = LightAppearance.usesLight(effectiveAppearance) ? .white : .black
+            StyleTile.drawSymbol("checkmark", in: tile, size: 10, weight: .bold, color: ink)
         }
         text.draw(at: CGPoint(x: x + StyleTile.side + gap, y: floor(bounds.midY - size.height / 2)),
                   withAttributes: attributes)

@@ -47,30 +47,18 @@ struct HistoryPanel: View {
             footer
         }
         .frame(width: 420, height: 560)
-        // Same material as the main window: official Liquid Glass plus the
-        // shared wash. The panel window is borderless and non-opaque, so this
-        // lets the desktop show through instead of a flat `.regularMaterial`
-        // sheet.
         .background {
-            ZStack {
-                if AppearanceRuntime.backgroundStyle == .solid {
-                    // 纯色 promises every glass surface degrades to a solid
-                    // card; the panel is a window-level surface, so it has to
-                    // honour that too instead of tinting whatever is behind it.
-                    Color(nsColor: .windowBackgroundColor)
-                } else {
-                    GlassBackdropView()
-                    LiquidGlassWash()
-                }
-            }
-            .clipShape(RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous))
-            .allowsHitTesting(false)
+            AppBackground(style: model.settings.backgroundStyleValue)
+                .clipShape(RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous))
+                .allowsHitTesting(false)
         }
         .clipShape(RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous)
-                .strokeBorder(SelectionStyle.stroke, lineWidth: 1)
-        )
+        .overlay {
+            if model.settings.backgroundStyleValue == .solid {
+                RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous)
+                    .strokeBorder(SelectionStyle.stroke, lineWidth: 1)
+            }
+        }
         .onAppear { searchFocused = true }
         .alert(
             "出错了",
@@ -81,6 +69,7 @@ struct HistoryPanel: View {
             actions: { Button("好") { model.dismissError() } },
             message: { Text(model.lastError ?? "") }
         )
+        .environment(\.colorScheme, AppearanceRuntime.colorScheme)
     }
 
     // MARK: - Actions

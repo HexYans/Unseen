@@ -48,7 +48,7 @@ final class SizeIndicatorView: NSView, NSTextFieldDelegate {
     private let times = NSTextField(labelWithString: "×")
     override init(frame: CGRect) {
         super.init(frame: frame)
-        times.textColor = .white
+        times.textColor = SelectionBorderStyle.plateInk
         times.font = Self.font
         times.alignment = .center
         times.isHidden = true
@@ -89,14 +89,14 @@ final class SizeIndicatorView: NSView, NSTextFieldDelegate {
         NSBezierPath(roundedRect: bounds, xRadius: 3.5, yRadius: 3.5).fill()
         let percentage = radiusPercentage as NSString
         let percentageAttributes: [NSAttributedString.Key: Any] = [
-            .font: Self.percentageFont, .foregroundColor: SelectionBorderStyle.borderColor
+            .font: Self.percentageFont, .foregroundColor: SelectionBorderStyle.plateInk.withAlphaComponent(0.86)
         ]
         let percentageSize = percentage.size(withAttributes: percentageAttributes)
         percentage.draw(at: CGPoint(x: bounds.maxX - Self.padding - percentageSize.width,
                                     y: (bounds.height - percentageSize.height) / 2), withAttributes: percentageAttributes)
         guard !isEditing else { return }
         let value = text as NSString
-        let attrs: [NSAttributedString.Key: Any] = [.font: Self.font, .foregroundColor: NSColor.white]
+        let attrs: [NSAttributedString.Key: Any] = [.font: Self.font, .foregroundColor: SelectionBorderStyle.plateInk]
         let size = value.size(withAttributes: attrs)
         let labelWidth = bounds.width - Self.radiusControlsWidth - 2 * Self.padding
         value.draw(at: CGPoint(x: Self.padding + (labelWidth - size.width) / 2, y: (bounds.height - size.height) / 2), withAttributes: attrs)
@@ -128,7 +128,7 @@ final class SizeIndicatorView: NSView, NSTextFieldDelegate {
             let field = NSTextField(string: Self.dimensionText(value))
             field.font = Self.font
             field.alignment = .center
-            field.textColor = .white
+            field.textColor = SelectionBorderStyle.plateInk
             field.isBordered = false
             field.drawsBackground = true
             field.focusRingType = .none
@@ -173,8 +173,10 @@ final class SizeIndicatorView: NSView, NSTextFieldDelegate {
         updateFocus()
     }
     private func updateFocus() {
+        let light = LightAppearance.usesLight(effectiveAppearance)
         for (index, field) in fields.enumerated() {
-            field.backgroundColor = NSColor.black.withAlphaComponent(index == activeField ? 0.32 : 0.14)
+            let active = index == activeField
+            field.backgroundColor = NSColor.black.withAlphaComponent(light ? (active ? 0.12 : 0.05) : (active ? 0.32 : 0.14))
         }
     }
     @objc private func fieldAction() { onFieldAction?() }
@@ -204,12 +206,12 @@ final class SizeIndicatorView: NSView, NSTextFieldDelegate {
 private final class RadiusSliderCell: NSSliderCell {
     override func drawBar(inside rect: NSRect, flipped: Bool) {
         let bar = CGRect(x: rect.minX + 2, y: rect.midY - 1.5, width: rect.width - 4, height: 3)
-        NSColor.white.withAlphaComponent(0.24).setFill()
+        SelectionBorderStyle.plateInk.withAlphaComponent(0.24).setFill()
         NSBezierPath(roundedRect: bar, xRadius: 1.5, yRadius: 1.5).fill()
     }
     override func drawKnob(_ knobRect: NSRect) {
         let center = CGPoint(x: knobRect.midX, y: knobRect.midY)
-        NSColor.white.setFill()
+        SelectionBorderStyle.plateInk.setFill()
         NSBezierPath(ovalIn: CGRect(x: center.x - 6.5, y: center.y - 6.5, width: 13, height: 13)).fill()
     }
 }

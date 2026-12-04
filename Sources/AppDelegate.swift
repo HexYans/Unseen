@@ -115,6 +115,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let model = AppModel()
         self.model = model
+        model.settings.applyAppearance()
 
         navigation = NavigationState()
         // 设置 → 截图 → 默认模式 seeds the capture tool's selected mode; the
@@ -125,7 +126,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         capture = CaptureCoordinator(model: model)
 
         model.onRequestCapture = { [weak self] mode in self?.startCapture(mode) }
-        model.onRequestPresetCapture = { [weak self] in self?.startPreset() }
         model.onRequestClose = { [weak self] in self?.panelController.hide() }
         model.onRequestMainWindow = { [weak self] in self?.mainWindow.show(section: .history) }
         model.onRequestQuit = { NSApp.terminate(nil) }
@@ -628,6 +628,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated { self?.refreshStatusMenu() }
+        }
+        NotificationCenter.default.addObserver(
+            forName: .appearanceThemeDidChange,
+            object: model.settings,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                AppearanceRuntime.applyTheme(self.model.settings.appearanceTheme)
+                self.statusItem?.menu?.appearance = AppearanceRuntime.overrideAppearance
+            }
         }
     }
 

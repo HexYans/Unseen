@@ -38,7 +38,13 @@ enum BorderHandle: CaseIterable, Hashable {
 /// Pixel measurements of the selection outline at 2× backing scale.
 enum SelectionBorderStyle {
     static let borderColor = NSColor(srgbRed: 0.87, green: 0.87, blue: 0.87, alpha: 1)
-    static let plateColor = NSColor(srgbRed: 0.17, green: 0.17, blue: 0.17, alpha: 1)
+    static let plateColor = NSColor(name: nil) { appearance in
+        LightAppearance.usesLight(appearance) ? LightAppearance.glass
+            : NSColor(srgbRed: 0.17, green: 0.17, blue: 0.17, alpha: 1)
+    }
+    static let plateInk = NSColor(name: nil) { appearance in
+        LightAppearance.usesLight(appearance) ? NSColor(srgbRed: 0.18, green: 0.18, blue: 0.18, alpha: 1) : .white
+    }
     static let borderWidth: CGFloat = 1
 
     static func strokeOutline(_ rect: CGRect, radius: CGFloat = 0) {
@@ -293,6 +299,26 @@ final class SelectionBorderView: NSView {
         activeHandle = nil
         isCreatingSelection = false
         needsDisplay = true
+    }
+
+    /// Read the moving edges from the actual crop, after any minimum-size or screen bounds were applied.
+    func guidePoint(at pointer: CGPoint) -> CGPoint {
+        guard hasSelection else { return pointer }
+        let rect = selectionRect
+        switch dragMode {
+        case .creating(let anchor):
+            return CGPoint(x: pointer.x < anchor.x ? rect.minX : rect.maxX,
+                           y: pointer.y < anchor.y ? rect.minY : rect.maxY)
+        case .resizing(let handle, _):
+            var point = pointer
+            if handle.movesLeftEdge { point.x = rect.minX }
+            if handle.movesRightEdge { point.x = rect.maxX }
+            if handle.movesBottomEdge { point.y = rect.minY }
+            if handle.movesTopEdge { point.y = rect.maxY }
+            return point
+        case .idle, .moving:
+            return pointer
+        }
     }
 
     /// Exposed for the synthetic-event self test: the whole gesture at once.

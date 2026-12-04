@@ -60,7 +60,13 @@ struct UsagePage: View {
             Heatmap(counts: counts, weeks: weeks)
         }
         .padding(14)
-        .glassSurface(cornerRadius: 12)
+        .background {
+            PanelBackground(
+                shape: RoundedRectangle(cornerRadius: 12, style: .continuous),
+                style: model.settings.backgroundStyleValue,
+                wash: GlassWash.slab
+            )
+        }
     }
 
     private var legend: some View {

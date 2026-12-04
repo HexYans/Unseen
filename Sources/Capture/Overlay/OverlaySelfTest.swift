@@ -63,6 +63,7 @@ enum OverlaySelfTest {
 
     @discardableResult
     static func run() async -> Int32 {
+        AppearanceRuntime.applyTheme(.dark)
         let outputDirectory = URL(
             fileURLWithPath: environment["UNSEEN_TEST_OUT"]
                 ?? "/tmp/unseen-overlay",
@@ -94,10 +95,11 @@ enum OverlaySelfTest {
         if focused == "appearance-offscreen" {
             runWindowChromeTests()
             runPinToolbarTests()
+            runPinnedToolbarContainmentTests(into: outputDirectory)
             runPanelCapsuleTests(into: outputDirectory)
             runHoverHighlightTests(into: outputDirectory)
             runPreviewPlateTests(into: outputDirectory)
-            runAppearanceTopicTests()
+            await runAppearanceTopicTests(into: outputDirectory)
             runGlassSurfaceTests(into: outputDirectory)
             check("appearance: all fixtures stayed off the desktop",
                   NSApp.activationPolicy() == .prohibited && !NSApp.windows.contains { $0.isVisible })
@@ -187,7 +189,7 @@ enum OverlaySelfTest {
         runPanelCapsuleTests(into: outputDirectory)
         runHoverHighlightTests(into: outputDirectory)
         runPreviewPlateTests(into: outputDirectory)
-        runAppearanceTopicTests()
+        await runAppearanceTopicTests(into: outputDirectory)
         await runAlbumWatcherTests()
         runGlassSurfaceTests(into: outputDirectory)
         runDarkAppearanceAudit(into: outputDirectory)
@@ -1466,13 +1468,77 @@ enum OverlaySelfTest {
         check("pointer: immediately re-entering restores the highlight at the new point",
               dedicated.windowHighlightRectForTesting == left.bounds)
 
-        let snapping = CaptureOverlayView(frame: frame, mode: .region, showCrosshair: true, rendersOffscreen: true)
-        snapping.setWindowPickCandidatesForTesting([left])
-        let pointer = CGPoint(x: left.bounds.maxX - 2, y: left.bounds.maxY - 2)
-        snapping.mouseDown(with: event(.leftMouseDown, at: CGPoint(x: 22, y: 24)))
-        snapping.mouseDragged(with: event(.leftMouseDragged, at: pointer))
-        check("pointer: the live cross stays on the pointer as the selection snaps to an edge",
-              snapping.crosshairPointForTesting == pointer && snapping.selectionRectForTesting.maxX == left.bounds.maxX)
+        let region = CaptureOverlayView(frame: frame, mode: .region, showCrosshair: true, rendersOffscreen: true)
+        region.setWindowPickCandidatesForTesting([left])
+        let origin = CGPoint(x: 22, y: 24)
+        region.mouseDown(with: event(.leftMouseDown, at: origin))
+        func dragCorner(_ point: CGPoint) -> CGPoint {
+            region.mouseDragged(with: event(.leftMouseDragged, at: point))
+            let rect = region.selectionRectForTesting
+            return CGPoint(x: rect.maxX, y: rect.maxY)
+        }
+        let boundary = CGPoint(x: left.bounds.maxX, y: left.bounds.maxY)
+        let approach = CGPoint(x: 143, y: 153)
+        let acquire = CGPoint(x: 144, y: 154)
+        let beforeSnap = dragCorner(approach)
+        let snapped = dragCorner(acquire)
+        check("pointer: crossing the capture threshold snaps the border and crosshair together",
+              beforeSnap == approach && snapped == boundary && region.crosshairPointForTesting == boundary,
+              "corner=\(snapped) cross=\(String(describing: region.crosshairPointForTesting))")
+        let steady = [approach, acquire, CGPoint(x: 141, y: 151), CGPoint(x: 159, y: 169)].allSatisfy { point in
+            dragCorner(point) == boundary && region.crosshairPointForTesting == boundary
+        }
+        check("pointer: jitter around the acquisition threshold keeps both axes latched", steady)
+
+        let beyondRelease = CGPoint(x: 161, y: 151)
+        let releasedAxis = dragCorner(beyondRelease)
+        let backWithinRelease = CGPoint(x: 158, y: 151)
+        let stillFree = dragCorner(backWithinRelease)
+        check("pointer: one axis releases independently and only reattaches inside the acquisition threshold",
+              releasedAxis == CGPoint(x: 161, y: 160) && stillFree == CGPoint(x: 158, y: 160)
+                && region.crosshairPointForTesting == stillFree)
+        _ = dragCorner(acquire)
+        let release = CGPoint(x: 143, y: 153)
+        region.mouseUp(with: event(.leftMouseUp, at: release))
+        check("pointer: mouse-up preserves the live snap, including outside the acquisition threshold",
+              region.crosshairPointForTesting == boundary
+                && region.selectionRectForTesting == CGRect(origin: origin,
+                                                          size: CGSize(width: boundary.x - origin.x, height: boundary.y - origin.y)))
+
+        region.mouseDown(with: event(.leftMouseDown, at: CGPoint(x: 280, y: 240)))
+        region.mouseDragged(with: event(.leftMouseDragged, at: approach))
+        check("pointer: a fresh drag begins without a previously latched edge",
+              region.selectionRectForTesting.origin == approach && region.crosshairPointForTesting == approach)
+
+        let locked = CaptureOverlayView(frame: frame, mode: .region, showCrosshair: true, rendersOffscreen: true)
+        locked.setWindowPickCandidatesForTesting([left])
+        locked.keyDown(with: digitEvent(1))
+        locked.mouseDown(with: event(.leftMouseDown, at: origin))
+        locked.mouseDragged(with: event(.leftMouseDragged, at: CGPoint(x: 122, y: 50)))
+        check("pointer: a ratio-locked drag keeps the guides on the moving corner",
+              locked.selectionRectForTesting.size == CGSize(width: 100, height: 100)
+                && locked.crosshairPointForTesting == CGPoint(x: 122, y: 124),
+              "box=\(format(locked.selectionRectForTesting)) cross=\(String(describing: locked.crosshairPointForTesting))")
+        locked.mouseDragged(with: event(.leftMouseDragged, at: CGPoint(x: 146, y: 50)))
+        check("pointer: the driving axis can snap while the second axis preserves the locked ratio",
+              locked.selectionRectForTesting.size == CGSize(width: 128, height: 128)
+                && locked.crosshairPointForTesting == CGPoint(x: 150, y: 152))
+
+        let bounded = CaptureOverlayView(frame: CGRect(x: 0, y: 0, width: 380, height: 280), mode: .region,
+                                         showCrosshair: true, rendersOffscreen: true)
+        bounded.mouseDown(with: event(.leftMouseDown, at: CGPoint(x: 210, y: 190)))
+        bounded.mouseDragged(with: event(.leftMouseDragged, at: CGPoint(x: 410, y: 191)))
+        check("pointer: a one-pixel selection meets the guides at the screen edge",
+              bounded.selectionRectForTesting == CGRect(x: 210, y: 190, width: 170, height: 1)
+                && bounded.crosshairPointForTesting == CGPoint(x: 380, y: 191))
+        bounded.mouseUp(with: event(.leftMouseUp, at: CGPoint(x: 410, y: 191)))
+        bounded.applySelectionForTesting(CGRect(x: 100, y: 80, width: 200, height: 160))
+        bounded.mouseDown(with: event(.leftMouseDown, at: CGPoint(x: 300, y: 160)))
+        bounded.mouseDragged(with: event(.leftMouseDragged, at: CGPoint(x: 90, y: 160)))
+        check("pointer: resizing past the size limit keeps the active guide on the constrained edge",
+              bounded.selectionRectForTesting == CGRect(x: 100, y: 80, width: 1, height: 160)
+                && bounded.crosshairPointForTesting == CGPoint(x: 101, y: 160)
+                && bounded.crosshairArmsForTesting.count == 1)
     }
 
     private static func runCrosshairLayerTests() {
@@ -8248,39 +8314,6 @@ enum OverlaySelfTest {
             check("10-window-hover: render bitmap", false)
         }
 
-        print("[ishot] --- magnet ---")
-        let magnet = CGRect(x: 100, y: 100, width: 300, height: 200)
-        check(
-            "ishot snap: a point 3 pt from the left/bottom edge snaps to it",
-            SelectionSnapping.snap(CGPoint(x: 103, y: 297), targets: [magnet])
-                == CGPoint(x: 100, y: 300)
-        )
-        check(
-            "ishot snap: a point 10 pt away is left untouched",
-            SelectionSnapping.snap(CGPoint(x: 110, y: 150), targets: [magnet])
-                == CGPoint(x: 110, y: 150)
-        )
-        check(
-            "ishot snap: the mid-edge is a magnet too",
-            SelectionSnapping.snap(CGPoint(x: 248, y: 150), targets: [magnet])
-                == CGPoint(x: 250, y: 150)
-        )
-        check(
-            "ishot snap: 6.1 pt is outside the threshold",
-            SelectionSnapping.snap(CGPoint(x: 106.1, y: 150), targets: [magnet])
-                == CGPoint(x: 106.1, y: 150)
-        )
-
-        let dragSnapOverlay = makeOverlay()
-        dragSnapOverlay.mouseDown(with: event(.leftMouseDown, at: CGPoint(x: 200, y: 200)))
-        dragSnapOverlay.mouseDragged(with: event(.leftMouseDragged, at: CGPoint(x: 762, y: 600)))
-        dragSnapOverlay.mouseUp(with: event(.leftMouseUp, at: CGPoint(x: 762, y: 600)))
-        check(
-            "ishot snap: a drag near a window edge lands exactly on it",
-            dragSnapOverlay.selectionRectForTesting.maxX == 760,
-            "selection=\(format(dragSnapOverlay.selectionRectForTesting))"
-        )
-
         print("[ishot] --- keyboard ---")
         let nudgeOverlay = makeOverlay()
         nudgeOverlay.applySelectionForTesting(CGRect(x: 100, y: 100, width: 200, height: 150))
@@ -9320,10 +9353,8 @@ enum OverlaySelfTest {
 
         print("[style] --- settings background ---")
         check(
-            "style: three window backgrounds are offered",
-            AppBackgroundStyle.allCases.count == 3
-                && AppBackgroundStyle.allCases.map(\.rawValue)
-                    == ["solid", "translucent", "liquidGlass"],
+            "style: two window backgrounds are offered",
+            AppBackgroundStyle.allCases.map(\.rawValue) == ["translucent", "solid"],
             "cases=\(AppBackgroundStyle.allCases.map(\.rawValue))"
         )
         let suiteName = "UnseenStyle-\(UUID().uuidString)"
@@ -9334,8 +9365,8 @@ enum OverlaySelfTest {
         defer { defaults.removePersistentDomain(forName: suiteName) }
         let settings = AppSettings(defaults: defaults)
         check(
-            "style: the background defaults to 液态玻璃",
-            settings.backgroundStyle == "liquidGlass" && settings.backgroundStyleValue == .liquidGlass
+            "style: the background defaults to 半透明",
+            settings.backgroundStyle == "translucent" && settings.backgroundStyleValue == .translucent
         )
         settings.backgroundStyle = "solid"
         check(
@@ -9345,8 +9376,8 @@ enum OverlaySelfTest {
         )
         settings.resetAll()
         check(
-            "style: resetAll restores 液态玻璃",
-            settings.backgroundStyleValue == .liquidGlass
+            "style: resetAll restores 半透明",
+            settings.backgroundStyleValue == .translucent
         )
     }
 
@@ -9360,22 +9391,18 @@ enum OverlaySelfTest {
         check(
             "chrome: 纯色 is the only opaque window background",
             MainWindowChrome.isOpaqueBackground(.solid)
-                && !MainWindowChrome.isOpaqueBackground(.translucent)
-                && !MainWindowChrome.isOpaqueBackground(.liquidGlass),
+                && !MainWindowChrome.isOpaqueBackground(.translucent),
             "solid=\(MainWindowChrome.isOpaqueBackground(.solid)) "
                 + "translucent=\(MainWindowChrome.isOpaqueBackground(.translucent)) "
-                + "glass=\(MainWindowChrome.isOpaqueBackground(.liquidGlass))"
         )
         check(
             "chrome: 纯色 paints the window-background colour, the others stay clear",
-            MainWindowChrome.windowBackgroundColor(for: .solid) == .windowBackgroundColor
+            MainWindowChrome.windowBackgroundColor(for: .solid) == WindowMaterialTint.solidColor
                 && MainWindowChrome.windowBackgroundColor(for: .translucent) == .clear
-                && MainWindowChrome.windowBackgroundColor(for: .liquidGlass) == .clear
         )
         check(
             "chrome: 半透明 resolves to the NSVisualEffectView blur",
-            AppBackgroundStyle.translucent.backdropKind == .visualEffect
-                && VisualEffectBackdrop.makeBackdrop().material == .underWindowBackground
+            VisualEffectBackdrop.makeBackdrop().material == .underWindowBackground
         )
 
         // A real window shell, but no MainView (which would open the user's
@@ -9392,7 +9419,7 @@ enum OverlaySelfTest {
         window.applyBackgroundStyle(.solid)
         check(
             "chrome: solid → the window itself is opaque",
-            window.isOpaque && window.backgroundColor == .windowBackgroundColor,
+            window.isOpaque && window.backgroundColor == WindowMaterialTint.solidColor,
             "opaque=\(window.isOpaque) bg=\(window.backgroundColor.description)"
         )
         window.applyBackgroundStyle(.translucent)
@@ -9401,7 +9428,7 @@ enum OverlaySelfTest {
             !window.isOpaque && window.backgroundColor == .clear,
             "opaque=\(window.isOpaque) bg=\(window.backgroundColor.description)"
         )
-        window.applyBackgroundStyle(.liquidGlass)
+        window.applyBackgroundStyle(.translucent)
         check(
             "chrome: glass → non-opaque window + clear background",
             !window.isOpaque && window.backgroundColor == .clear,
@@ -9438,39 +9465,18 @@ enum OverlaySelfTest {
                 && layer?.masksToBounds == true
         )
 
-        print("[chrome] --- liquid glass composition ---")
-        switch AppBackgroundStyle.liquidGlass.backdropKind {
-        case .glass:
-            if #available(macOS 26.0, *) {
-                let backdrop = GlassBackdropView.makeBackdrop()
-                // macOS 27's NSGlassEffectView carries internal content
-                // holders, so assert the class itself rather than one subview.
-                let glass = backdrop as? NSGlassEffectView
-                check(
-                    "chrome: the glass backdrop is an NSGlassEffectView",
-                    glass != nil,
-                    "class=\(String(describing: type(of: backdrop)))"
-                )
-                check(
-                    "chrome: the glass backdrop uses the default .regular style",
-                    glass?.style == .regular,
-                    "style=\(String(describing: glass?.style))"
-                )
-                check(
-                    "chrome: the glass backdrop has no custom gradient layer",
-                    !containsGradientLayer(in: backdrop)
-                )
-            } else {
-                check("chrome: the glass backdrop requires macOS 26", false)
-            }
-        case .visualEffect:
-            let backdrop = GlassBackdropView.makeBackdrop()
-            check(
-                "chrome: liquid glass falls back to NSVisualEffectView below macOS 26",
-                backdrop is NSVisualEffectView
-            )
-        case .none:
-            check("chrome: liquid glass never resolves to no backdrop", false)
+        print("[chrome] --- frosted composition ---")
+        for (label, scheme) in [("light", ColorScheme.light), ("dark", ColorScheme.dark)] {
+            let hosting = NSHostingView(rootView: AppBackground(style: .translucent).environment(\.colorScheme, scheme))
+            let appearance: NSAppearance.Name = scheme == .light ? .aqua : .darkAqua
+            hosting.appearance = NSAppearance(named: appearance)
+            hosting.frame = CGRect(x: 0, y: 0, width: 120, height: 84)
+            hosting.layoutSubtreeIfNeeded()
+            let blur = findSubview(NSVisualEffectView.self, in: hosting)
+            check("chrome: \(label) translucent uses the same frosted backdrop",
+                  blur?.material == .underWindowBackground && blur?.blendingMode == .behindWindow
+                    && blur?.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == appearance,
+                  "material=\(String(describing: blur?.material)) appearance=\(String(describing: blur?.effectiveAppearance.name))")
         }
 
         print("[chrome] --- selection treatment ---")
@@ -9494,11 +9500,6 @@ enum OverlaySelfTest {
         window.isReleasedWhenClosed = false
         window.orderOut(nil)
         window.close()
-    }
-
-    private static func containsGradientLayer(in view: NSView) -> Bool {
-        if view.layer is CAGradientLayer { return true }
-        return view.subviews.contains { containsGradientLayer(in: $0) }
     }
 
     private static func containsVisualEffect(in view: NSView) -> Bool {
@@ -9529,18 +9530,18 @@ enum OverlaySelfTest {
     private static func runSettingsArchitectureTests(into directory: URL) {
         print("[settings] --- left column grouping ---")
         let groups = Dictionary(uniqueKeysWithValues: NavItem.groups)
-        let screenshot = groups["截图"] ?? []
-        let tools = groups["工具"] ?? []
-        let system = groups["系统"] ?? []
-        let expectedScreenshot: [NavItem] = [.capture, .scrollCapture, .recording]
+        let screenshot = groups["截图与录屏"] ?? []
+        let tools = groups["辅助工具"] ?? []
+        let system = groups["应用设置"] ?? []
+        let expectedScreenshot: [NavItem] = [.capture, .scrollCapture, .annotation, .recording, .camera]
         check(
-            "settings: the 截图 section lists 截图 / 长截图 / 录屏 in this order",
+            "settings: 截图与录屏 includes annotation and camera beside their capture workflows",
             screenshot == expectedScreenshot,
             "items=\(screenshot.map(\.rawValue))"
         )
-        let expectedTools: [NavItem] = [.ocr, .colorPicker, .keyDisplay, .camera, .annotation]
+        let expectedTools: [NavItem] = [.ocr, .colorPicker, .keyDisplay]
         check(
-            "settings: the 工具 section lists the five tools, 标注 last",
+            "settings: 辅助工具 contains OCR, 取色 and 按键显示",
             tools == expectedTools,
             "items=\(tools.map(\.rawValue))"
         )
@@ -9560,13 +9561,13 @@ enum OverlaySelfTest {
         )
         check(
             "settings: 截图 is the first row in the left column",
-            NavItem.groups.first?.0 == "截图" && NavItem.groups.first?.1.first == .capture,
+            NavItem.groups.first?.0 == "截图与录屏" && NavItem.groups.first?.1.first == .capture,
             "first=\(NavItem.groups.first?.0 ?? "-") "
                 + "rows=\(NavItem.groups.first?.1.map(\.rawValue) ?? [])"
         )
         check(
-            "settings: the four groups keep the order 截图 / 工具 / 系统 / 资料库",
-            NavItem.groups.map(\.0) == ["截图", "工具", "系统", "资料库"],
+            "settings: capture, auxiliary tools, library and application settings have distinct groups",
+            NavItem.groups.map(\.0) == ["截图与录屏", "辅助工具", "资料库", "应用设置"],
             "order=\(NavItem.groups.map(\.0))"
         )
         check(
@@ -9575,19 +9576,13 @@ enum OverlaySelfTest {
             "title=\(NavItem.capture.title)"
         )
         check(
-            "settings: the 系统 section reads 通用 / 快捷键 / 外观 / 用量 / 隐私 / 存储",
-            system == [.general, .hotkeys, .appearance, .usage, .privacy, .storage],
+            "settings: 应用设置 starts with 通用 and 外观, then groups storage and usage",
+            system == [.general, .appearance, .hotkeys, .privacy, .storage, .usage],
             "items=\(system.map(\.rawValue))"
         )
-        // 2026-10: 快捷键 was promoted from a group inside 通用 to a
-        // first-level page, immediately after 通用 and before 外观.
         check(
-            "settings: 快捷键 sits between 通用 and 外观 in the left column",
-            system.firstIndex(of: .hotkeys) == 1
-                && system.first == .general
-                && system.count > 2
-                && system[2] == .appearance
-                && NavItem.hotkeys.title == "快捷键"
+            "settings: 快捷键 stays a first-level settings page",
+            system.contains(.hotkeys) && NavItem.hotkeys.title == "快捷键"
                 && NavItem.hotkeys.settingsSection == .hotkeys,
             "system=\(system.map(\.rawValue)) title=\(NavItem.hotkeys.title)"
         )
@@ -9607,9 +9602,9 @@ enum OverlaySelfTest {
         )
         check(
             "settings: the 工具 and 资料库 entries are still reachable",
-            groups["工具"] == expectedTools
+            groups["辅助工具"] == expectedTools
                 && groups["资料库"] == [.history, .pins, .album],
-            "tools=\(groups["工具"]?.map(\.rawValue) ?? []) "
+            "tools=\(groups["辅助工具"]?.map(\.rawValue) ?? []) "
                 + "library=\(groups["资料库"]?.map(\.rawValue) ?? [])"
         )
         let capturePages = Array(screenshot.dropFirst()) + tools
@@ -9880,9 +9875,7 @@ enum OverlaySelfTest {
         for tool in CaptureToolMode.allCases {
             let full = SettingsView(
                 model: model,
-                section: tool.settingsSection,
-                groupID: PageGroupID.none,
-                action: SettingsPageAction(title: "开始截图", symbol: "camera.viewfinder") {}
+                section: tool.settingsSection
             )
             let hosting = NSHostingView(rootView: full)
             hosting.frame = CGRect(x: 0, y: 0, width: 760, height: 900)
@@ -10634,7 +10627,8 @@ enum OverlaySelfTest {
             style: .surface,
             plateAlpha: PinToolbarSurface.plateAlpha,
             offscreen: false,
-            backgroundStyle: .liquidGlass,
+            usesImageMaterial: true,
+            backgroundStyle: .solid,
             blending: PinToolbarSurface.plateBlending,
             material: PinToolbarSurface.plateMaterial
         )
@@ -10680,7 +10674,7 @@ enum OverlaySelfTest {
             style: .surface,
             plateAlpha: PinToolbarSurface.plateAlpha,
             offscreen: false,
-            backgroundStyle: .liquidGlass
+            usesImageMaterial: true
         )
         check(
             "pin-toolbar: the flat in-window recipe is untouched",
@@ -10744,6 +10738,65 @@ enum OverlaySelfTest {
             "plate=(\(plateOnly.r),\(plateOnly.g),\(plateOnly.b)) "
                 + "rested=(\(rested.r),\(rested.g),\(rested.b))"
         )
+    }
+
+    private static func runPinnedToolbarContainmentTests(into directory: URL) {
+        let fixtures: [(String, CGSize, CGSize, Bool, CGRect?)] = [
+            ("wide", CGSize(width: 350, height: 180), CGSize(width: 350, height: 118), true, nil),
+            ("narrow", CGSize(width: 112, height: 180), CGSize(width: 64, height: 180), true, nil),
+            ("padded", CGSize(width: 112, height: 180), CGSize(width: 140, height: 100), true,
+             CGRect(x: 20, y: 16, width: 104, height: 64)),
+            ("thin", CGSize(width: 120, height: 100), CGSize(width: 280, height: 26), false, nil)
+        ]
+        for (name, size, natural, hasControls, opaqueRect) in fixtures {
+            let source = CGContext(data: nil, width: Int(natural.width), height: Int(natural.height), bitsPerComponent: 8,
+                                   bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                   bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+            source?.setFillColor(CGColor(srgbRed: 0.35, green: 0.52, blue: 0.55, alpha: 1))
+            source?.fill(opaqueRect ?? CGRect(origin: .zero, size: natural))
+            guard let raster = source?.makeImage() else {
+                check("pin-toolbar: create the \(name) containment fixture", false)
+                continue
+            }
+            let image = NSImage(cgImage: raster, size: natural)
+            let state = PinPanelState(displaySize: size, opacity: 1)
+            func render(hovering: Bool) -> CGImage? {
+                let root = PinnedImageView(image: image, state: state, onClose: {}, onCopy: {}, onSave: {},
+                                           onOpacity: { _ in }, onFitToActualSize: {}, forceToolbarVisible: hovering)
+                let host = NSHostingView(rootView: root)
+                host.frame = CGRect(origin: .zero, size: size)
+                return renderImage(of: host, appearance: .darkAqua)
+            }
+            guard let idleImage = render(hovering: false), let hoverImage = render(hovering: true),
+                  let idle = pixelBuffer(idleImage), let hover = pixelBuffer(hoverImage),
+                  idle.width == hover.width, idle.height == hover.height else {
+                check("pin-toolbar: render matching \(name) bounds at rest and on hover", false)
+                continue
+            }
+            let fitted = PinnedImageView.fittedSize(for: natural, within: size)
+            var photo = CGRect(x: (size.width - fitted.width) / 2, y: (size.height - fitted.height) / 2,
+                               width: fitted.width, height: fitted.height)
+            if let opaqueRect {
+                let factor = fitted.width / natural.width
+                photo = CGRect(x: photo.minX + opaqueRect.minX * factor,
+                               y: photo.minY + (natural.height - opaqueRect.maxY) * factor,
+                               width: opaqueRect.width * factor, height: opaqueRect.height * factor)
+            }
+            let scale = CGFloat(hover.width) / size.width
+            var changed = 0
+            var outside = 0
+            for y in 0..<hover.height {
+                for x in 0..<hover.width where idle.rgb(x: x, y: y) != hover.rgb(x: x, y: y) {
+                    changed += 1
+                    let point = CGPoint(x: (CGFloat(x) + 0.5) / scale, y: (CGFloat(y) + 0.5) / scale)
+                    if !photo.contains(point) { outside += 1 }
+                }
+            }
+            check("pin-toolbar: \(name) pin keeps the hover effects inside the fitted image",
+                  outside == 0 && (hasControls ? changed > 100 : changed == 0),
+                  "changed=\(changed) outside=\(outside) photo=\(photo)")
+            if hasControls { writePNG(hoverImage, to: directory.appendingPathComponent("pin-\(name)-toolbar.png")) }
+        }
     }
 
     // MARK: - The pin toolbar's hover, photographed with a real pointer
@@ -11813,13 +11866,9 @@ enum OverlaySelfTest {
 
         // MARK: - One row, rendered exactly as the panel builds it
 
-        // The full panel, not a 47 pt strip: `LiquidGlassWash` is sized to the
-        // panel, so squeezing the row into a strip would exaggerate its
-        // top-leading gradient and measure a surface that never ships.
+        // Use the full panel with its default translucent paint.
         let rowSize = CGSize(width: 420, height: 560)
-        // Where the four right-hand buttons sit, and the read-out's own slot —
-        // the panel's real geometry, so the wash gradient is sampled where the
-        // user actually sees it.
+        // Sample at the same positions as the panel's buttons.
         let buttonCentres: [CGFloat] = [282, 318, 356, 394]
         let readoutCentre: CGFloat = 54
         // The action row's 9 pt top inset plus half the 47 pt row.
@@ -11836,7 +11885,7 @@ enum OverlaySelfTest {
         ) -> CGImage? {
             let row = ZStack {
                 Color(white: ground)
-                if wash { LiquidGlassWash() }
+                if wash { WindowMaterialTint(style: .translucent).opacity(GlassOpacityRuntime.defaultValue) }
                 Group {
                     if withReadout {
                         HStack(spacing: 6) {
@@ -11981,20 +12030,16 @@ enum OverlaySelfTest {
             abs(readoutFill - bareFill) <= 1,
             "readout=\(readoutFill) bareSameModifier=\(bareFill)"
         )
-        // Root cause of the residual difference, still measured: one identical
-        // 10 % fill sits on a brighter ground at the top-leading corner.
         check(
-            "capsule: the wash leaves the top-leading corner's ground brighter",
-            cornerGround - buttonGrounds.max()! >= 2,
+            "capsule: the frosted paint is even across the row",
+            buttonGrounds.allSatisfy { abs(cornerGround - $0) <= 1 },
             "cornerBase=\(cornerGround) buttons=\(buttonGrounds)"
         )
         check(
-            "capsule: the same ink therefore lands higher at the corner",
-            readoutFill - buttonFills.max()! >= 2,
+            "capsule: both ends of the row use the same fill over the paint",
+            buttonFills.allSatisfy { abs(readoutFill - $0) <= 1 },
             "readout=\(readoutFill) buttons=\(buttonFills)"
         )
-        // Without the wash the two positions are identical, which is what makes
-        // the wash — not the recipe — the remaining cause.
         check(
             "capsule: over a flat ground the two ends render identically",
             abs(flatReadoutFill - flatButtonFill) <= 1,
@@ -12002,9 +12047,7 @@ enum OverlaySelfTest {
         )
         // The user-facing acceptance: with one recipe the read-out may not be
         // *darker* than the buttons (the 60 % coat) and may not drift more than
-        // 5 RGB outside the row's own fill range. The residual left is the
-        // wash's corner gradient, which moves the four buttons themselves by
-        // 3–5 RGB (measured in `Docs/verification/panel-count-align-2026-10-23`).
+        // 5 RGB outside the row's own fill range.
         check(
             "capsule: the read-out stays within 5 RGB of the button row",
             readoutFill >= buttonFills.min()! - 2
@@ -12038,8 +12081,7 @@ enum OverlaySelfTest {
                 && abs(grey(readoutInk) - grey(buttonInk)) <= 2,
             "readoutInk=\(grey(readoutInk)) buttonInk=\(grey(buttonInk))"
         )
-        // Contrast, read inside one row: same ink + same fill tier ⇒ the same
-        // ratio, up to the corner's few RGB of extra ground.
+        // Compare foreground contrast across the row.
         let readoutContrast = contrast(
             washed,
             CGRect(x: 20, y: 23, width: 76, height: 20)
@@ -12065,7 +12107,7 @@ enum OverlaySelfTest {
         // Without it the read-out shares the buttons' ceiling: full-white ink on
         // a 10 % white capsule. `103/255` is the ground measured *behind the
         // row* on a white page, dark appearance, after the shared
-        // `GlassWash.darkScrim = 0.50` (2026-10-23 capture). The raw,
+        // `GlassWash.windowScrim = 0.50` (2026-10-23 capture). The raw,
         // unscrimmed glass (#8b) is printed alongside, with no floor assertion
         // of its own.
         let stressSize = CGSize(width: 260, height: 44)
@@ -12380,26 +12422,12 @@ enum OverlaySelfTest {
             check("dark: the rename-field probe renders", false)
         }
 
-        // MARK: - The dark glass floor
-        //
-        // 深色 × 半透明 / 液态玻璃 had only been measured on a dark wallpaper.
-        // Over a white page the floating panel's raw glass sat at #8b and its
-        // white labels fell to 2.2–2.9:1. `GlassWash.darkScrim` is the
-        // appearance-scoped floor that caps that case; this probe renders the
-        // wash over the measured raw-glass value (#8b, 0.545) rather than over
-        // pure white — no backdrop can make the composited glass brighter than
-        // that. 浅色 is probed over white, because the check there is that the
-        // floor is *absent*.
-        check(
-            "dark: the glass floor is a meaningful scrim, not a token tint",
-            GlassWash.darkScrim >= 0.35 && GlassWash.darkScrim <= 0.65,
-            "scrim=\(GlassWash.darkScrim)"
-        )
+        // Probe the default dark paint over a light backdrop.
         func washFloor(base: CGFloat) -> (fill: (Int, Int, Int), luminance: Double)? {
             let size = CGSize(width: 160, height: 120)
             let root = ZStack {
                 Color(white: base)
-                LiquidGlassWash()
+                WindowMaterialTint(style: .translucent).opacity(GlassOpacityRuntime.defaultValue)
             }
             .frame(width: size.width, height: size.height)
             .environment(\.colorScheme, .dark)
@@ -12983,7 +13011,7 @@ enum OverlaySelfTest {
     /// replacement rather than restating it:
     ///
     /// * 纯色 — the plate *is* `windowBackgroundColor`, in both appearances.
-    /// * 液态玻璃 / 半透明 — the plate is the same `GlassWash.inset` wash the
+    /// * 半透明 — the plate is the same `GlassWash.inset` wash the
     ///   left column's list already paints over its card, so the two cannot
     ///   drift apart, and both glass tiers paint the same thing.
     private static func runPreviewPlateTests(into directory: URL) {
@@ -13085,22 +13113,13 @@ enum OverlaySelfTest {
             }
             return samples(root)
         }
-        for background in [AppBackgroundStyle.liquidGlass, .translucent] {
-            guard let wash = washReference(background),
-                  let plate = plateOverGrey(background)
-            else {
-                check("preview: the \(background.rawValue) plate probe renders (深色)", false)
-                continue
-            }
-            check(
-                "preview: \(background.title) 深色 paints the list's inset wash",
-                near(wash, plate),
-                "wash=\(wash) plate=\(plate)"
-            )
+        if let wash = washReference(.translucent), let plate = plateOverGrey(.translucent) {
+            check("preview: 半透明 深色 paints the list's inset wash", near(wash, plate),
+                  "wash=\(wash) plate=\(plate)")
+        } else {
+            check("preview: translucent plate probe renders (深色)", false)
         }
-        // The action bar under 复制 / 粘贴 / 固定 is the same bottom as the
-        // plate above it. It used to be a live GlassBackdrop + LiquidGlassWash
-        // layer, which read as a seam 20 pt under the picture.
+        // The action bar and preview use the same paint at their shared edge.
         func actionBarOverGrey(
             _ background: AppBackgroundStyle
         ) -> (Int, Int, Int)? {
@@ -13111,7 +13130,7 @@ enum OverlaySelfTest {
             }
             return samples(root)
         }
-        for background in [AppBackgroundStyle.solid, .liquidGlass, .translucent] {
+        for background in AppBackgroundStyle.allCases {
             guard let plate = plateOverGrey(background),
                   let bar = actionBarOverGrey(background)
             else {
@@ -13123,7 +13142,7 @@ enum OverlaySelfTest {
                 near(plate, bar),
                 "plate=\(plate) bar=\(bar)"
             )
-            if background == .liquidGlass {
+            if background == .translucent {
                 AppearanceRuntime.backgroundStyle = background
                 let host = NSHostingView(
                     rootView: ZStack {
@@ -13148,17 +13167,6 @@ enum OverlaySelfTest {
             }
         }
 
-        guard let glassPlate = plateOverGrey(.liquidGlass),
-              let translucentPlate = plateOverGrey(.translucent)
-        else {
-            check("preview: both glass tiers render", false)
-            return
-        }
-        check(
-            "preview: 液态玻璃 and 半透明 paint the same plate",
-            near(glassPlate, translucentPlate),
-            "liquid=\(glassPlate) translucent=\(translucentPlate)"
-        )
     }
 
     // MARK: - 外观 → 主题 (one card, two sliders)
@@ -13468,7 +13476,7 @@ enum OverlaySelfTest {
         )
     }
 
-    private static func runAppearanceTopicTests() {
+    private static func runAppearanceTopicTests(into directory: URL) async {
         print("[appearance] --- 主题: 外观 / 风格 / 不透明度 ---")
         let appearanceGroups = SettingsSection.appearance.pageGroups
         check(
@@ -13483,150 +13491,163 @@ enum OverlaySelfTest {
                 && PageGroupID.theme == "theme"
         )
         check(
-            "appearance: 风格 offers 液态玻璃 / 半透明 / 实色 in this order",
-            AppBackgroundStyle.displayOrder.map(\.title) == ["液态玻璃", "半透明", "实色"],
-            "titles=\(AppBackgroundStyle.displayOrder.map(\.title))"
+            "appearance: 风格 offers 半透明 and 实色 in this order",
+            AppBackgroundStyle.allCases.map(\.title) == ["半透明", "实色"],
+            "titles=\(AppBackgroundStyle.allCases.map(\.title))"
         )
         check(
             "appearance: the opaque style is called 实色 now",
             AppBackgroundStyle.solid.title == "实色"
                 && AppBackgroundStyle.solid.detail.hasPrefix("不透明实色")
         )
-        check(
-            "appearance: the three columns use a 6 % coat over a depth plate",
-            abs(GlassWash.card - 0.06) < 1e-9
-                && abs(GlassWash.columnPlate - 0.08) < 1e-9
-                && GlassWash.slab == 0.20
-                && GlassWash.inset == 0.10,
-            "coat=\(GlassWash.card) plate=\(GlassWash.columnPlate) slab=\(GlassWash.slab) "
-                + "inset=\(GlassWash.inset)"
-        )
-
-        // MARK: the two opacity sliders (2026-10-25)
-        //
-        // 背景不透明度 (`glassOpacity`) owns the window wash; 板块不透明度
-        // (`panelOpacity`) owns the three column cards, their depth plate and the
-        // nested slabs / insets. The runtime is a shared singleton, so every
-        // probe below restores both values.
-        let savedWindowWash = GlassOpacityRuntime.shared.windowWashDark
-        let savedPanelWash = GlassOpacityRuntime.shared.panelWash
+        let savedWindowOpacity = GlassOpacityRuntime.shared.windowOpacity
+        let savedPanelOpacity = GlassOpacityRuntime.shared.panelOpacity
+        let savedBackgroundStyle = AppearanceRuntime.backgroundStyle
         defer {
-            GlassOpacityRuntime.shared.apply(savedWindowWash)
-            GlassOpacityRuntime.shared.applyPanel(savedPanelWash)
+            GlassOpacityRuntime.shared.apply(savedWindowOpacity)
+            GlassOpacityRuntime.shared.applyPanel(savedPanelOpacity)
+            AppearanceRuntime.backgroundStyle = savedBackgroundStyle
         }
-        GlassOpacityRuntime.shared.apply(GlassOpacityRuntime.defaultValue)
-        GlassOpacityRuntime.shared.applyPanel(GlassOpacityRuntime.panelDefaultValue)
-
-        check(
-            "appearance: new installations start with a clear window wash and a 5% panel wash",
-            GlassOpacityRuntime.defaultValue == 0 && GlassOpacityRuntime.shared.windowWashDark == 0
-                && abs(GlassOpacityRuntime.panelDefaultValue - 0.05) < 1e-9,
-            "panel=\(GlassOpacityRuntime.panelDefaultValue) "
-                + "window=\(GlassOpacityRuntime.defaultValue)"
-        )
-        /// The panel coat's resolved alpha for one tier at the current slider.
-        func panelAlpha(_ tier: Double) -> Double {
-            NSColor(GlassWash.fill(tier)).alphaComponent
+        func opacityFixture<V: View>(_ view: V, scheme: ColorScheme) -> NSHostingView<some View> {
+            let host = NSHostingView(rootView: view.environment(\.colorScheme, scheme))
+            host.frame = CGRect(x: 0, y: 0, width: 120, height: 84)
+            host.appearance = NSAppearance(named: scheme == .light ? .aqua : .darkAqua)
+            host.layoutSubtreeIfNeeded()
+            return host
         }
-        // Users with an existing 8% preference retain the original plate and coat.
-        GlassOpacityRuntime.shared.applyPanel(0.08)
-        let referenceCoat = panelAlpha(GlassWash.card)
-        let referencePlate = GlassOpacityRuntime.shared.panelPlateScale
-        check(
-            "appearance: a saved 8% panel wash retains its original card stack",
-            abs(referenceCoat - 0.06 * (0.08 / 0.15)) < 1e-6 && abs(referencePlate - 1) < 1e-9,
-            "coat=\(referenceCoat) plateScale=\(referencePlate)"
-        )
-        let columnPlate = GlassSurfaceFactory.columnPlateColor()
-        let rgb = columnPlate.usingColorSpace(.sRGB)!
-        check(
-            "appearance: the column depth plate is an 8% black wash",
-            max(rgb.redComponent, rgb.greenComponent, rgb.blueComponent) < 0.02
-                && abs(rgb.alphaComponent - 0.08) < 1e-9,
-            "plate=\(components(columnPlate))"
-        )
 
-        // 0 % has to *really* clear the card: the owner's complaint was that the
-        // fixed plate survived the slider, so the three blocks never went away.
-        // Both the coat and the plate now read 板块不透明度.
-        GlassOpacityRuntime.shared.applyPanel(GlassOpacityRuntime.range.lowerBound)
-        let coatAtPanelZero = panelAlpha(GlassWash.card)
-        let slabAtPanelZero = panelAlpha(GlassWash.slab)
-        let insetAtPanelZero = panelAlpha(GlassWash.inset)
-        let plateAtPanelZero = GlassSurfaceFactory.columnPlateColor().alphaComponent
-        check(
-            "appearance: 板块不透明度 0 erases the coat, the slabs and the plate",
-            coatAtPanelZero < 1e-9
-                && slabAtPanelZero < 1e-9
-                && insetAtPanelZero < 1e-9
-                && plateAtPanelZero < 1e-9,
-            "coat=\(coatAtPanelZero) slab=\(slabAtPanelZero) inset=\(insetAtPanelZero) "
-                + "plate=\(plateAtPanelZero)"
+        func layerAlpha<V: View>(_ view: V, scheme: ColorScheme) -> Int {
+            let host = opacityFixture(view, scheme: scheme)
+            return layerAlpha(in: host, scheme: scheme)
+        }
+
+        func layerAlpha(in host: NSView, scheme: ColorScheme) -> Int {
+            guard let image = renderImage(of: host, appearance: scheme == .light ? .aqua : .darkAqua) else { return -1 }
+            return pixel(image, x: image.width / 2, y: image.height / 2)?.a ?? -1
+        }
+
+        let opacities = (0...100).map { Double($0) / 100 }
+
+        for scheme in [ColorScheme.light, .dark] {
+            let style = AppBackgroundStyle.translucent
+            let window = AppBackground(style: style)
+            let card = Color.clear.floatingCard(backgroundStyle: style)
+            let windowSamples = opacities.map { opacity in
+                GlassOpacityRuntime.shared.apply(opacity)
+                GlassOpacityRuntime.shared.applyPanel(0.25)
+                let host = opacityFixture(window, scheme: scheme)
+                return (
+                    alpha: layerAlpha(in: host, scheme: scheme),
+                    frost: findSubview(NSVisualEffectView.self, in: host)?.alphaValue
+                )
+            }
+            let cardAlphas = opacities.map { opacity in
+                GlassOpacityRuntime.shared.apply(0.75)
+                GlassOpacityRuntime.shared.applyPanel(opacity)
+                return layerAlpha(card, scheme: scheme)
+            }
+            let foreground = Color(red: 0.25, green: 0.5, blue: 0.75).frame(width: 18, height: 18)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .floatingCard(backgroundStyle: style)
+                .background { window }
+            GlassOpacityRuntime.shared.apply(0)
+            GlassOpacityRuntime.shared.applyPanel(0)
+            let foregroundAlpha = layerAlpha(foreground, scheme: scheme)
+            check("appearance: \(scheme) \(style.title) foreground remains opaque at 0%",
+                  foregroundAlpha == 255, "alpha=\(foregroundAlpha)")
+            let cardError = zip(opacities, cardAlphas)
+                .map { abs(Int(($0.0 * 255).rounded()) - $0.1) }.max() ?? 255
+            check("appearance: \(scheme) columns paint all 101 opacity values linearly", cardError <= 1)
+
+            func cardEdge(at windowOpacity: Double, panelOpacity: Double) -> Int {
+                GlassOpacityRuntime.shared.apply(windowOpacity)
+                GlassOpacityRuntime.shared.applyPanel(panelOpacity)
+                let host = opacityFixture(card, scheme: scheme)
+                guard let image = renderImage(of: host, appearance: scheme == .light ? .aqua : .darkAqua),
+                      let edge = pixel(image, x: 0, y: image.height / 2)?.a,
+                      let centre = pixel(image, x: image.width / 2, y: image.height / 2)?.a
+                else { return -1 }
+                return edge - centre
+            }
+            let clearEdge = cardEdge(at: 0, panelOpacity: 0)
+            let faintWindowEdge = cardEdge(at: 0.05, panelOpacity: 0.30)
+            let faintPanelEdge = cardEdge(at: 0.85, panelOpacity: 0.05)
+            let defaultEdge = cardEdge(at: 0.85, panelOpacity: 0.30)
+            let opaqueEdge = cardEdge(at: 1, panelOpacity: 1)
+            check("appearance: \(scheme) translucent card backgrounds never draw an outline",
+                  [clearEdge, faintWindowEdge, faintPanelEdge, defaultEdge, opaqueEdge].allSatisfy { $0 == 0 },
+                  "clear=\(clearEdge) faintWindow=\(faintWindowEdge) faintPanel=\(faintPanelEdge) default=\(defaultEdge)")
+
+            let windowError = zip(opacities, windowSamples).map { opacity, sample in
+                let frost = Double(sample.frost ?? 0)
+                let expectedAlpha = opacity + (1 - opacity) * frost
+                return abs(Int((expectedAlpha * 255).rounded()) - sample.alpha)
+            }.max() ?? 255
+            let windowAlphas = windowSamples.map(\.alpha)
+            check("appearance: \(scheme) the paint follows the slider above a restrained frost",
+                  windowError <= 2 && windowAlphas.first == 0 && windowAlphas.last == 255
+                    && (162...170).contains(windowAlphas[50]) && (225...233).contains(windowAlphas[85])
+                    && zip(windowAlphas, windowAlphas.dropFirst()).allSatisfy { $0.0 <= $0.1 },
+                  "maxError=\(windowError), alpha at 0/25/50/85/100%: \([0, 25, 50, 85, 100].map { windowAlphas[$0] })")
+            check("appearance: \(scheme) translucent reaches a stable frost without a blur at either endpoint",
+                  windowSamples[0].frost == nil && windowSamples[100].frost == nil
+                    && (0.01...0.02).contains(windowSamples[1].frost ?? -1)
+                    && (0.28...0.32).contains(windowSamples[50].frost ?? -1)
+                    && (0.31...0.32).contains(windowSamples[85].frost ?? -1))
+            AppearanceRuntime.backgroundStyle = style
+            let slab = GroupSlab { Color.clear.frame(maxWidth: .infinity, maxHeight: .infinity) }
+            let slabAlphas = [0.0, 0.5, 1.0].map { opacity in
+                GlassOpacityRuntime.shared.applyPanel(opacity)
+                return layerAlpha(slab, scheme: scheme)
+            }
+            check("appearance: \(scheme) \(style.title) nested backgrounds follow panel opacity",
+                  slabAlphas[0] == 0 && (24...27).contains(slabAlphas[1]) && (50...52).contains(slabAlphas[2]),
+                  "alpha=\(slabAlphas)")
+            GlassOpacityRuntime.shared.apply(0)
+            GlassOpacityRuntime.shared.applyPanel(0.25)
+            let standaloneCard = layerAlpha(card, scheme: scheme)
+            GlassOpacityRuntime.shared.apply(0.5)
+            GlassOpacityRuntime.shared.applyPanel(1)
+            let standaloneWindow = layerAlpha(window, scheme: scheme)
+            check("appearance: \(scheme) \(style.title) the two rendered layers are independent",
+                  standaloneCard == cardAlphas[25] && standaloneWindow == windowAlphas[50],
+                  "card=\(standaloneCard) window=\(standaloneWindow)")
+        }
+
+        GlassOpacityRuntime.shared.apply(0.1)
+        let shadowWindow = NSWindow(
+            contentRect: CGRect(x: 0, y: 0, width: 120, height: 84),
+            styleMask: .borderless, backing: .buffered, defer: true
         )
-        // 100 % has to be clearly deeper, not lighter: the coat alone cannot do
-        // that (it is `windowBackgroundColor`, which is white in 浅色), so the
-        // plate deepens with the slider and carries the top of the range.
-        GlassOpacityRuntime.shared.applyPanel(GlassOpacityRuntime.range.upperBound)
-        // The coat is the nap, not the depth: it stops growing at the 0.15
-        // recipe (0.06 card / 0.20 slab) and the plate carries the rest, so the
-        // columns get *deeper* toward 100 % instead of turning into white sheets
-        // (the 0.5 grey probe measured the list area at 199 where the card
-        // border read 148 before this cap).
-        GlassOpacityRuntime.shared.applyPanel(GlassOpacityRuntime.referenceWash)
-        let coatAtRecipe = panelAlpha(GlassWash.card)
-        GlassOpacityRuntime.shared.applyPanel(GlassOpacityRuntime.range.upperBound)
-        let coatAtPanelFull = panelAlpha(GlassWash.card)
-        let slabAtPanelFull = panelAlpha(GlassWash.slab)
-        let plateAtPanelFull = GlassSurfaceFactory.columnPlateColor().alphaComponent
-        check(
-            "appearance: 板块不透明度 100 deepens the plate, not the white coat",
-            abs(coatAtPanelFull - 0.06) < 1e-6
-                && abs(coatAtPanelFull - coatAtRecipe) < 1e-9
-                && abs(slabAtPanelFull - 0.20) < 1e-6
-                && plateAtPanelFull > 0.99,
-            "coat=\(coatAtPanelFull) coat@15%=\(coatAtRecipe) "
-                + "slab=\(slabAtPanelFull) "
-                + "plate=\(plateAtPanelFull)"
-        )
-        // The two dimensions are independent. Moving 背景不透明度 must not touch a
-        // single panel alpha (and vice versa); that is what the owner's
-        // "两个维度独立" means in numbers.
-        GlassOpacityRuntime.shared.applyPanel(GlassOpacityRuntime.panelDefaultValue)
-        GlassOpacityRuntime.shared.apply(0)
-        let panelProbeAtWindowZero = (
-            panelAlpha(GlassWash.card),
-            panelAlpha(GlassWash.slab),
-            GlassSurfaceFactory.columnPlateColor().alphaComponent,
-            GlassOpacityRuntime.shared.panelScale
-        )
-        GlassOpacityRuntime.shared.apply(GlassOpacityRuntime.range.upperBound)
-        let panelProbeAtWindowFull = (
-            panelAlpha(GlassWash.card),
-            panelAlpha(GlassWash.slab),
-            GlassSurfaceFactory.columnPlateColor().alphaComponent,
-            GlassOpacityRuntime.shared.panelScale
-        )
-        check(
-            "appearance: 背景不透明度 never moves the panel layer",
-            panelProbeAtWindowZero.0 == panelProbeAtWindowFull.0
-                && panelProbeAtWindowZero.1 == panelProbeAtWindowFull.1
-                && panelProbeAtWindowZero.2 == panelProbeAtWindowFull.2
-                && panelProbeAtWindowZero.3 == panelProbeAtWindowFull.3,
-            "panel@bg0=\(panelProbeAtWindowZero) panel@bg1=\(panelProbeAtWindowFull)"
-        )
-        GlassOpacityRuntime.shared.apply(0.08)
-        let windowWashAtPanelDefault = GlassOpacityRuntime.shared.windowWashDark
-        GlassOpacityRuntime.shared.applyPanel(0)
-        let windowWashAtPanelZero = GlassOpacityRuntime.shared.windowWashDark
-        GlassOpacityRuntime.shared.applyPanel(1)
-        let windowWashAtPanelFull = GlassOpacityRuntime.shared.windowWashDark
-        check(
-            "appearance: 板块不透明度 never moves the window wash",
-            windowWashAtPanelZero == windowWashAtPanelFull
-                && windowWashAtPanelZero == windowWashAtPanelDefault
-                && abs(windowWashAtPanelDefault - 0.08) < 1e-9,
-            "dark=\(windowWashAtPanelZero)/\(windowWashAtPanelDefault)/\(windowWashAtPanelFull)"
-        )
+        shadowWindow.isReleasedWhenClosed = false
+        shadowWindow.hasShadow = true
+        let shadowHost = NSHostingView(rootView: AppBackground(style: .translucent))
+        shadowWindow.contentView = shadowHost
+        shadowHost.layoutSubtreeIfNeeded()
+        let hasFaintWindowShadow = shadowWindow.hasShadow
+        GlassOpacityRuntime.shared.apply(0.85)
+        try? await Task.sleep(for: .milliseconds(35))
+        shadowHost.layoutSubtreeIfNeeded()
+        let hasNormalWindowShadow = shadowWindow.hasShadow
+        GlassOpacityRuntime.shared.apply(0.1)
+        try? await Task.sleep(for: .milliseconds(35))
+        shadowHost.layoutSubtreeIfNeeded()
+        let hasFaintWindowShadowAgain = shadowWindow.hasShadow
+        shadowHost.rootView = AppBackground(style: .solid)
+        try? await Task.sleep(for: .milliseconds(35))
+        shadowHost.layoutSubtreeIfNeeded()
+        let hasSolidWindowShadow = shadowWindow.hasShadow
+        shadowHost.rootView = AppBackground(style: .translucent)
+        try? await Task.sleep(for: .milliseconds(35))
+        shadowHost.layoutSubtreeIfNeeded()
+        let hasTranslucentWindowShadow = shadowWindow.hasShadow
+        shadowWindow.close()
+        check("appearance: only solid windows draw the system shadow",
+              !hasFaintWindowShadow && !hasNormalWindowShadow && !hasFaintWindowShadowAgain
+                && hasSolidWindowShadow && !hasTranslucentWindowShadow,
+              "faint=\(hasFaintWindowShadow) normal=\(hasNormalWindowShadow) "
+                + "faintAgain=\(hasFaintWindowShadowAgain) solid=\(hasSolidWindowShadow)")
+
         // A hand-edited defaults file must not reach the renderer unclamped.
         check(
             "appearance: 板块不透明度 clamps to 0–1 and rejects NaN",
@@ -13659,23 +13680,14 @@ enum OverlaySelfTest {
                 && SettingsView.appearanceSolidOpacityNote.contains("禁用"),
             "note=\(SettingsView.appearanceSolidOpacityNote)"
         )
-        GlassOpacityRuntime.shared.apply(savedWindowWash)
-        GlassOpacityRuntime.shared.applyPanel(savedPanelWash)
+        GlassOpacityRuntime.shared.apply(savedWindowOpacity)
+        GlassOpacityRuntime.shared.applyPanel(savedPanelOpacity)
 
         let tint = GlassSurfaceFactory.liquidGlassTint(0.20).usingColorSpace(.sRGB)!
         check(
             "appearance: the material uses the dark window tint",
             tint.redComponent < 0.3 && abs(tint.alphaComponent - 0.20) < 1e-6,
             "tint=\(components(tint))"
-        )
-        let card = GlassSurfaceFactory.makeBackdrop(
-            cornerRadius: 12, style: .clear, plateColor: columnPlate, offscreen: false,
-            backgroundStyle: .liquidGlass, glassAllowed: true
-        )
-        check(
-            "appearance: column depth reaches the AppKit material",
-            abs((card.layer?.backgroundColor?.alpha ?? -1) - 0.08) < 1e-6
-                && (card.layer?.backgroundColor?.components?.first ?? 1) < 0.02
         )
         let solidCard = GlassSurfaceFactory.makeBackdrop(
             cornerRadius: 12, style: .clear, offscreen: true, backgroundStyle: .solid
@@ -13702,13 +13714,50 @@ enum OverlaySelfTest {
             return
         }
         defer { defaults.removePersistentDomain(forName: suiteName) }
+        defaults.set(0.0, forKey: AppSettings.Key.glassOpacity)
+        defaults.set("liquidGlass", forKey: AppSettings.Key.backgroundStyle)
         let settings = AppSettings(defaults: defaults)
+        check("appearance: legacy liquidGlass settings migrate to translucent",
+              settings.backgroundStyleValue == .translucent
+                && defaults.string(forKey: AppSettings.Key.backgroundStyle) == "translucent")
+        check("appearance: panel opacity starts at 30%", settings.panelOpacity == 0.30,
+              "panel=\(settings.panelOpacity)")
+        check("appearance: a legacy zero wash migrates to the frosted default",
+              settings.glassOpacity == GlassOpacityRuntime.defaultValue)
+        let backup = tempHome.appendingPathComponent("appearance.plist")
+        do {
+            settings.glassOpacity = 0
+            try settings.writePreferences(to: backup)
+            check("appearance: a deliberately transparent window stays transparent after reopening",
+                  AppSettings(defaults: defaults).glassOpacity == 0)
+            let legacy = try PropertyListSerialization.data(
+                fromPropertyList: [
+                    AppSettings.Key.glassOpacity: 0.5,
+                    AppSettings.Key.backgroundStyle: "liquidGlass"
+                ],
+                format: .xml, options: 0
+            )
+            settings.glassOpacity = 1
+            try settings.readPreferences(from: backup)
+            check("appearance: modern backups preserve a deliberately transparent window",
+                  settings.glassOpacity == 0)
+            try legacy.write(to: backup)
+            settings.backgroundStyle = "solid"
+            try settings.readPreferences(from: backup)
+            check("appearance: legacy backups restore translucent appearance",
+                  settings.backgroundStyleValue == .translucent
+                    && settings.exportPreferences()[AppSettings.Key.backgroundStyle] as? String == "translucent")
+            check("appearance: older backups convert the tint opacity to background opacity",
+                  settings.glassOpacity == 0.93)
+        } catch {
+            check("appearance: verify opacity backup compatibility", false, "\(error)")
+        }
         settings.glassOpacity = 0.42
         settings.panelOpacity = 0.66
         let model = AppModel(settings: settings)
         model.stopMonitoring()
-        func renderAppearance(solid: Bool = false) -> (NSHostingView<SettingsView>, [NSSlider]) {
-            settings.backgroundStyle = solid ? "solid" : "liquidGlass"
+        func renderAppearance(solid: Bool = false, appearance: NSAppearance.Name = .darkAqua) -> (NSHostingView<SettingsView>, [NSSlider]) {
+            settings.backgroundStyle = solid ? "solid" : "translucent"
             let hosting = NSHostingView(
                 rootView: SettingsView(
                     model: model,
@@ -13717,7 +13766,7 @@ enum OverlaySelfTest {
                 )
             )
             hosting.frame = CGRect(x: 0, y: 0, width: 760, height: 620)
-            hosting.appearance = NSAppearance(named: .darkAqua)
+            hosting.appearance = NSAppearance(named: appearance)
             hosting.layoutSubtreeIfNeeded()
             hosting.displayIfNeeded()
             return (hosting, subviews(of: NSSlider.self, in: hosting))
@@ -13744,6 +13793,44 @@ enum OverlaySelfTest {
             "values=\(sliders.map(\.doubleValue)) glass=\(settings.glassOpacity) "
                 + "panel=\(settings.panelOpacity)"
         )
+        let (_, lightSliders) = renderAppearance(appearance: .aqua)
+        for (theme, views) in [("dark", sliders), ("light", lightSliders)] {
+            let controls = views.compactMap { $0 as? AppearanceOpacitySliderControl }
+            let equallySpaced = controls.count == 2 && controls.allSatisfy { control in
+                let saved = control.doubleValue
+                defer { control.doubleValue = saved }
+                let positions = (0...100).map { percent -> CGFloat in
+                    control.doubleValue = Double(percent) / 100
+                    return control.thumbX
+                }
+                let spacing = (positions[100] - positions[0]) / 100
+                return spacing > 0 && (0...100).allSatisfy { percent in
+                    let position = positions[percent]
+                    return abs(position - (positions[0] + CGFloat(percent) * spacing)) < 0.001
+                        && control.value(at: position) == Double(percent) / 100
+                }
+            }
+            check("appearance: both \(theme) sliders draw and track all 101 values at equal distances", equallySpaced)
+        }
+        check("appearance: neither opacity slider draws a system focus ring",
+              sliders.count == 2 && lightSliders.count == 2
+                  && (sliders + lightSliders).allSatisfy { $0.focusRingType == .none })
+        if let slider = sliders.first as? AppearanceOpacitySliderControl {
+            let width = slider.bounds.width
+            let left = slider.bounds.minX + 8
+            let travel = width - 16
+            let start = slider.convert(CGPoint(x: left, y: slider.bounds.midY), to: nil)
+            slider.mouseDown(with: event(.leftMouseDown, at: start))
+            let updates = [1, 99, 100, 0].allSatisfy { percent in
+                let fraction = Double(percent) / 100
+                let point = slider.convert(CGPoint(x: left + travel * fraction, y: slider.bounds.midY), to: nil)
+                slider.mouseDragged(with: event(.leftMouseDragged, at: point))
+                return settings.glassOpacity == fraction && settings.panelOpacity == 0.66
+            }
+            slider.mouseUp(with: event(.leftMouseUp, at: start))
+            settings.glassOpacity = 0.42
+            check("appearance: dragging through the endpoint steps writes the matching percentage", updates)
+        }
         // 实色 has no glass layer at all, so both sliders are disabled and the
         // card explains why. The sliders still exist (the layout does not jump).
         let (_, solidSliders) = renderAppearance(solid: true)
@@ -13773,36 +13860,184 @@ enum OverlaySelfTest {
         )
         reread.resetAll()
         check(
-            "appearance: reset returns 板块不透明度 to its shipped default",
-            abs(reread.panelOpacity - GlassOpacityRuntime.panelDefaultValue) < 1e-6
+            "appearance: reset returns 板块不透明度 to 30%",
+            abs(reread.panelOpacity - 0.30) < 1e-6
                 && abs(reread.glassOpacity - GlassOpacityRuntime.defaultValue) < 1e-6,
             "panel=\(reread.panelOpacity) glass=\(reread.glassOpacity)"
         )
 
-        // The selected mock-up used to wear `Color.primary.opacity(0.55)` — a
-        // hard 2 pt black frame in 浅色, which the owner rejected as "丑且不和谐"
-        // on a Liquid Glass window. The replacement is a white keyline over a
-        // soft halo (SelectionBorderStyle at thumbnail scale).
-        let ringColor = NSColor(ThemeSelectionRing.color).usingColorSpace(.sRGB)
-        let ringHalo = NSColor(ThemeSelectionRing.halo).usingColorSpace(.sRGB)
-        check(
-            "appearance: the selected mock-up wears a white ring, not a black frame",
-            ThemeSelectionRing.width == 2
-                && (ringColor?.redComponent ?? 0) > 0.95
-                && (ringColor?.alphaComponent ?? 0) >= 0.9,
-            "width=\(ThemeSelectionRing.width) "
-                + "color=\(String(describing: ringColor))"
-        )
-        check(
-            "appearance: the ring floats outside the tile over a blurred halo",
-            ThemeSelectionRing.inset == -3
-                && ThemeSelectionRing.cornerRadius == 11
-                && ThemeSelectionRing.scale > 1
-                && (ringHalo?.alphaComponent ?? 1) <= 0.32
-                && ThemeSelectionRing.haloRadius <= 3,
-            "inset=\(ThemeSelectionRing.inset) radius=\(ThemeSelectionRing.cornerRadius) "
-                + "halo=\(String(describing: ringHalo)) blur=\(ThemeSelectionRing.haloRadius)"
-        )
+        await runAppearanceThemeTests(model: model, defaults: defaults, into: directory)
+    }
+
+    private static func runAppearanceThemeTests(model: AppModel, defaults: UserDefaults, into directory: URL) async {
+        let settings = model.settings
+        let previousTheme = AppearanceRuntime.theme
+        let previousGlass = AppearanceRuntime.useGlass
+        let backup = directory.appendingPathComponent("theme-\(UUID().uuidString).plist")
+        let change = NotificationCenter.default.addObserver(forName: .appearanceThemeDidChange, object: settings, queue: nil) { _ in
+            MainActor.assumeIsolated { AppearanceRuntime.applyTheme(settings.appearanceTheme) }
+        }
+        defer {
+            NotificationCenter.default.removeObserver(change)
+            AppearanceRuntime.applyTheme(previousTheme)
+            AppearanceRuntime.useGlass = previousGlass
+            try? FileManager.default.removeItem(at: backup)
+        }
+
+        check("theme: new and reset preferences default to following macOS",
+              AppSettings(defaults: defaults).appearanceTheme == .system && settings.appearanceTheme == .system
+                && AppAppearanceTheme.allCases.map(\.title) == ["跟随系统", "浅色", "深色"])
+        settings.appearanceTheme = .light
+        check("theme: a live settings change updates AppKit and persists light mode",
+              NSApp.appearance?.name == .aqua && AppSettings(defaults: defaults).appearanceTheme == .light
+                && AppMenuBuilder.statusMenu(settings: settings, target: NSObject()).appearance?.name == .aqua)
+        do {
+            try settings.writePreferences(to: backup)
+            settings.appearanceTheme = .dark
+            try settings.readPreferences(from: backup)
+            check("theme: a preference backup restores light mode", settings.appearanceTheme == .light && NSApp.appearance?.name == .aqua)
+        } catch { check("theme: round trip the appearance preference", false, "\(error)") }
+
+        func materialSample(_ style: AppBackgroundStyle, over ground: Color, scheme: ColorScheme = .light)
+            -> (r: Int, g: Int, b: Int, a: Int)? {
+            let backdrop = NSHostingView(rootView: ZStack { ground; AppBackground(style: style) }
+                .environment(\.colorScheme, scheme))
+            backdrop.frame = CGRect(x: 0, y: 0, width: 160, height: 100)
+            guard let image = renderImage(of: backdrop, appearance: scheme == .light ? .aqua : .darkAqua) else { return nil }
+            return pixel(image, x: image.width / 2, y: image.height / 2)
+        }
+        settings.glassOpacity = 0.85
+        let lightTint = materialSample(.translucent, over: .clear)
+        let darkTint = materialSample(.translucent, over: .clear, scheme: .dark)
+        check("theme: light and dark share opacity and use their theme's base color",
+              lightTint?.a == darkTint?.a && (lightTint?.r ?? 0) > (darkTint?.r ?? 255) + 60,
+              "light=\(String(describing: lightTint)) dark=\(String(describing: darkTint))")
+        let transmission = (materialSample(.translucent, over: .white)?.r ?? 0)
+            - (materialSample(.translucent, over: .black)?.r ?? 255)
+        let solidTransmission = (materialSample(.solid, over: .white)?.r ?? 0)
+            - (materialSample(.solid, over: .black)?.r ?? 255)
+        check("theme: 85% translucent paint transmits at most 15% of the test backdrop",
+              (0...39).contains(transmission) && solidTransmission == 0,
+              "translucent=\(transmission) solid=\(solidTransmission)")
+        let materialTiles = NSHostingView(rootView: HStack(spacing: 14) {
+            ForEach(AppBackgroundStyle.allCases) { style in
+                VStack(spacing: 9) {
+                    WindowMaterialSample(style: style)
+                    .frame(width: 206, height: 128)
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                    .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Color.primary.opacity(0.12)))
+                    Text(style.title).font(.system(size: 13, weight: .medium))
+                }
+            }
+        }.padding(14).background(Color(nsColor: .windowBackgroundColor)).environment(\.colorScheme, .light))
+        materialTiles.frame = CGRect(x: 0, y: 0, width: 455, height: 185)
+        if let image = renderImage(of: materialTiles, appearance: .aqua) {
+            writePNG(image, to: directory.appendingPathComponent("light-materials-simulated-backdrop.png"))
+        }
+
+        let nav = NavigationState()
+        nav.item = .appearance
+        let rows = NavItem.groups.flatMap(\.1)
+        let expectedRows = Set(NavItem.allCases).subtracting([.regionCapture, .windowCapture, .fixedSizeCapture, .fullScreenCapture])
+        check("settings: the reorganized sidebar keeps every existing entry once",
+              Set(rows) == expectedRows && rows.count == expectedRows.count)
+        let host = NSHostingView(rootView: MainView(model: model, navigation: nav))
+        let frame = CGRect(x: 0, y: 0, width: 1060, height: 680)
+        let window = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: true)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        host.frame = frame
+        defer { window.close() }
+        for style in AppBackgroundStyle.allCases {
+            settings.backgroundStyle = style.rawValue
+            host.layoutSubtreeIfNeeded()
+            host.displayIfNeeded()
+            if let image = renderImage(of: host, appearance: .aqua) {
+                writePNG(image, to: directory.appendingPathComponent("appearance-light-\(style.rawValue).png"))
+            } else { check("theme: render light \(style.title) settings", false) }
+        }
+        settings.backgroundStyle = AppBackgroundStyle.translucent.rawValue
+        settings.appearanceTheme = .dark
+        if let image = renderImage(of: host, appearance: .darkAqua) {
+            writePNG(image, to: directory.appendingPathComponent("appearance-dark-translucent.png"))
+        }
+        nav.item = .capture
+        nav.captureTool = .fullScreen
+        if let image = renderImage(of: host, appearance: .darkAqua) {
+            writePNG(image, to: directory.appendingPathComponent("settings-fullscreen.png"))
+        }
+        settings.appearanceTheme = .light
+        let panel = NSHostingView(rootView: HistoryPanel(model: model))
+        panel.frame = CGRect(x: 0, y: 0, width: 420, height: 560)
+        if let image = renderImage(of: panel, appearance: .aqua) {
+            writePNG(image, to: directory.appendingPathComponent("clipboard-light.png"))
+        } else { check("theme: render the light clipboard panel", false) }
+
+        let canvas = CGRect(x: 0, y: 0, width: 860, height: 500)
+        let preview = FlatGroundView(frame: canvas)
+        preview.color = NSColor(srgbRed: 0.27, green: 0.30, blue: 0.32, alpha: 1)
+        let overlay = CaptureOverlayView(frame: canvas, mode: .region, showCrosshair: false,
+                                         rendersOffscreen: true, settings: settings)
+        preview.addSubview(overlay)
+        overlay.applySelectionForTesting(CGRect(x: 180, y: 150, width: 510, height: 265))
+        overlay.revealToolbarForTesting()
+        overlay.selectToolForTesting(.ellipse)
+        if let image = renderImage(of: preview, appearance: .aqua) {
+            writePNG(image, to: directory.appendingPathComponent("capture-light.png"))
+            let ruler = overlay.indicatorFrameForTesting
+            let scale = CGFloat(image.width) / canvas.width
+            let fill = pixel(image, x: Int((ruler.minX + 5) * scale), y: Int((canvas.height - ruler.midY) * scale))
+            let toolbar = findSubview(CaptureToolbarView.self, in: overlay)
+            check("theme: capture uses the light toolbar and a light dimension ruler",
+                  toolbar?.effectiveAppearance.name == .aqua && (fill?.r ?? 0) > 225,
+                  "fill=\(String(describing: fill))")
+        } else { check("theme: render the light screenshot editor", false) }
+
+        // Enter System from the opposite of the device's actual appearance, on the same main window.
+        settings.appearanceTheme = .system
+        let system = NSApp.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua])
+        settings.backgroundStyle = AppBackgroundStyle.solid.rawValue
+        settings.appearanceTheme = system == .aqua ? .dark : .light
+        func mainBackground() -> Int? {
+            guard let image = renderImage(of: host) else { return nil }
+            return pixel(image, x: image.width * 22 / 100, y: image.height * 90 / 100)?.r
+        }
+        let forced = mainBackground()
+        settings.appearanceTheme = .system
+        let inherited = mainBackground()
+        check("theme: following macOS clears the application and menu overrides",
+              NSApp.appearance == nil && AppearanceRuntime.overrideAppearance == nil
+                && AppMenuBuilder.statusMenu(settings: settings, target: NSObject()).appearance == nil)
+        check("theme: an already open main window repaints in the device appearance when returning to System",
+              window.appearance == nil && window.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == system
+                && (system == .aqua ? ((inherited ?? 0) > 205 && (forced ?? 255) < 83)
+                                    : ((inherited ?? 255) < 83 && (forced ?? 0) > 205)),
+              "system=\(String(describing: system)) window=\(String(describing: window.appearance?.name)) "
+                + "forced=\(String(describing: forced)) inherited=\(String(describing: inherited))")
+
+        // Simulate an effective appearance change in the hidden test process only.
+        NSApp.appearance = NSAppearance(named: system == .aqua ? .darkAqua : .aqua)
+        try? await Task.sleep(for: .milliseconds(35))
+        let simulated = mainBackground()
+        NSApp.appearance = nil
+        try? await Task.sleep(for: .milliseconds(35))
+        let returned = mainBackground()
+        check("theme: System observes a live effective appearance change on the same hosted view",
+              settings.appearanceTheme == .system
+                && (system == .aqua ? ((simulated ?? 255) < 83 && (returned ?? 0) > 205)
+                                    : ((simulated ?? 0) > 205 && (returned ?? 255) < 83)),
+              "simulated=\(String(describing: simulated)) restored=\(String(describing: returned))")
+
+        let surface = GlassSurfaceContainer(frame: frame)
+        surface.configure(cornerRadius: 12, style: .clear, interactive: false, tint: nil, backgroundStyle: .solid)
+        window.contentView = surface
+        window.appearance = NSAppearance(named: .darkAqua)
+        let dark = surface.backdropViewForTesting?.layer?.backgroundColor?.components?.first
+        window.appearance = NSAppearance(named: .aqua)
+        let light = surface.backdropViewForTesting?.layer?.backgroundColor?.components?.first
+        check("theme: the same attached material repaints when its effective appearance changes",
+              (dark ?? 1) < 0.35 && (light ?? 0) > 0.9,
+              "dark=\(String(describing: dark)) light=\(String(describing: light))")
     }
 
     // MARK: - GlassSurface
@@ -13817,14 +14052,14 @@ enum OverlaySelfTest {
             AppearanceRuntime.useGlass = previousGlass
         }
         AppearanceRuntime.useGlass = true
-        AppearanceRuntime.backgroundStyle = .liquidGlass
+        AppearanceRuntime.backgroundStyle = .translucent
 
         print("[glass] --- factory per background tier ---")
         let live = GlassSurfaceFactory.makeBackdrop(
             cornerRadius: 12,
             style: .regular,
             offscreen: false,
-            backgroundStyle: .liquidGlass,
+            usesImageMaterial: true,
             glassAllowed: true
         )
         if #available(macOS 26.0, *) {
@@ -13856,14 +14091,6 @@ enum OverlaySelfTest {
                 "surface=\(String(describing: GlassStyleKind.surface.appKitStyle)) "
                     + "regular=\(String(describing: GlassStyleKind.regular.appKitStyle))"
             )
-            let windowLayer = GlassBackdropView.makeBackdrop()
-            let windowGlass = windowLayer as? NSGlassEffectView
-            check(
-                "glass: the window back layer keeps the .regular style",
-                windowGlass?.style == .regular,
-                "class=\(String(describing: type(of: windowLayer))) "
-                    + "style=\(String(describing: windowGlass?.style))"
-            )
         } else {
             check(
                 "glass: below macOS 26 液态玻璃 falls back to NSVisualEffectView",
@@ -13890,7 +14117,7 @@ enum OverlaySelfTest {
             cornerRadius: 12,
             style: .regular,
             offscreen: true,
-            backgroundStyle: .liquidGlass,
+            usesImageMaterial: true,
             glassAllowed: true
         )
         check(
@@ -13917,7 +14144,7 @@ enum OverlaySelfTest {
             cornerRadius: 12,
             style: .regular,
             offscreen: false,
-            backgroundStyle: .liquidGlass,
+            usesImageMaterial: true,
             glassAllowed: false
         )
         // The approved in-window recipe is a flat tint, so 经典 (glassAllowed
@@ -13981,55 +14208,22 @@ enum OverlaySelfTest {
         window.contentView = canvas
         canvas.layoutSubtreeIfNeeded()
         let liveContainer = findSubview(GlassSurfaceContainer.self, in: surface)
-        let liveBackdrop = liveContainer?.backdropViewForTesting
-        if #available(macOS 26.0, *) {
-            check(
-                "glass: attaching to a window swaps in the flat glass tint",
-                liveBackdrop is NSView && !(liveBackdrop is NSGlassEffectView)
-                    && !(liveBackdrop is GlassCardBackdropView),
-                "class=\(liveBackdrop.map { String(describing: type(of: $0)) } ?? "nil")"
-            )
-        } else {
-            check(
-                "glass: attaching to a window on older systems swaps in NSVisualEffectView",
-                liveBackdrop is NSVisualEffectView,
-                "class=\(liveBackdrop.map { String(describing: type(of: $0)) } ?? "nil")"
-            )
-        }
-        // Switching 外观 → 背景 while the window is open must replace the live
-        // backdrop, not leave a stale glass view under an opaque window.
-        AppearanceRuntime.backgroundStyle = .solid
-        liveContainer?.configure(
-            cornerRadius: 12,
-            style: .regular,
-            interactive: false,
-            tint: nil
-        )
         check(
-            "glass: switching to 纯色 swaps the live glass for an opaque card",
-            liveContainer?.backdropViewForTesting is GlassCardBackdropView,
-            "class=\(liveContainer?.backdropViewForTesting.map { String(describing: type(of: $0)) } ?? "nil")"
+            "glass: attaching a translucent surface installs the frosted backdrop",
+            liveContainer?.backdropViewForTesting.map { containsVisualEffect(in: $0) } == true
         )
-        AppearanceRuntime.backgroundStyle = .liquidGlass
-        liveContainer?.configure(
-            cornerRadius: 12,
-            style: .regular,
-            interactive: false,
-            tint: nil
+        AppearanceRuntime.backgroundStyle = .solid
+        liveContainer?.configure(cornerRadius: 12, style: .regular, interactive: false, tint: nil)
+        check(
+            "glass: switching to 实色 swaps the backdrop for an opaque card",
+            liveContainer?.backdropViewForTesting is GlassCardBackdropView
         )
-        if #available(macOS 26.0, *) {
-            check(
-                "glass: switching back to 液态玻璃 restores the flat glass tint",
-                liveContainer?.backdropViewForTesting is NSView
-                    && !(liveContainer?.backdropViewForTesting is GlassCardBackdropView),
-                "class=\(liveContainer?.backdropViewForTesting.map { String(describing: type(of: $0)) } ?? "nil")"
-            )
-        } else {
-            check(
-                "glass: switching back to 液态玻璃 restores the blur backdrop",
-                liveContainer?.backdropViewForTesting is NSVisualEffectView
-            )
-        }
+        AppearanceRuntime.backgroundStyle = .translucent
+        liveContainer?.configure(cornerRadius: 12, style: .regular, interactive: false, tint: nil)
+        check(
+            "glass: switching back to 半透明 restores the frosted backdrop",
+            liveContainer?.backdropViewForTesting.map { containsVisualEffect(in: $0) } == true
+        )
         window.orderOut(nil)
         window.close()
 
@@ -14057,10 +14251,10 @@ enum OverlaySelfTest {
         let suiteName = "UnseenGlass-\(UUID().uuidString)"
         if let defaults = UserDefaults(suiteName: suiteName) {
             let settings = AppSettings(defaults: defaults)
-            settings.backgroundStyle = "liquidGlass"
+            settings.backgroundStyle = "translucent"
             check(
                 "glass: 外观 → 背景 updates the glass runtime",
-                AppearanceRuntime.backgroundStyle == .liquidGlass
+                AppearanceRuntime.backgroundStyle == .translucent
             )
             settings.backgroundStyle = "solid"
             check(
@@ -15047,7 +15241,7 @@ enum OverlaySelfTest {
         )
         check(
             "wiring: the export / glass / annotation defaults match the preference file",
-            settings.backgroundStyleValue == .liquidGlass
+            settings.backgroundStyleValue == .translucent
                 && settings.exportCornerRadius == 12
                 && settings.exportShadowSize == 28
                 && settings.glassOpacity == GlassOpacityRuntime.defaultValue
@@ -15073,7 +15267,8 @@ enum OverlaySelfTest {
                 && reopened.autoImportEnabled)
         reopened.resetAll()
         check("defaults: reset restores appearance, privacy, retention and folder import",
-              reopened.backgroundStyleValue == .liquidGlass && reopened.glassOpacity == 0 && reopened.panelOpacity == 0.05
+              reopened.backgroundStyleValue == .translucent && reopened.glassOpacity == GlassOpacityRuntime.defaultValue
+                && reopened.panelOpacity == GlassOpacityRuntime.panelDefaultValue
                 && reopened.retentionDays == 0 && !reopened.ignorePasswordManagers && !reopened.ignoreConcealed
                 && !reopened.autoImportEnabled && reopened.watchedFolderPath.isEmpty)
     }
@@ -19829,8 +20024,7 @@ enum OverlaySelfTest {
               view.annotationsForExport.last?.text == "示例文字" && commands.count == 3)
         check("workspace: the main screenshot page keeps its four original settings routes",
               CaptureToolMode.allCases == [.region, .window, .fixedSize, .fullScreen]
-              && CaptureToolMode.allCases.map(\.settingsSection) == [.regionCapture, .windowCapture, .fixedSizeCapture, .fullScreenCapture]
-              && CaptureToolMode.allCases.map(\.captureMode) == [.region, .window, nil, .fullScreen])
+                && CaptureToolMode.allCases.map(\.settingsSection) == [.regionCapture, .windowCapture, .fixedSizeCapture, .fullScreenCapture])
     }
 
     private static func runCaptureEditorRegressions(into directory: URL) {
@@ -20758,25 +20952,6 @@ enum OverlaySelfTest {
             AppearanceRuntime.useGlass = previousGlass
             defaults.removePersistentDomain(forName: suite)
         }
-        for legacy in ["light", "system", "dark"] {
-            defaults.set(legacy, forKey: "appearanceTheme")
-            let settings = AppSettings(defaults: defaults)
-            check("appearance: existing \(legacy) theme migrates to fixed dark",
-                  defaults.persistentDomain(forName: suite)?["appearanceTheme"] == nil
-                    && settings.exportPreferences()["appearanceTheme"] == nil
-                    && AppearanceRuntime.appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua)
-            let backup = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".plist")
-            defer { try? FileManager.default.removeItem(at: backup) }
-            do {
-                let old: [String: Any] = ["appearanceTheme": legacy, "showCrosshair": false]
-                try PropertyListSerialization.data(fromPropertyList: old, format: .xml, options: 0).write(to: backup)
-                settings.showCrosshair = true
-                try settings.readPreferences(from: backup)
-                check("appearance: restoring a \(legacy) backup ignores the theme and restores other settings",
-                      !settings.showCrosshair && settings.exportPreferences()["appearanceTheme"] == nil
-                        && defaults.persistentDomain(forName: suite)?["appearanceTheme"] == nil)
-            } catch { check("appearance: read legacy preferences", false, "\(error)") }
-        }
         let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 640, height: 40),
                               styleMask: .borderless, backing: .buffered, defer: true)
         window.isReleasedWhenClosed = false
@@ -20790,7 +20965,7 @@ enum OverlaySelfTest {
             window.setContentSize(toolbar.preferredSize)
             toolbar.layoutSubtreeIfNeeded()
             let material = findSubview(GlassSurfaceContainer.self, in: toolbar)
-            check("toolbar: fixed dark appearance overrides a light host window (glass=\(glassEnabled))",
+            check("toolbar: the selected dark theme overrides a light host window (glass=\(glassEnabled))",
                   toolbar.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == expected
                   && material?.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == expected)
             if #available(macOS 26.0, *), glassEnabled {

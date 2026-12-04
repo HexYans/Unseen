@@ -40,29 +40,21 @@ struct ClipPreviewView: View {
         .task(id: item.id) {
             image = model.previewImage(for: item)
         }
+        .environment(\.colorScheme, AppearanceRuntime.colorScheme)
     }
 
-    /// The floating surface behind the space preview in dark appearance.
-    ///
-    /// It is the panel's recipe at the panel's radius: official glass, the
-    /// shared wash (which carries the dark legibility floor) and a hairline.
-    /// 纯色 still degrades to an opaque card, exactly like the panel.
+    /// The standalone preview shares the clipboard panel's window material.
     private var floatingGlassCard: some View {
-        ZStack {
-            if AppearanceRuntime.backgroundStyle == .solid {
-                Color(nsColor: .windowBackgroundColor)
-            } else {
-                GlassBackdropView()
-                LiquidGlassWash()
-            }
-        }
+        AppBackground(style: model.settings.backgroundStyleValue)
         .clipShape(
             RoundedRectangle(cornerRadius: MainWindowChrome.cornerRadius, style: .continuous)
         )
-        .overlay(
-            RoundedRectangle(cornerRadius: MainWindowChrome.cornerRadius, style: .continuous)
-                .strokeBorder(SelectionStyle.stroke, lineWidth: 1)
-        )
+        .overlay {
+            if model.settings.backgroundStyleValue == .solid {
+                RoundedRectangle(cornerRadius: MainWindowChrome.cornerRadius, style: .continuous)
+                    .strokeBorder(SelectionStyle.stroke, lineWidth: 1)
+            }
+        }
     }
 
     // MARK: - Header
@@ -231,7 +223,7 @@ struct ClipPreviewView: View {
         .padding(.horizontal, 10)
         .padding(.vertical, 5)
         // The bar used to be the *other* bottom in this pane: a live
-        // `GlassBackdropView` + `LiquidGlassWash` layer, while the picture and
+        // shared `AppBackground` layer, while the picture and
         // the text previews above it paint `previewPlate()`. Two materials 20 pt
         // apart read as a seam, which is exactly what the owner saw
         // (「右侧底部的颜色不和谐」). It now reuses the preview's own plate, so
@@ -341,7 +333,7 @@ struct PreviewActionBarSurface: View {
 struct PreviewPlate: View {
     var body: some View {
         if AppearanceRuntime.backgroundStyle == .solid {
-            Color(nsColor: .windowBackgroundColor)
+            Color(nsColor: WindowMaterialTint.solidColor)
         } else {
             GlassWash.fill(GlassWash.inset)
         }

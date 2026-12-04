@@ -140,7 +140,7 @@ final class CaptureToolbarView: NSView {
         plate = CaptureToolbarPlate(offscreen: offscreen)
         self.offscreen = offscreen
         super.init(frame: .zero)
-        appearance = AppearanceRuntime.appearance
+        appearance = AppearanceRuntime.overrideAppearance
         addSubview(plate)
         if !offscreen {
             NSWorkspace.shared.notificationCenter.addObserver(
@@ -441,10 +441,10 @@ final class CaptureToolbarView: NSView {
 
     private func makeContextMenu() -> NSMenu {
         let menu = NSMenu()
-        menu.appearance = AppearanceRuntime.appearance
+        menu.appearance = AppearanceRuntime.overrideAppearance
         menu.autoenablesItems = false
         let tools = NSMenu(title: "标注工具")
-        tools.appearance = AppearanceRuntime.appearance
+        tools.appearance = AppearanceRuntime.overrideAppearance
         for entry in entries {
             if case .tool = entry { tools.addItem(menuItem(entry)) }
             else { menu.addItem(menuItem(entry)) }
@@ -456,7 +456,7 @@ final class CaptureToolbarView: NSView {
             menu.insertItem(.separator(), at: 1)
         }
         let shadows = NSMenu(title: "导出阴影")
-        shadows.appearance = AppearanceRuntime.appearance
+        shadows.appearance = AppearanceRuntime.overrideAppearance
         for level in CaptureToolbarShadowLevel.allCases { shadows.addItem(menuItem(.shadow(level))) }
         let item = NSMenuItem(title: "导出阴影", action: nil, keyEquivalent: "")
         item.submenu = shadows
@@ -496,7 +496,7 @@ final class CaptureToolbarView: NSView {
         controller.view = content
         controller.preferredContentSize = content.fittingSize
         let popup = NSPopover()
-        popup.appearance = AppearanceRuntime.appearance
+        popup.appearance = AppearanceRuntime.overrideAppearance
         popup.behavior = .transient
         popup.contentViewController = controller
         popup.show(relativeTo: help.bounds, of: help, preferredEdge: .maxY)
@@ -576,7 +576,7 @@ final class CaptureToolbarPlate: NSView {
         material.configure(
             cornerRadius: CaptureToolbarView.cornerRadius, style: .regular,
             interactive: false, tint: nil,
-            backgroundStyle: .liquidGlass, blending: .withinWindow
+            usesImageMaterial: true, blending: .withinWindow
         )
     }
 }
